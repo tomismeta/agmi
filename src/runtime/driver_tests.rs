@@ -542,6 +542,23 @@ async fn ordinary_challenge_coalesces_answer_and_mine_into_one_get_and_respects_
     assert_eq!(answer_next, mine_next);
     assert!(answer_next > now());
 
+    // W2-09: Ordinary Mine assessment must omit Answer-only fields (`observed_opportunities`,
+    // `locally_eligible`, `exclusion_reason`) to preserve N-1 & targeted JSON parity.
+    let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    let mine_assessment = status["lane_participation"]["mine"]["assessment"]
+        .as_object()
+        .expect("mine assessment object");
+    for answer_only in [
+        "observed_opportunities",
+        "locally_eligible",
+        "exclusion_reason",
+    ] {
+        assert!(
+            !mine_assessment.contains_key(answer_only),
+            "ordinary Mine assessment must omit Answer-only key {answer_only}: {mine_assessment:?}"
+        );
+    }
+
     // Asymmetric read_http_seconds must NOT coalesce into one physical GET.
     let mut asymmetric = runtime.ctx.config.clone();
     asymmetric.capabilities.answer.timeouts.read_http_seconds = 30;
@@ -716,15 +733,24 @@ async fn coalesced_challenge_non_last_cancel_preserves_sibling_and_last_cancel_d
     assert!(!runtime.ctx.any_host_handles());
     assert!(!runtime.any_handles());
     assert!(runtime.ctx.physical_challenges.is_empty());
-    let mine_in_flight: bool = db
+    let (mine_in_flight, mine_failures, mine_local_next, mine_cat): (
+        bool,
+        i64,
+        i64,
+        Option<String>,
+    ) = db
         .query_row(
-            "SELECT in_flight FROM read_state WHERE owner='mine' AND purpose='discovery'
-               AND resource='challenge' AND retired=0",
+            "SELECT in_flight,failures,local_next_at,failure_category FROM read_state
+             WHERE owner='mine' AND purpose='discovery' AND resource='challenge' AND retired=0",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
     assert!(!mine_in_flight);
+    // W2-05: Intentional last-subscriber cancellation must NOT charge transport failure backoff.
+    assert_eq!(mine_failures, 0);
+    assert_eq!(mine_local_next, 0);
+    assert!(mine_cat.is_none());
     let (minimum, not_before, basis): (Option<u64>, i64, String) = db
         .query_row(
             "SELECT server_minimum_seconds,not_before,basis FROM request_restrictions

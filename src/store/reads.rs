@@ -635,7 +635,7 @@ impl Store {
     pub(crate) fn reserve_ordinary_challenge_batch(
         &self,
         config: &Config,
-        candidates: &[(LaneId, i64, crate::store::AdmissionStampSnapshot, i64)],
+        candidates: &[(LaneId, i64, crate::store::AdmissionStampSnapshot)],
         launch_at: i64,
         eligibility_cutoff: i64,
     ) -> Result<Vec<(LaneId, i64)>> {
@@ -644,18 +644,13 @@ impl Store {
             return Ok(Vec::new());
         }
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let control = self.control()?;
         let endpoint_floor = self.request_not_before(config, Endpoint::Challenge, None)?;
         if endpoint_floor > eligibility_cutoff {
             return Ok(Vec::new());
         }
         let mut admitted = Vec::with_capacity(candidates.len());
-        for (lane, base_deadline, expected_stamp, expected_authority_epoch) in candidates {
-            if control.generation != expected_stamp.account_generation
-                || self.lane_control(*lane)?.control_revision
-                    != expected_stamp.lane_control_revision
-                || expected_stamp.authority_epoch != (*expected_authority_epoch as u64)
-            {
+        for (lane, base_deadline, expected_stamp) in candidates {
+            if !Self::observation_stamp_matches(&self.db, *lane, expected_stamp)? {
                 continue;
             }
             let key = ReadKey::Discovery {

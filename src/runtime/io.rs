@@ -861,8 +861,10 @@ impl HostContext {
                     });
                 }
                 Err(()) => {
-                    // Task panicked or channel closed unexpectedly: drain any retained
-                    // header restrictions and settle as error so subscribers never wedge busy.
+                    // Intentional abort/cancellation closes the sender cleanly: drain any
+                    // retained header restrictions without charging a synthetic failure backoff.
+                    // Unexpected task panic/closure (cancelled == false) settles as error so
+                    // attached subscribers never wedge busy.
                     let header_evidence = self.physical_challenges[idx]
                         .header_restrictions
                         .take_evidence();
@@ -886,13 +888,15 @@ impl HostContext {
                             .acknowledge_fence();
                         self.physical_challenges[idx].restrictions_settled = true;
                     }
-                    let ts = now();
-                    self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
-                        completed_instant: Instant::now(),
-                        started_at: ts,
-                        completed_at: ts,
-                        response: Err("request_failed".to_owned()),
-                    });
+                    if !self.physical_challenges[idx].cancelled {
+                        let ts = now();
+                        self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
+                            completed_instant: Instant::now(),
+                            started_at: ts,
+                            completed_at: ts,
+                            response: Err("request_failed".to_owned()),
+                        });
+                    }
                 }
             }
         }
@@ -970,18 +974,23 @@ impl HostContext {
                         .completed_at
                         .saturating_add(i64::try_from(budget.as_secs()).unwrap_or(i64::MAX)),
                 };
-                self.record_participation(
-                    lane,
-                    &observation,
-                    &json!({
+                let assessment = if lane == LaneId::Answer {
+                    json!({
                         "source":"validated_challenge","observed_at":outcome.completed_at,
                         "valid_until":observation.admit_before_unix,"completeness":"single_challenge",
-                        "observed_opportunities": if lane == LaneId::Answer { Some(1) } else { None },
-                        "locally_eligible": if lane == LaneId::Answer { Some(!challenge.answered) } else { None },
-                        "exclusion_reason": if lane == LaneId::Answer && challenge.answered { Some("already_answered") } else { None },
+                        "observed_opportunities":1,
+                        "locally_eligible":!challenge.answered,
+                        "exclusion_reason":if challenge.answered { Some("already_answered") } else { None },
                         "assessment_creates_model_work":false,"outcome":"unobserved"
-                    }),
-                )?;
+                    })
+                } else {
+                    json!({
+                        "source":"validated_challenge","observed_at":outcome.completed_at,
+                        "valid_until":observation.admit_before_unix,"completeness":"single_challenge",
+                        "assessment_creates_model_work":false,"outcome":"unobserved"
+                    })
+                };
+                self.record_participation(lane, &observation, &assessment)?;
                 let phase = if claim.shared_phase_locked {
                     "challenge:poll".to_owned()
                 } else {

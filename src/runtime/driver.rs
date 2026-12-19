@@ -722,7 +722,12 @@ impl HostAccess {
             let deadline = crate::protocol::ReadDeadline::seconds(read_http_seconds)?;
             let coalesce_key = self.ctx.challenge_coalesce_key(lane);
             let control = self.ctx.store.control()?;
-            let lane_stamp = self.ctx.admission_stamp(lane)?;
+            let lane_stamp = AdmissionStampSnapshot {
+                account_generation: control.generation,
+                lane_control_revision: self.ctx.store.lane_control(lane)?.control_revision,
+                authority_epoch: self.ctx.authority_epoch,
+                lane_config_revision: self.ctx.config.lane_revision(lane)?,
+            };
             self.ctx.sequence = self
                 .ctx
                 .sequence
@@ -779,16 +784,9 @@ impl HostAccess {
             };
             self.ctx.heartbeat()?;
 
-            let batch_inputs: Vec<(LaneId, i64, AdmissionStampSnapshot, i64)> = group
+            let batch_inputs: Vec<(LaneId, i64, AdmissionStampSnapshot)> = group
                 .iter()
-                .map(|c| {
-                    (
-                        c.lane,
-                        c.base_deadline,
-                        c.lane_stamp.clone(),
-                        self.ctx.authority_epoch as i64,
-                    )
-                })
+                .map(|c| (c.lane, c.base_deadline, c.lane_stamp.clone()))
                 .collect();
             let admitted = self.ctx.store.reserve_ordinary_challenge_batch(
                 &self.ctx.config,
