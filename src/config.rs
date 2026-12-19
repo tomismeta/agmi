@@ -2949,10 +2949,42 @@ impl Config {
     }
     pub(crate) fn discovery_poll_seconds(&self, kind: LaneId, jitter: u64) -> u64 {
         let schedule = self.schedule(kind);
-        schedule
-            .poll_seconds
-            .saturating_add(jitter)
-            .min((schedule.observation_max_age_seconds / 2).max(1))
+        crate::decision::pacing::base_cadence(
+            schedule.poll_seconds,
+            schedule.observation_max_age_seconds,
+            schedule.jitter_seconds.max(jitter),
+            crate::decision::pacing::ReadPurpose::Targeted,
+            jitter,
+        )
+        .delay
+    }
+
+    pub(crate) fn ordinary_discovery_spread_window(&self, kind: LaneId) -> u64 {
+        let schedule = self.schedule(kind);
+        crate::decision::pacing::ordinary_spread_window(
+            schedule.poll_seconds,
+            schedule.observation_max_age_seconds,
+            schedule.jitter_seconds,
+        )
+    }
+
+    pub(crate) fn ordinary_discovery_cadence(
+        &self,
+        kind: LaneId,
+        raw_stagger: u64,
+    ) -> crate::decision::pacing::BaseCadence {
+        let schedule = self.schedule(kind);
+        crate::decision::pacing::base_cadence(
+            schedule.poll_seconds,
+            schedule.observation_max_age_seconds,
+            schedule.jitter_seconds,
+            crate::decision::pacing::ReadPurpose::Ordinary,
+            raw_stagger,
+        )
+    }
+
+    pub(crate) fn ordinary_discovery_max_ceiling_seconds(&self, kind: LaneId) -> u64 {
+        self.ordinary_discovery_cadence(kind, 0).max_delay
     }
     pub(crate) fn preparation(&self, kind: LaneId) -> Option<Preparation> {
         match kind {

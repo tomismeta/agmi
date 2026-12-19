@@ -76,6 +76,7 @@ impl HostAccess {
                 fresh_pace: std::array::from_fn(|_| None),
                 last_wait: std::array::from_fn(|_| None),
                 spool_busy_streak: [0; LaneId::COUNT],
+                ordinary_base_deadline: [None; LaneId::COUNT],
             },
             lanes: NativeLanes::default(),
         })
@@ -225,6 +226,7 @@ impl HostContext {
                         self.store
                             .retire_answerloop_runs(&self.config, "answerloop_disabled")?;
                     }
+                    self.ordinary_base_deadline = [None; LaneId::COUNT];
                     self.store.reschedule_all_reads(&self.config)?;
                     self.store.event("config_reloaded", None)?;
                 } else if origin_changed {
@@ -307,15 +309,58 @@ impl HostContext {
                 .is_none_or(|plan| plan.lane(kind).discovery))
     }
 
-    pub(in crate::runtime) fn discovered(&mut self, kind: LaneId) -> Result<()> {
+    pub(in crate::runtime) fn consume_once_discovery(&mut self, kind: LaneId) {
         if let Some(plan) = self.once.as_mut() {
             plan.lane_mut(kind).discovery = false;
         }
-        self.store.defer(
-            kind,
-            self.config
-                .discovery_poll_seconds(kind, self.jitter(kind, "poll")),
-        )
+    }
+
+    pub(in crate::runtime) fn ordinary_discovery_delay(&self, kind: LaneId, phase: &str) -> u64 {
+        let spread_window = self.config.ordinary_discovery_spread_window(kind);
+        let raw_stagger = stagger(&self.config, spread_window, phase);
+        self.config
+            .ordinary_discovery_cadence(kind, raw_stagger)
+            .delay
+    }
+
+    pub(in crate::runtime) fn persist_ordinary_discovery_base(
+        &mut self,
+        kind: LaneId,
+        anchor_at: i64,
+        phase: &str,
+    ) -> Result<i64> {
+        let delay = self.ordinary_discovery_delay(kind, phase);
+        let deadline = anchor_at
+            .saturating_add(crate::decision::pacing::sat_i64(delay))
+            .saturating_add(1);
+        self.store.defer_until(kind, deadline)?;
+        self.ordinary_base_deadline[crate::runtime::registry::lane_index(kind)] = Some(deadline);
+        Ok(deadline)
+    }
+
+    pub(in crate::runtime) fn discovered(&mut self, kind: LaneId) -> Result<()> {
+        self.consume_once_discovery(kind);
+        let phase = format!("{}:poll", kind.as_str());
+        let _ = self.persist_ordinary_discovery_base(kind, now(), &phase)?;
+        Ok(())
+    }
+
+    /// Re-anchor ordinary cadence when a slow ordinary discovery response or delayed
+    /// collection finishes on or after its launch-anchored base deadline, preventing an
+    /// immediate tight re-poll while leaving targeted reads untouched.
+    pub(in crate::runtime) fn record_ordinary_discovery_applied(
+        &mut self,
+        kind: LaneId,
+        applied_at: i64,
+    ) -> Result<()> {
+        let idx = crate::runtime::registry::lane_index(kind);
+        if let Some(base_deadline) = self.ordinary_base_deadline[idx]
+            && applied_at >= base_deadline
+        {
+            let phase = format!("{}:poll", kind.as_str());
+            let _ = self.persist_ordinary_discovery_base(kind, applied_at, &phase)?;
+        }
+        Ok(())
     }
 
     pub(in crate::runtime) fn model_allowed(&self, kind: LaneId) -> bool {

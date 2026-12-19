@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 8 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 9 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",
@@ -169,6 +169,14 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Rebind.protocol_step_preserves_supported_and_decreases_rank",
     "Agmi.Rebind.verification_failure_is_uncertain",
     "Agmi.Rebind.supported_ready_reaches_complete_in_five_steps",
+    # Pacing (7)
+    "Agmi.Pacing.targeted_matches_half_age_cap",
+    "Agmi.Pacing.ordinary_delay_bounded_by_max_delay",
+    "Agmi.Pacing.ordinary_preserves_nominal_headroom",
+    "Agmi.Pacing.server_floor_always_dominates",
+    "Agmi.Pacing.backoff_floor_always_dominates",
+    "Agmi.Pacing.failure_backoff_ignores_schedule",
+    "Agmi.Pacing.healthy_success_bounded_above",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -237,8 +245,18 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::rebind::kani_proofs::rb_protocol_fencing_and_monotonic_progress",
         "decision::rebind::kani_proofs::rb_relocation_and_delegation_boundaries",
         "decision::rebind::kani_proofs::rb_witness_sequence_and_identity_safety",
+        # pacing (3)
+        "decision::pacing::kani_proofs::p_targeted_matches_half_age",
+        "decision::pacing::kani_proofs::p_ordinary_bounds_and_headroom",
+        "decision::pacing::kani_proofs::p_durable_deadline_floors_and_clamp",
     }
 )
+
+# Exact number of Kani harnesses containing `kani::cover!` statements (all kernels except
+# `origin_routing` and `rebind`). Kani 0.68.0 `--output-format terse` emits one
+# `** X of Y cover properties satisfied` line per harness that declares cover properties.
+EXPECTED_KANI_COVER_SUMMARIES = 46
+KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 
 def strip_lean_comments_and_protocol_strings(
@@ -482,7 +500,21 @@ def cmd_kani(args: argparse.Namespace) -> int:
     summary = f"Complete - {total} successfully verified harnesses, 0 failures, {total} total."
     if summary not in text:
         raise SystemExit(f"Missing expected Kani summary line: {summary}")
-    print(f"Verified exact Kani harness inventory ({total}/{total}).")
+
+    cover_matches = KANI_COVER_SUMMARY_RE.findall(text)
+    if len(cover_matches) != EXPECTED_KANI_COVER_SUMMARIES:
+        raise SystemExit(
+            f"Kani cover summary count drift: expected {EXPECTED_KANI_COVER_SUMMARIES}, "
+            f"saw {len(cover_matches)}"
+        )
+    unsatisfied = [(int(sat), int(tot)) for sat, tot in cover_matches if int(tot) == 0 or int(sat) != int(tot)]
+    if unsatisfied:
+        raise SystemExit(f"Kani non-vacuity failure: unsatisfied cover properties {unsatisfied}")
+    total_covers = sum(int(tot) for _, tot in cover_matches)
+    print(
+        f"Verified exact Kani harness inventory ({total}/{total}, "
+        f"{len(cover_matches)} cover summaries, {total_covers}/{total_covers} cover properties satisfied)."
+    )
     return 0
 
 

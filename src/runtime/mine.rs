@@ -80,6 +80,7 @@ impl MineLane {
                 )?;
             }
         } else {
+            services.record_ordinary_discovery_applied()?;
             self.observed = Some(ObservedChallenge {
                 challenge,
                 observation,

@@ -277,24 +277,48 @@ fn queued_policy_and_all_lane_budget_bounds_validate() {
 fn observation_freshness_is_independent_and_refresh_caps_include_jitter() {
     let mut config = Config::default();
     for kind in LaneId::ALL {
+        // Targeted pacing stays clamped at half observation_max_age_seconds.
         assert_eq!(config.discovery_poll_seconds(kind, 30), 60);
+        // Ordinary background discovery spreads deterministically across [60, 90] at defaults.
+        assert_eq!(config.ordinary_discovery_spread_window(kind), 30);
+        assert_eq!(config.ordinary_discovery_cadence(kind, 0).delay, 60);
+        assert_eq!(config.ordinary_discovery_cadence(kind, 30).delay, 90);
+        assert_eq!(config.ordinary_discovery_max_ceiling_seconds(kind), 90);
     }
     config.capabilities.answer.timeouts.read_http_seconds = 1;
     config.capabilities.answer.schedule.poll_seconds = 30;
     assert_eq!(config.discovery_poll_seconds(LaneId::Answer, 0), 30);
     assert_eq!(config.discovery_poll_seconds(LaneId::Answer, 90), 60);
+    assert_eq!(
+        config.ordinary_discovery_cadence(LaneId::Answer, 0).delay,
+        30
+    );
+    assert_eq!(
+        config.ordinary_discovery_cadence(LaneId::Answer, 30).delay,
+        60
+    );
     config
         .capabilities
         .answer
         .schedule
         .observation_max_age_seconds = 10;
     assert_eq!(config.discovery_poll_seconds(LaneId::Answer, 90), 5);
+    assert_eq!(config.ordinary_discovery_spread_window(LaneId::Answer), 2);
+    assert_eq!(
+        config.ordinary_discovery_cadence(LaneId::Answer, 90).delay,
+        7
+    );
     config
         .capabilities
         .answer
         .schedule
         .observation_max_age_seconds = 1;
     assert_eq!(config.discovery_poll_seconds(LaneId::Answer, 90), 1);
+    assert_eq!(config.ordinary_discovery_spread_window(LaneId::Answer), 0);
+    assert_eq!(
+        config.ordinary_discovery_cadence(LaneId::Answer, 90).delay,
+        1
+    );
     for invalid in [0, u64::MAX] {
         for kind in LaneId::ALL {
             let mut config = Config::default();

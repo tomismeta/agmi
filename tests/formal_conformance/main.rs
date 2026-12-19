@@ -6,6 +6,7 @@ mod fairness;
 mod lifecycle;
 mod origin_routing;
 mod outcome;
+mod pacing;
 mod rebind;
 mod reconciliation;
 mod update_policy;
@@ -111,6 +112,7 @@ struct BranchCoverage {
     update_policy: update_policy::Coverage,
     origin_routing: origin_routing::Coverage,
     rebind: rebind::Coverage,
+    pacing: pacing::Coverage,
 }
 
 impl BranchCoverage {
@@ -123,6 +125,7 @@ impl BranchCoverage {
         self.update_policy.assert_complete();
         self.origin_routing.assert_complete();
         self.rebind.assert_complete();
+        self.pacing.assert_complete();
     }
 
     fn total(&self) -> usize {
@@ -134,6 +137,7 @@ impl BranchCoverage {
             + self.update_policy.total()
             + self.origin_routing.total()
             + self.rebind.total()
+            + self.pacing.total()
     }
 }
 
@@ -151,6 +155,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     update_policy::push_vectors(&mut sink, &mut cov.update_policy);
     origin_routing::push_vectors(&mut sink, &mut rng, &mut cov.origin_routing);
     rebind::push_vectors(&mut sink, &mut rng, &mut cov.rebind);
+    pacing::push_vectors(&mut sink, &mut rng, &mut cov.pacing);
 
     cov.assert_complete();
     (sink.into_vec(), cov)

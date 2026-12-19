@@ -873,6 +873,7 @@ pub(super) struct HostContext {
     fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
     last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
     spool_busy_streak: [u32; LaneId::COUNT],
+    ordinary_base_deadline: [Option<i64>; LaneId::COUNT],
 }
 
 /// Top-level runtime owner separating shared host context from per-lane actors

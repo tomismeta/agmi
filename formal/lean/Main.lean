@@ -1439,6 +1439,42 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       Json.bool (Agmi.Rebind.ordinaryUnpausedWriterCanDispatch s),
       Json.str (toString (Agmi.Rebind.progressRank s.phase))
     ])
+  | "P.base_cadence" =>
+    if args.size != 5 then
+      throw "P.base_cadence expects 5 arguments"
+    let poll ← parseU64 args[0]!
+    let maxAge ← parseU64 args[1]!
+    let jitter ← parseU64 args[2]!
+    let purposeOrd ← parseU8 args[3]!
+    let purpose ← match purposeOrd.val with
+      | 0 => pure Agmi.Pacing.ReadPurpose.ordinary
+      | 1 => pure Agmi.Pacing.ReadPurpose.targeted
+      | _ => throw "invalid Pacing.ReadPurpose"
+    let rawStagger ← parseU64 args[4]!
+    let res := Agmi.Pacing.baseCadence poll maxAge jitter purpose rawStagger
+    pure (Json.arr #[
+      Json.str (toString res.delay.val),
+      Json.str (toString res.maxDelay.val),
+      Json.str (toString res.spreadWindow.val)
+    ])
+  | "P.clamp_deadline" =>
+    if args.size != 6 then
+      throw "P.clamp_deadline expects 6 arguments"
+    let persistedNextAt ← parseStrictI64Str (← match args[0]! with | Json.str s => pure s | _ => throw "expected i64 str")
+    let lastSuccessAt ← parseOption (fun j => match j with | Json.str s => parseStrictI64Str s | _ => throw "expected i64 str") args[1]!
+    let backoffFailures ← parseU32 args[2]!
+    let backoffNextAt ← parseStrictI64Str (← match args[3]! with | Json.str s => pure s | _ => throw "expected i64 str")
+    let serverNotBefore ← parseStrictI64Str (← match args[4]! with | Json.str s => pure s | _ => throw "expected i64 str")
+    let maxCeilingSeconds ← parseU64 args[5]!
+    let res := Agmi.Pacing.clampDurableDeadline {
+      persistedNextAt := persistedNextAt,
+      lastSuccessAt := lastSuccessAt,
+      backoffFailures := backoffFailures,
+      backoffNextAt := backoffNextAt,
+      serverNotBefore := serverNotBefore,
+      maxCeilingSeconds := maxCeilingSeconds
+    }
+    pure (encodeI64 res)
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

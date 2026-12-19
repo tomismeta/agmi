@@ -378,13 +378,10 @@ impl Store {
         lane: LaneId,
         backoff: &ReadBackoff,
     ) -> Result<i64> {
-        // Failed discovery owns its retry clock. Older journals may also contain
-        // a copy in the lane cadence; that copy must not survive a policy change.
-        let local = if backoff.failures > 0 {
-            backoff.next_at
+        let success: Option<i64> = if backoff.failures > 0 {
+            None
         } else {
-            let success: Option<i64> = self
-                .db
+            self.db
                 .query_row(
                     "SELECT last_success_at FROM read_state
                 WHERE owner=?1 AND purpose='discovery' AND resource=?2 AND retired=0",
@@ -399,29 +396,29 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()?
-                .flatten();
-            let cadence = self.next_at(lane)?;
-            // Old persisted poll deadlines may exceed the observation's new
-            // refresh budget. Clamp only successful cadence, never a read
-            // backoff or server floor, and never rebase from the current time.
-            let cadence = success.map_or(cadence, |at| {
-                cadence.min(
-                    at.saturating_add(
-                        config
-                            .discovery_poll_seconds(lane, config.schedule(lane).jitter_seconds)
-                            .min(i64::MAX as u64) as i64,
-                    )
-                    .saturating_add(1),
-                )
-            });
-            cadence.max(backoff.next_at)
+                .flatten()
+        };
+        let persisted_next_at = if backoff.failures > 0 {
+            0
+        } else {
+            self.next_at(lane)?
         };
         let endpoint = if lane == LaneId::Judge {
             Endpoint::Assignments
         } else {
             Endpoint::Challenge
         };
-        Ok(local.max(self.request_not_before(config, endpoint, None)?))
+        let server_not_before = self.request_not_before(config, endpoint, None)?;
+        Ok(crate::decision::pacing::clamp_durable_deadline(
+            crate::decision::pacing::DurableDeadlineInput {
+                persisted_next_at,
+                last_success_at: success,
+                backoff_failures: backoff.failures,
+                backoff_next_at: backoff.next_at,
+                server_not_before,
+                max_ceiling_seconds: config.ordinary_discovery_max_ceiling_seconds(lane),
+            },
+        ))
     }
 
     fn has_stamped_operation_read(&self, key: &ReadKey) -> Result<bool> {

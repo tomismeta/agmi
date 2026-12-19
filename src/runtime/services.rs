@@ -45,6 +45,10 @@ macro_rules! common_services {
             pub(super) fn discovered(&mut self) -> Result<()> {
                 self.host.discovered(LaneId::$lane)
             }
+            pub(super) fn record_ordinary_discovery_applied(&mut self) -> Result<()> {
+                self.host
+                    .record_ordinary_discovery_applied(LaneId::$lane, crate::store::now())
+            }
             pub(super) fn finish_read(
                 &mut self,
                 flight: &ReadFlight,

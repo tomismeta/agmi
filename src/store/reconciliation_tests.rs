@@ -948,18 +948,19 @@ fn discovery_refresh_clamps_only_successful_cadence_and_preserves_durable_floors
             .discovery_next_at(&config, LaneId::Judge, &store.read_backoff(&key).unwrap())
             .unwrap()
     };
-    assert_eq!(next(&store), at + 61);
+    // Ordinary ceiling at defaults (120/120/30) is 90s -> clamped to at + 91.
+    assert_eq!(next(&store), at + 91);
     store.db.execute(
         "UPDATE read_state SET local_next_at=?1,server_not_before=?2,retained_conservative_floor=?3
         WHERE owner='judge' AND purpose='discovery'",
-        params![at + 70, at + 80, at + 90],
+        params![at + 95, at + 105, at + 115],
     ).unwrap();
-    assert_eq!(next(&store), at + 90);
+    assert_eq!(next(&store), at + 115);
     drop(store);
     store = Store::open(&config).unwrap();
     store.recover().unwrap();
     store.reschedule_all_reads(&config).unwrap();
-    assert_eq!(next(&store), at + 90);
+    assert_eq!(next(&store), at + 115);
     store
         .db
         .execute(

@@ -3647,11 +3647,9 @@ impl Store {
             .optional()?
             .unwrap_or(0))
     }
+    #[cfg(test)]
     pub(crate) fn defer(&self, kind: LaneId, seconds: u64) -> Result<()> {
-        self.continuity()?;
-        self.db.execute("INSERT INTO schedule(kind,next_at) VALUES (?1,?2) ON CONFLICT(kind) DO UPDATE SET next_at=excluded.next_at",
-            params![kind.as_str(),not_before(seconds)])?;
-        Ok(())
+        self.defer_until(kind, not_before(seconds))
     }
 
     pub(crate) fn judge_inventory_offset(&self) -> Result<u64> {
@@ -3719,7 +3717,6 @@ impl Store {
         )?)
     }
 
-    #[cfg(test)]
     pub(crate) fn defer_until(&self, kind: LaneId, deadline: i64) -> Result<()> {
         self.continuity()?;
         self.db.execute(

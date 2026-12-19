@@ -307,12 +307,88 @@ async fn observation_age_uses_original_completion_and_not_transport_timeout() {
     );
     assert_eq!(observation.admit_before_unix, flight.completed_at + 40);
     runtime.discovered(LaneId::Answer).unwrap();
-    assert!(runtime.ctx.store.next_at(LaneId::Answer).unwrap() <= now() + 21);
+    // With observation_max_age_seconds=40, ordinary cadence is [20, 30] (+1s rounding -> <= 31s)
+    // while keeping >= 9s nominal freshness headroom below 40s.
+    let scheduled = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    assert!(scheduled >= now() + 20 && scheduled <= now() + 31);
     let mut expired = observation;
     expired.admit_before = Instant::now() - Duration::from_secs(1);
     assert!(
         !runtime
             .scoped_observation_current(LaneId::Answer, &expired)
             .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_rebasing_targeted() {
+    // Verify distinct accounts actually spread across [60, 90] at defaults (120/120/30)
+    // instead of collapsing to 60s.
+    let mut observed_delays = std::collections::BTreeSet::new();
+    for i in 0u8..16 {
+        let (_temp, mut runtime, _stop) = fixture_with(Config::default());
+        runtime.ctx.config.network.address = format!("poa1{:032x}", i);
+        runtime
+            .ctx
+            .config
+            .capabilities
+            .answer
+            .schedule
+            .jitter_seconds = 30;
+        let d = runtime.ordinary_discovery_delay(LaneId::Answer, "answer:poll");
+        assert!((60..=90).contains(&d), "delay {d} outside [60, 90]");
+        observed_delays.insert(d);
+    }
+    assert!(
+        observed_delays.len() > 1,
+        "accounts must spread deterministically across [60, 90], saw {observed_delays:?}"
+    );
+
+    // Verify slow ordinary application re-anchors past an overdue launch base deadline,
+    // while healthy on-time application keeps the launch-anchored deadline and offline
+    // projection/wake/OncePlan agree on the exact durable deadline.
+    let mut config = Config::default();
+    config.capabilities.answer.schedule.jitter_seconds = 0;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let t0 = now();
+    let launch_base = runtime
+        .persist_ordinary_discovery_base(LaneId::Answer, t0, "answer:poll")
+        .unwrap();
+    assert_eq!(launch_base, t0 + 61);
+
+    // On-time application keeps launch-anchored base.
+    runtime
+        .record_ordinary_discovery_applied(LaneId::Answer, t0 + 5)
+        .unwrap();
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        launch_base
+    );
+
+    // Simulate a launch 70s in the past whose completion applies at now() (overrun).
+    let applied_at = now();
+    let past_base = runtime
+        .persist_ordinary_discovery_base(LaneId::Answer, applied_at - 70, "answer:poll")
+        .unwrap();
+    assert_eq!(past_base, applied_at - 9);
+    runtime
+        .record_ordinary_discovery_applied(LaneId::Answer, applied_at)
+        .unwrap();
+    let reanchored = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+    assert_eq!(reanchored, applied_at + 61);
+
+    // Offline projection and discovery_next_at agree on the durable deadline after reset_read.
+    let key = HostContext::discovery_key(LaneId::Answer);
+    runtime.ctx.store.reset_read(&key).unwrap();
+    let backoff = runtime.ctx.store.read_backoff(&key).unwrap();
+    let durable = runtime
+        .ctx
+        .store
+        .discovery_next_at(&runtime.ctx.config, LaneId::Answer, &backoff)
+        .unwrap();
+    assert_eq!(durable, reanchored);
+    assert_eq!(
+        runtime.ctx.store.status(&runtime.ctx.config).unwrap()["work"]["answer"]["next_at"],
+        durable
     );
 }

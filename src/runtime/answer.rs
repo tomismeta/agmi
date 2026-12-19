@@ -140,6 +140,7 @@ impl AnswerLane {
                 }
             }
             None => {
+                services.record_ordinary_discovery_applied()?;
                 if self.answerloop.occupied() {
                     services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
                 }

@@ -849,7 +849,7 @@ fn describe(path: &str, value: &Value, onboarding: Option<&Value>, settings: &mu
     if path.ends_with(".schedule.observation_max_age_seconds") {
         setting["minimum"] = json!(1);
         setting["description"] = json!(
-            "Maximum discovery evidence age from original read completion, independent of HTTP deadlines. Successful polling is clamped to half this age; retry floors still apply."
+            "Maximum discovery evidence age from original read completion, independent of HTTP deadlines. Targeted revalidation clamps to half this age; ordinary background discovery starts at up to half this age plus bounded deterministic spread within nominal freshness headroom; retry floors still apply."
         );
     }
     if path.starts_with("network.api.") {

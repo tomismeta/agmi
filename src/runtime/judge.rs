@@ -437,6 +437,9 @@ impl JudgeLane {
                     inventory.more = false;
                     self.clear_target_cursor();
                 }
+                if active_target.is_none() {
+                    services.record_ordinary_discovery_applied()?;
+                }
                 if active_target.is_none()
                     && let Some(inventory) = self.inventory.as_ref()
                 {
