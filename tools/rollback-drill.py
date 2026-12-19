@@ -16,15 +16,15 @@ import threading
 import time
 from pathlib import Path
 
-PRIOR_V051 = {
-    "package_version": "0.5.1",
-    "commit": "62fd1f1acb8523a275ce51043ebf5688d9a43bef",
+PRIOR_V060 = {
+    "package_version": "0.6.0",
+    "commit": "5a9bf41a0fb05a0aa5916d9ad3d3d9868e09dec5",
     "target": "x86_64-unknown-linux-musl",
     "journal_schema": "5",
     "update_protocol": "1",
     "source_dirty": "clean",
     "profile": "release",
-    "binary_sha256": "56703dbf5e8198eb6bb8b24ad2ccff799dccfe88e502241b234f408bb9cb1025",
+    "binary_sha256": "d3fcc977a291c251e148010185cab9652c2f6800d981d4765aece988cd0ec873",
 }
 
 
@@ -71,13 +71,13 @@ def validate_binaries(
     expected_cand_version: str | None = None,
     expected_cand_commit: str | None = None,
 ):
-    pinned_alias = prior_arg == "v0.5.1"
+    pinned_alias = prior_arg == "v0.6.0"
     if pinned_alias:
         env_prior = os.environ.get("AGMI_PRIOR_BIN")
         if not env_prior:
-            raise SystemExit("--prior v0.5.1 requires AGMI_PRIOR_BIN pointing to the verified v0.5.1 binary")
+            raise SystemExit("--prior v0.6.0 requires AGMI_PRIOR_BIN pointing to the verified v0.6.0 binary")
         prior_abs = abs_non_symlink_regular(env_prior, "prior")
-        expected_prior_sha = PRIOR_V051["binary_sha256"]
+        expected_prior_sha = PRIOR_V060["binary_sha256"]
     else:
         prior_abs = abs_non_symlink_regular(prior_arg, "prior")
         expected_prior_sha = (prior_sha_arg or os.environ.get("AGMI_PRIOR_SHA256") or "").strip().lower()
@@ -123,35 +123,35 @@ def validate_binaries(
         )
 
     prior_matches_pinned = all(
-        prior_m.get(k) == PRIOR_V051[k]
+        prior_m.get(k) == PRIOR_V060[k]
         for k in ("package_version", "commit", "target", "source_dirty", "profile")
-    ) and prior_sha == PRIOR_V051["binary_sha256"]
+    ) and prior_sha == PRIOR_V060["binary_sha256"]
 
     cand_is_release_musl = (
-        cand_m.get("target") == PRIOR_V051["target"]
+        cand_m.get("target") == PRIOR_V060["target"]
         and cand_m.get("profile") == "release"
         and cand_m.get("source_dirty") == "clean"
-        and cand_m.get("package_version") != PRIOR_V051["package_version"]
-        and cand_m.get("commit") != PRIOR_V051["commit"]
+        and cand_m.get("package_version") != PRIOR_V060["package_version"]
+        and cand_m.get("commit") != PRIOR_V060["commit"]
     )
 
     if pinned_alias and not prior_matches_pinned:
-        raise SystemExit(f"prior v0.5.1 manifest/digest mismatch: {prior_m} sha={prior_sha}")
+        raise SystemExit(f"prior v0.6.0 manifest/digest mismatch: {prior_m} sha={prior_sha}")
 
     if not allow_rehearsal:
         if not prior_matches_pinned:
             raise SystemExit(
-                f"release acceptance requires exact pinned prior v0.5.1 tuple (use --allow-rehearsal for other priors): {prior_m}"
+                f"release acceptance requires exact pinned prior v0.6.0 tuple (use --allow-rehearsal for other priors): {prior_m}"
             )
         if not cand_is_release_musl:
             raise SystemExit(
-                f"release acceptance requires clean release {PRIOR_V051['target']} candidate distinct from prior v0.5.1: {cand_m}"
+                f"release acceptance requires clean release {PRIOR_V060['target']} candidate distinct from prior v0.6.0: {cand_m}"
             )
         mode = "release_acceptance"
     else:
-        if prior_m.get("package_version") != PRIOR_V051["package_version"] or prior_m.get("commit") != PRIOR_V051["commit"]:
+        if prior_m.get("package_version") != PRIOR_V060["package_version"] or prior_m.get("commit") != PRIOR_V060["commit"]:
             raise SystemExit(
-                f"rehearsal prior must still match v0.5.1 version/commit ({PRIOR_V051['package_version']}@{PRIOR_V051['commit']}): {prior_m}"
+                f"rehearsal prior must still match v0.6.0 version/commit ({PRIOR_V060['package_version']}@{PRIOR_V060['commit']}): {prior_m}"
             )
         mode = "rehearsal"
 

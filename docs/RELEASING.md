@@ -11,12 +11,12 @@ End-to-end release, offline Ed25519 signing, verification, and key-rotation runb
    ```sh
    tools/local-gates.sh --prior /path/to/verified-prior-agmi --prior-sha256 <prior-sha256> --rehearsal
    ```
-   Local rehearsal is **not** release acceptance. Full 15/15 release acceptance (including Case 13's bidirectional update-advisory boundary, Case 14's `.origins.toml` fallback rollback, and Case 15's sibling telemetry/metadata bidirectional rollback) runs in Linux CI (`acceptance-n-minus-one`) or on a clean disposable Linux UID (`AGMI_ROLLBACK_ISOLATED_UID=1`, non-root, `HOME` matching passwd home, **no** `--allow-rehearsal`) against the exact pinned `v0.5.1` binary and the qualified clean release `x86_64-unknown-linux-musl` candidate binary:
+   Local rehearsal is **not** release acceptance. Full 15/15 release acceptance (including Case 13's bidirectional update-advisory boundary, Case 14's `.origins.toml` fallback rollback, and Case 15's sibling telemetry/metadata bidirectional rollback) runs in Linux CI (`acceptance-n-minus-one`) or on a clean disposable Linux UID (`AGMI_ROLLBACK_ISOLATED_UID=1`, non-root, `HOME` matching passwd home, **no** `--allow-rehearsal`) against the exact pinned `v0.6.0` binary and the qualified clean release `x86_64-unknown-linux-musl` candidate binary:
    ```sh
    AGMI_ROLLBACK_ISOLATED_UID=1 \
-   AGMI_PRIOR_BIN=/path/to/verified-v0.5.1-agmi \
+   AGMI_PRIOR_BIN=/path/to/verified-v0.6.0-agmi \
    python3 -B tools/rollback-drill.py \
-     --prior v0.5.1 \
+     --prior v0.6.0 \
      --candidate /path/to/qualified-musl-release-agmi \
      --candidate-sha256 <candidate-binary-sha256> \
      --expected-candidate-commit <40-lowerhex-commit>
