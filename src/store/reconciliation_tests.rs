@@ -2424,6 +2424,83 @@ fn peek_advance_empty_aborts_cursor_write_when_pass_invalidated_by_external_comm
         after_cursor, before_cursor,
         "DS-M1: invalidated pass must abort PeekAdvanceEmpty cursor persistence"
     );
+
+    let gap_path = config.state_dir.join("state.sqlite3");
+    let _sql_gap_guard = super::PeekAdvanceGapGuard::install(move || {
+        let conn = rusqlite::Connection::open(&gap_path).unwrap();
+        conn.execute(
+            "UPDATE lane_observations SET challenge=json_set(challenge,'$.sql_gap',1) WHERE lane='mine'",
+            [],
+        )
+        .unwrap();
+    });
+    let mut pass_sql_gap = crate::store::ReconciliationPass::default();
+    let offer_sql_gap = store
+        .recovery_head_offer(
+            &config,
+            LaneId::Answer,
+            at,
+            &mut pass_sql_gap,
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    drop(_sql_gap_guard);
+    assert!(offer_sql_gap.is_none());
+    assert!(
+        pass_sql_gap.invalidated,
+        "R3-DS2: concurrent write in snapshot-to-write gap must invalidate pass"
+    );
+    let after_sql_gap_cursor: String = store
+        .db
+        .query_row(
+            "SELECT CAST(cursor AS TEXT) FROM schedule WHERE kind='reconciliation:answer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_sql_gap_cursor, before_cursor,
+        "R3-DS2: concurrent write in snapshot-to-write gap must abort PeekAdvanceEmpty SQLite cursor write"
+    );
+
+    let eph_gap_path = config.state_dir.join("state.sqlite3");
+    let _eph_gap_guard = super::PeekAdvanceGapGuard::install(move || {
+        let conn = rusqlite::Connection::open(&eph_gap_path).unwrap();
+        conn.execute(
+            "UPDATE lane_observations SET challenge=json_set(challenge,'$.eph_gap',1) WHERE lane='mine'",
+            [],
+        )
+        .unwrap();
+    });
+    let mut pass_eph_gap = crate::store::ReconciliationPass::default();
+    let mut eph = crate::runtime::read_planner::EphemeralPartialTraversal::default();
+    let before_eph = eph;
+    let blocked_job_only = 1u8 << crate::runtime::read_adapter::CLASS_JOB;
+    let offer_eph_gap = store
+        .recovery_head_offer(
+            &config,
+            LaneId::Answer,
+            at,
+            &mut pass_eph_gap,
+            blocked_job_only,
+            Some(&mut eph),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(_eph_gap_guard);
+    assert!(offer_eph_gap.is_none());
+    assert!(
+        pass_eph_gap.invalidated,
+        "R3-DS2: concurrent write in partial-class PeekAdvanceEmpty gap must invalidate pass"
+    );
+    assert_eq!(
+        eph, before_eph,
+        "R3-DS2: concurrent write in partial-class PeekAdvanceEmpty gap must NOT mutate ephemeral traversal state"
+    );
 }
 
 #[test]

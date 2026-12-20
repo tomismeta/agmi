@@ -1042,10 +1042,6 @@ impl Store {
         }
         drop(stmt);
 
-        let commit_cursors = persist_all || candidates.is_empty();
-        if commit_cursors && let (Some(dst), Some(updated)) = (ephemeral, eph_work) {
-            *dst = updated;
-        }
         let cursors = [
             (recent_name.as_str(), recent_cursor),
             (head_name.as_str(), head_cursor),
@@ -1057,28 +1053,53 @@ impl Store {
                 self.write_reconciliation_cursors(pass, cursors)?;
             }
             tx.commit()?;
-        } else if candidates.is_empty()
-            && !partial_class
-            && cursors.iter().any(|(_, c)| c.is_some())
-        {
-            let snapshot_stamp = self.reconciliation_database_stamp()?;
-            drop(tx);
-            let write_tx =
-                rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-            if self.reconciliation_database_stamp()? != snapshot_stamp {
-                if pass.database_stamp.is_some() {
-                    pass.invalidated = true;
-                }
-                return Ok(candidates);
+            if let (Some(dst), Some(updated)) = (ephemeral, eph_work) {
+                *dst = updated;
             }
-            if pass.database_stamp.is_some() {
-                self.recheck_reconciliation_database(pass)?;
+        } else if candidates.is_empty() {
+            let needs_ephemeral = partial_class && ephemeral.is_some() && eph_work.is_some();
+            let needs_sql = !partial_class && cursors.iter().any(|(_, c)| c.is_some());
+            if needs_ephemeral || needs_sql {
                 if pass.invalidated {
                     return Ok(candidates);
                 }
+                let snapshot_stamp = self.reconciliation_database_stamp()?;
+                drop(tx);
+                #[cfg(test)]
+                invoke_peek_advance_gap_hook();
+                if needs_ephemeral {
+                    if pass.database_stamp.is_some() {
+                        self.recheck_reconciliation_database(pass)?;
+                        if pass.invalidated {
+                            return Ok(candidates);
+                        }
+                    }
+                    if self.reconciliation_database_stamp()? != snapshot_stamp {
+                        pass.invalidated = true;
+                        return Ok(candidates);
+                    }
+                    if let (Some(dst), Some(updated)) = (ephemeral, eph_work) {
+                        *dst = updated;
+                    }
+                } else {
+                    let write_tx = rusqlite::Transaction::new_unchecked(
+                        &self.db,
+                        TransactionBehavior::Immediate,
+                    )?;
+                    if self.reconciliation_database_stamp()? != snapshot_stamp {
+                        pass.invalidated = true;
+                        return Ok(candidates);
+                    }
+                    if pass.database_stamp.is_some() {
+                        self.recheck_reconciliation_database(pass)?;
+                        if pass.invalidated {
+                            return Ok(candidates);
+                        }
+                    }
+                    self.write_reconciliation_cursors(pass, cursors)?;
+                    write_tx.commit()?;
+                }
             }
-            self.write_reconciliation_cursors(pass, cursors)?;
-            write_tx.commit()?;
         }
         Ok(candidates)
     }
@@ -1588,6 +1609,43 @@ impl Store {
             &mut ReconciliationPass::default(),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PEEK_ADVANCE_GAP_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn invoke_peek_advance_gap_hook() {
+    PEEK_ADVANCE_GAP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) struct PeekAdvanceGapGuard;
+
+#[cfg(test)]
+impl PeekAdvanceGapGuard {
+    pub(super) fn install(hook: impl FnMut() + 'static) -> Self {
+        PEEK_ADVANCE_GAP_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PeekAdvanceGapGuard {
+    fn drop(&mut self) {
+        PEEK_ADVANCE_GAP_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
 }
 

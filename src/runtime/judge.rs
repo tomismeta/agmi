@@ -145,6 +145,15 @@ struct TargetCursor {
     offset: u64,
 }
 
+struct TargetStep {
+    matched: bool,
+    page: crate::decision::reconciliation::Page,
+    current: bool,
+    more: bool,
+    terminal_paced: bool,
+    action: crate::decision::reconciliation::JudgeAction,
+}
+
 #[derive(Default)]
 pub(super) struct JudgeLane {
     read: Option<JudgeRead>,
@@ -186,16 +195,114 @@ impl JudgeLane {
             }
         })
     }
-    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
-        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget, judge};
-        if self.read.is_some()
-            || host.discovery_backed_off(LaneId::Judge)?
-            || !host.active(LaneId::Judge)?
-        {
+    fn eval_target_step(
+        inventory: Option<&Inventory>,
+        matches_target: impl Fn(&Target) -> bool,
+        kind: crate::decision::reconciliation::Target,
+        base_due: bool,
+        host: &super::host::HostContext,
+    ) -> Result<TargetStep> {
+        use crate::decision::reconciliation::{Page, judge};
+        let (matched, page, current, more) = match inventory {
+            Some(inv) if inv.target.as_ref().is_some_and(&matches_target) => {
+                let target = inv.target.as_ref().expect("matching target");
+                let (page, current) = Self::classify_target_page_with(inv, target, host)?;
+                (true, page, current, inv.more)
+            }
+            _ => (false, Page::None, false, false),
+        };
+        let terminal_paced = matched && matches!(page, Page::Partial | Page::Invalid) && !more;
+        let action = judge(kind, page, current, base_due && !terminal_paced);
+        Ok(TargetStep {
+            matched,
+            page,
+            current,
+            more,
+            terminal_paced,
+            action,
+        })
+    }
+    fn target_consume_would_hydrate(
+        inv: &Inventory,
+        target: &Target,
+        host: &super::host::HostContext,
+    ) -> Result<bool> {
+        let id = target.id();
+        if inv.skipped_ungradable.contains(id) {
             return Ok(false);
         }
+        let mut any_current = false;
+        for (index, entry) in inv.ids.iter().enumerate() {
+            if entry == id
+                && host.scoped_observation_current(LaneId::Judge, &inv.source(index).observation)?
+            {
+                any_current = true;
+                break;
+            }
+        }
+        if !any_current || !matches!(assignment_needs_hydration(&inv.response, id), Ok(true)) {
+            return Ok(false);
+        }
+        host.read_preflight_open(
+            &crate::store::ReadKey::Assignment {
+                assignment_id: id.to_owned(),
+            },
+            crate::endpoints::Endpoint::ExplorerTx,
+            Some(id),
+        )
+    }
+    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget};
+        if self.read.is_some() || host.stopping() {
+            return Ok(false);
+        }
+        let effective_ready = match self.ready.as_ref() {
+            Some(ready) if host.scoped_ready_current(LaneId::Judge, ready)? => Some(ready),
+            _ => None,
+        };
+        let inv_current = match self.inventory.as_ref() {
+            Some(inv) => Self::inventory_any_current_with(inv, host)?,
+            None => false,
+        };
+        let stale_paced_key = if !inv_current {
+            self.inventory
+                .as_ref()
+                .and_then(|inv| inv.target.as_ref())
+                .map(Target::fresh_key)
+        } else {
+            None
+        };
+        let effective_inventory = if inv_current {
+            self.inventory.as_ref()
+        } else {
+            None
+        };
+        let effective_selected = if inv_current {
+            self.selected.as_ref()
+        } else {
+            None
+        };
+        let active = host.active(LaneId::Judge)?;
+        let discovery_open = !host.discovery_backed_off(LaneId::Judge)?;
+        let pending_cleared = if active
+            && let Some(selected) = effective_selected
+            && let Some(pending) = self.model.pending_work()
+        {
+            matches!(
+                match_pending(
+                    &selected.assignment,
+                    pending,
+                    selected.observation.clone(),
+                    &host.config().lane_revision(LaneId::Judge)?,
+                    host.scoped_observation_current(LaneId::Judge, &selected.observation)?,
+                ),
+                PendingInputDecision::Unchanged(_) | PendingInputDecision::Retire(_)
+            )
+        } else {
+            false
+        };
         let mut targeted_handled = false;
-        if let Some(pending) = self.model.pending_work() {
+        if !pending_cleared && let Some(pending) = self.model.pending_work() {
             let excluded = host.config().capabilities.judge.mode == Mode::Off
                 || pending
                     .task
@@ -205,77 +312,107 @@ impl JudgeLane {
                     .is_some_and(|id| host.config().judging_assignment_excluded(id));
             if excluded {
                 targeted_handled = true;
-            } else if self.selected.is_none() {
+            } else if active && effective_selected.is_none() {
                 let key = pending.key;
-                let (matched, page, current, more) = match self.inventory.as_ref() {
-                    Some(inv)
-                        if matches!(
-                            inv.target.as_ref(),
-                            Some(Target::Pending(existing, _)) if existing == &key
-                        ) =>
-                    {
-                        let target = inv.target.as_ref().expect("matching pending target");
-                        let (page, current) = Self::classify_target_page_with(inv, target, host)?;
-                        (true, page, current, inv.more)
-                    }
-                    _ => (false, Page::None, false, false),
-                };
-                let due = host.can_fresh(
-                    LaneId::Judge,
-                    key.operation.operation_id,
-                    super::host::FreshTarget::Pending,
-                );
-                match judge(KTarget::Pending, page, current, due) {
-                    JudgeAction::Refresh => return Ok(true),
-                    JudgeAction::Pace => {
-                        if matched && more && current {
+                let op_id = key.operation.operation_id;
+                let fresh_kind = super::host::FreshTarget::Pending;
+                let base_due = stale_paced_key != Some((op_id, fresh_kind))
+                    && host.can_fresh(LaneId::Judge, op_id, fresh_kind);
+                let step = Self::eval_target_step(
+                    effective_inventory,
+                    |t| matches!(t, Target::Pending(existing, _) if existing == &key),
+                    KTarget::Pending,
+                    base_due,
+                    host,
+                )?;
+                let (matched, page, current, more) =
+                    (step.matched, step.page, step.current, step.more);
+                match step.action {
+                    JudgeAction::Consume => {
+                        if let Some(inv) = effective_inventory
+                            && let Some(target) = inv.target.as_ref()
+                            && Self::target_consume_would_hydrate(inv, target, host)?
+                        {
                             return Ok(true);
                         }
                         targeted_handled = true;
                     }
-                    JudgeAction::Consume | JudgeAction::ConfirmAbsent => {
+                    JudgeAction::ConfirmAbsent => {
                         targeted_handled = true;
+                    }
+                    JudgeAction::Pace => {
+                        if matched && more && current && discovery_open {
+                            return Ok(true);
+                        }
+                        targeted_handled = true;
+                    }
+                    JudgeAction::Refresh => {
+                        if matched && more && current && page == Page::Partial {
+                            if discovery_open {
+                                return Ok(true);
+                            }
+                            targeted_handled = true;
+                        } else if discovery_open {
+                            return Ok(true);
+                        }
                     }
                     JudgeAction::Idle => {}
                 }
             }
         }
         if !targeted_handled
-            && self.ready.is_none()
+            && effective_ready.is_none()
+            && active
             && let Some(op) = host.current_preparation_peek(LaneId::Judge)?
         {
-            let (matched, page, current, more) = match self.inventory.as_ref() {
-                Some(inv)
-                    if matches!(
-                        inv.target.as_ref(),
-                        Some(Target::Prepared(existing)) if existing.id == op.id
-                    ) =>
-                {
-                    let target = inv.target.as_ref().expect("matching prepared target");
-                    let (page, current) = Self::classify_target_page_with(inv, target, host)?;
-                    (true, page, current, inv.more)
-                }
-                _ => (false, Page::None, false, false),
-            };
-            let due = op.next_at <= host.deadline_now()
-                && host.can_fresh(LaneId::Judge, op.id, super::host::FreshTarget::Prepared);
-            match judge(KTarget::Prepared, page, current, due) {
-                JudgeAction::Refresh => return Ok(true),
-                JudgeAction::Pace => {
-                    if matched && more && current {
+            let fresh_kind = super::host::FreshTarget::Prepared;
+            let base_due = op.next_at <= host.deadline_now()
+                && stale_paced_key != Some((op.id, fresh_kind))
+                && host.can_fresh(LaneId::Judge, op.id, fresh_kind);
+            let step = Self::eval_target_step(
+                effective_inventory,
+                |t| matches!(t, Target::Prepared(existing) if existing.id == op.id),
+                KTarget::Prepared,
+                base_due,
+                host,
+            )?;
+            let (matched, page, current, more) = (step.matched, step.page, step.current, step.more);
+            match step.action {
+                JudgeAction::Consume => {
+                    if let Some(inv) = effective_inventory
+                        && let Some(target) = inv.target.as_ref()
+                        && Self::target_consume_would_hydrate(inv, target, host)?
+                    {
                         return Ok(true);
                     }
                     targeted_handled = true;
                 }
-                JudgeAction::Consume | JudgeAction::ConfirmAbsent => {
+                JudgeAction::ConfirmAbsent => {
                     targeted_handled = true;
+                }
+                JudgeAction::Pace => {
+                    if matched && more && current && discovery_open {
+                        return Ok(true);
+                    }
+                    targeted_handled = true;
+                }
+                JudgeAction::Refresh => {
+                    if matched && more && current && page == Page::Partial {
+                        if discovery_open {
+                            return Ok(true);
+                        }
+                        targeted_handled = true;
+                    } else if discovery_open {
+                        return Ok(true);
+                    }
                 }
                 JudgeAction::Idle => {}
             }
         }
         if !targeted_handled
+            && discovery_open
             && host.config().capabilities.judge.mode != Mode::Off
-            && let Some(inv) = self.inventory.as_ref()
+            && let Some(inv) = effective_inventory
             && let Some(target) = inv.target.as_ref()
         {
             let (page, current) = Self::classify_target_page_with(inv, target, host)?;
@@ -841,24 +978,20 @@ impl JudgeLane {
             } else if services.active()? && self.read.is_none() && self.selected.is_none() {
                 let op_id = key.operation.operation_id;
                 let fresh_kind = crate::runtime::host::FreshTarget::Pending;
-                let (matched, page, current, more) = match self.inventory.as_ref() {
-                    Some(inv)
-                        if matches!(
-                            inv.target.as_ref(),
-                            Some(Target::Pending(existing, _)) if existing == &key
-                        ) =>
-                    {
-                        let target = inv.target.as_ref().expect("matching pending target");
-                        let (page, current) = Self::classify_target_page(inv, target, services)?;
-                        (true, page, current, inv.more)
-                    }
-                    _ => (false, Page::None, false, false),
-                };
-                if matched && matches!(page, Page::Partial | Page::Invalid) && !more {
+                let base_due = services.can_fresh(op_id, fresh_kind);
+                let step = Self::eval_target_step(
+                    self.inventory.as_ref(),
+                    |t| matches!(t, Target::Pending(existing, _) if existing == &key),
+                    KTarget::Pending,
+                    base_due,
+                    services.host(),
+                )?;
+                if step.terminal_paced {
                     services.pace_fresh(op_id, fresh_kind);
                 }
-                let due = services.can_fresh(op_id, fresh_kind);
-                match judge(KTarget::Pending, page, current, due) {
+                let (matched, page, current, more) =
+                    (step.matched, step.page, step.current, step.more);
+                match step.action {
                     JudgeAction::Consume => {
                         targeted_handled = true;
                         services.clear_fresh_pace(op_id, fresh_kind);
@@ -934,25 +1067,20 @@ impl JudgeLane {
         {
             let op_id = op.id;
             let fresh_kind = crate::runtime::host::FreshTarget::Prepared;
-            let (matched, page, current, more) = match self.inventory.as_ref() {
-                Some(inv)
-                    if matches!(
-                        inv.target.as_ref(),
-                        Some(Target::Prepared(existing)) if existing.id == op_id
-                    ) =>
-                {
-                    let target = inv.target.as_ref().expect("matching prepared target");
-                    let (page, current) = Self::classify_target_page(inv, target, services)?;
-                    (true, page, current, inv.more)
-                }
-                _ => (false, Page::None, false, false),
-            };
-            if matched && matches!(page, Page::Partial | Page::Invalid) && !more {
+            let op_backoff = op.next_at > services.deadline_now();
+            let base_due = !op_backoff && services.can_fresh(op_id, fresh_kind);
+            let step = Self::eval_target_step(
+                self.inventory.as_ref(),
+                |t| matches!(t, Target::Prepared(existing) if existing.id == op_id),
+                KTarget::Prepared,
+                base_due,
+                services.host(),
+            )?;
+            if step.terminal_paced {
                 services.pace_fresh(op_id, fresh_kind);
             }
-            let op_backoff = op.next_at > services.deadline_now();
-            let due = !op_backoff && services.can_fresh(op_id, fresh_kind);
-            match judge(KTarget::Prepared, page, current, due) {
+            let (matched, page, current, more) = (step.matched, step.page, step.current, step.more);
+            match step.action {
                 JudgeAction::Consume => {
                     targeted_handled = true;
                     services.clear_fresh_pace(op_id, fresh_kind);

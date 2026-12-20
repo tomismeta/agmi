@@ -84,18 +84,27 @@ impl HostContext {
         self.store
             .retire_unsent_with_detail(binding, reason, detail)
     }
+    pub(in crate::runtime) fn read_preflight_open(
+        &self,
+        key: &ReadKey,
+        endpoint: Endpoint,
+        resource: Option<&str>,
+    ) -> Result<bool> {
+        let cutoff = self.deadline_now();
+        Ok(!self.stopping()
+            && self
+                .store
+                .request_not_before(&self.config, endpoint, resource)?
+                <= cutoff
+            && self.store.read_backoff(key)?.next_at <= cutoff)
+    }
     pub(in crate::runtime) fn discovery_backed_off(&self, lane: LaneId) -> Result<bool> {
         let key = Self::discovery_key(lane);
         let endpoint = match lane {
             LaneId::Answer | LaneId::Mine => Endpoint::Challenge,
             LaneId::Judge => Endpoint::Assignments,
         };
-        let cutoff = self.deadline_now();
-        Ok(self.store.read_backoff(&key)?.next_at > cutoff
-            || self
-                .store
-                .request_not_before(&self.config, endpoint, None)?
-                > cutoff)
+        Ok(!self.read_preflight_open(&key, endpoint, None)?)
     }
     pub(in crate::runtime) fn config(&self) -> &Config {
         &self.config

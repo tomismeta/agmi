@@ -537,14 +537,7 @@ impl HostContext {
         offset: Option<u64>,
         activity_kind: crate::protocol::ActivityKind,
     ) -> Result<Option<ReadFlight>> {
-        let cutoff = self.deadline_now();
-        if self.stopping()
-            || self
-                .store
-                .request_not_before(&self.config, endpoint, resource)?
-                > cutoff
-            || self.store.read_backoff(&key)?.next_at > cutoff
-        {
+        if !self.read_preflight_open(&key, endpoint, resource)? {
             return Ok(None);
         }
         let lease = if self.controller && self.once.is_none() {

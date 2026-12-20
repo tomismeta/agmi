@@ -3731,6 +3731,7 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
 
     let ans_hb_hits = Arc::new(AtomicUsize::new(0));
     let mine_hb_hits = Arc::new(AtomicUsize::new(0));
+    let mine_elig_hits = Arc::new(AtomicUsize::new(0));
     let judge_asgn_hits = Arc::new(AtomicUsize::new(0));
     let res_nonblock_hits = Arc::new(AtomicUsize::new(0));
     let res_block_hits = Arc::new(AtomicUsize::new(0));
@@ -3742,6 +3743,7 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
 
     let ah = Arc::clone(&ans_hb_hits);
     let mh = Arc::clone(&mine_hb_hits);
+    let me = Arc::clone(&mine_elig_hits);
     let ja = Arc::clone(&judge_asgn_hits);
     let rnb = Arc::clone(&res_nonblock_hits);
     let rb = Arc::clone(&res_block_hits);
@@ -3760,6 +3762,7 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
             };
             let ah = Arc::clone(&ah);
             let mh = Arc::clone(&mh);
+            let me = Arc::clone(&me);
             let ja = Arc::clone(&ja);
             let rnb = Arc::clone(&rnb);
             let rb = Arc::clone(&rb);
@@ -3786,6 +3789,9 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
                 } else if path.contains(&format!("/api/receipt/{}", "b".repeat(64))) {
                     mh.fetch_add(1, Ordering::Relaxed);
                     ("200 OK", "application/json", r#"{"status":"open"}"#)
+                } else if path.contains("/api/job/job-mine-elig") {
+                    me.fetch_add(1, Ordering::Relaxed);
+                    ("200 OK", "application/json", r#"{"state":"queued"}"#)
                 } else if path.contains("/api/hosted/assignments") {
                     ja.fetch_add(1, Ordering::Relaxed);
                     (
@@ -3852,11 +3858,33 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
     cfg.capabilities.answer.schedule.retry_seconds = 1;
     cfg.capabilities.mine.schedule.retry_seconds = 1;
     cfg.capabilities.judge.schedule.retry_seconds = 1;
+    cfg.capabilities.answer.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    cfg.capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.mine.participation.mode = crate::config::ParticipationMode::ParticipationFirst;
+    cfg.capabilities
+        .mine
+        .participation
+        .uncertainty_grace_seconds = 0;
+    cfg.capabilities
+        .mine
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+    cfg.capabilities.judge.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
     let (_tmp, mut rt, _stop) = fixture_with(cfg);
     let t0 = now();
     let ctrl_gen = rt.ctx.store.control().unwrap().generation;
     let auth_ep = rt.ctx.authority_epoch;
     let mine_rev = rt.ctx.config.lane_revision(LaneId::Mine).unwrap();
+    rt.ctx.store.set_authority_epoch(auth_ep).unwrap();
     rt.ctx.store.runtime_state(&rt.ctx.config, false).unwrap();
 
     let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -3874,32 +3902,39 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         rusqlite::params![t0 + 600, t0 - 60],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO lane_observations (lane, authority_epoch, generation, request_sequence, started_at, observed_at, epoch, first_observed_at, answered, fingerprint, challenge)
-         VALUES ('mine', ?1, ?2, 10, ?3, ?3, 800, ?3, 0, 'fp-m800', '{\"epoch\":800,\"answered\":false}')",
-        rusqlite::params![auth_ep, ctrl_gen, t0 - 5],
-    )
-    .unwrap();
     let tx_hb2 = "b".repeat(64);
     db.execute(
         "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
          VALUES (970, 'answer', '800:hb-1', 'job-hb-1', NULL, 'queued', '{\"solver\":{\"epoch\":800,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1),
-                (971, 'mine', '700:hb-2', NULL, ?4, 'confirmed', '{\"solver\":{\"epoch\":700,\"kind\":\"mine\"}}', ?1, ?3, ?3, ?2, 1, 1)",
-        rusqlite::params![t0 - 30, ctrl_gen, t0 - 90_000, tx_hb2],
+                (971, 'mine', '798:mine-elig', 'job-mine-elig', NULL, 'queued', '{\"solver\":{\"epoch\":798,\"kind\":\"mine\"}}', ?3, ?3, ?3, ?2, 1, 1),
+                (972, 'mine', '799:hb-2', NULL, ?4, 'confirmed', '{\"solver\":{\"epoch\":799,\"kind\":\"mine\"}}', ?1, ?5, ?5, ?2, 1, 1)",
+        rusqlite::params![t0 - 30, ctrl_gen, t0 - 20, tx_hb2, t0 - 40],
     )
     .unwrap();
     db.execute(
-        "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, status, local_next_at, server_not_before, retained_conservative_floor)
-         VALUES ('mine', 'receipt', '971:1', 971, 1, 0, 0, 0, ?1, ?1, 200, ?2, 0, 0)",
+        "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, last_http_success_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+         VALUES ('mine', 'receipt', '972:1', 972, 1, 0, 0, 0, ?1, ?1, ?1, ?1, 200, ?2, 0, 0)",
         rusqlite::params![t0 - 10, t0 - 5],
     )
     .unwrap();
     db.execute(
         "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
-         VALUES (971, ?1, ?2, ?3, ?3, '{}')",
+         VALUES (972, ?1, '{}', ?2, ?2, '{}')",
         rusqlite::params![
-            serde_json::json!({"lane_revision": mine_rev}).to_string(),
-            serde_json::json!({"reconciliation": {"binding_revision": 1, "bound_since": t0 - 90_000, "first_observed_at": t0 - 90_000, "consecutive_404": 0, "last_result_at": t0 - 10, "last_status": 200, "observer_authority_epoch": auth_ep, "active_request_sequence": 10}}).to_string(),
+            serde_json::json!({
+                "lane_revision": mine_rev,
+                "reconciliation": {
+                    "binding_revision": 1,
+                    "bound_since": t0 - 40,
+                    "first_observed_at": t0 - 40,
+                    "consecutive_404": 0,
+                    "last_result_at": t0 - 10,
+                    "last_status": 200,
+                    "observer_authority_epoch": auth_ep,
+                    "active_request_sequence": serde_json::Value::Null
+                }
+            })
+            .to_string(),
             t0 - 10,
         ],
     )
@@ -3939,10 +3974,32 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
             )
             .unwrap()
     );
+    let mut pre_pass = crate::store::ReconciliationPass::default();
+    let mut pre_meta = crate::store::ReconciliationSelectionMeta::default();
+    let without_witness = rt
+        .ctx
+        .store
+        .recovery_head_offer(
+            &rt.ctx.config,
+            LaneId::Mine,
+            t0,
+            &mut pre_pass,
+            0,
+            None,
+            None,
+            Some(&mut pre_meta),
+        )
+        .unwrap()
+        .expect("M-01 setup: offer without witness");
+    assert_eq!(
+        without_witness.normal,
+        (t0 - 5, false),
+        "M-01 setup: row 972 (nonblocking confirmed receipt, due t0-5) must lead when no open-receipt witness is present"
+    );
     assert!(rt.ctx.historical_receipts.record_open_receipt(
         LaneId::Mine,
         crate::store::HistoricalReceiptWitnessKey {
-            operation_id: 971,
+            operation_id: 972,
             binding_revision: 1,
             txid: tx_hb2,
             authority_epoch: auth_ep,
@@ -3958,6 +4015,61 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         },
         10,
     ));
+    let mut check_pass = crate::store::ReconciliationPass::default();
+    let mut check_meta = crate::store::ReconciliationSelectionMeta::default();
+    let with_witness = rt
+        .ctx
+        .store
+        .recovery_head_offer(
+            &rt.ctx.config,
+            LaneId::Mine,
+            t0,
+            &mut check_pass,
+            0,
+            None,
+            Some(&rt.ctx.historical_receipts),
+            Some(&mut check_meta),
+        )
+        .unwrap()
+        .expect("M-01 setup: offer with witness");
+    assert!(
+        with_witness.normal.0 == t0 - 20
+            && check_meta
+                .delayed_historical
+                .iter()
+                .any(|(id, _)| *id == 972),
+        "M-01 setup: valid open-receipt witness must genuinely defer row 972 so eligible row 971 leads (got {with_witness:?}, meta={check_meta:?})"
+    );
+    let ext_db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    ext_db
+        .execute(
+            "UPDATE lane_observations SET challenge=json_set(challenge,'$.m01_ext',1) WHERE lane='mine'",
+            [],
+        )
+        .unwrap();
+    drop(ext_db);
+    let mut ext_meta = crate::store::ReconciliationSelectionMeta::default();
+    let after_ext = rt
+        .ctx
+        .store
+        .recovery_head_offer(
+            &rt.ctx.config,
+            LaneId::Mine,
+            t0,
+            &mut check_pass,
+            0,
+            None,
+            Some(&rt.ctx.historical_receipts),
+            Some(&mut ext_meta),
+        )
+        .unwrap()
+        .expect("M-01 control: offer after external write");
+    assert!(
+        check_pass.is_invalidated()
+            && after_ext.normal == (t0 - 5, false)
+            && ext_meta.promoted_ops.contains(&972),
+        "M-01 control: external DB write MUST invalidate pass and promote witnessed row 972"
+    );
 
     rt.plan().unwrap();
     let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -3973,30 +4085,26 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         obs_after >= t0,
         "M-01: recovery launch heartbeat must advance stale runtime_state.observed_at"
     );
-    assert_eq!(
-        rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
-            .reads
-            .len(),
-        1,
-        "M-01: lane 1 overdue job must be claimed"
-    );
-    assert_eq!(
-        rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Mine)]
-            .reads
-            .len(),
-        0,
-        "M-01: lane 1 heartbeat must NOT invalidate shared pass or drop lane 2 witnessed historical deferral"
-    );
     let wait_m1 = tokio::time::Instant::now() + Duration::from_secs(3);
-    while ans_hb_hits.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < wait_m1 {
+    while (ans_hb_hits.load(Ordering::Relaxed) == 0 || mine_elig_hits.load(Ordering::Relaxed) == 0)
+        && tokio::time::Instant::now() < wait_m1
+    {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(ans_hb_hits.load(Ordering::Relaxed) >= 1);
-    assert_eq!(mine_hb_hits.load(Ordering::Relaxed), 0);
-    while !rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
-        .reads
-        .is_empty()
-    {
+    assert!(
+        ans_hb_hits.load(Ordering::Relaxed) >= 1,
+        "M-01: lane 1 overdue job 970 must dispatch"
+    );
+    assert!(
+        mine_elig_hits.load(Ordering::Relaxed) >= 1,
+        "M-01: lane 2 eligible job 971 must dispatch after lane 1 heartbeat in the same pass"
+    );
+    assert_eq!(
+        mine_hb_hits.load(Ordering::Relaxed),
+        0,
+        "M-01: lane 1 heartbeat must NOT invalidate shared pass or promote witnessed row 972"
+    );
+    while rt.ctx.recovery.iter().any(|r| !r.reads.is_empty()) {
         rt.collect().await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -4011,13 +4119,47 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         rusqlite::params![t0 - 30, t0 + 600],
     )
     .unwrap();
+    let ans_rev = rt.ctx.config.lane_revision(LaneId::Answer).unwrap();
     db.execute(
         "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
-         VALUES (980, 'answer', '800:ans-done', 'job-ans-done', NULL, 'queued', '{\"solver\":{\"epoch\":800,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1)",
-        rusqlite::params![t0 - 15, ctrl_gen],
+         VALUES (980, 'answer', '800:ans-done', 'job-ans-done', NULL, 'queued', '{\"solver\":{\"epoch\":800,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1),
+                (981, 'answer', '700:ans-aged', 'job-ans-aged', NULL, 'unknown', '{\"solver\":{\"epoch\":700,\"kind\":\"answer\"}}', ?1, ?3, ?3, ?2, 1, 1)",
+        rusqlite::params![t0 - 15, ctrl_gen, t0 - 90_000],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, last_http_success_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+         VALUES ('answer', 'job', '981:1', 981, 1, 0, 1, 0, ?1, ?1, ?1, ?1, 404, ?2, 0, 0)",
+        rusqlite::params![t0 - 10, t0 - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+         VALUES (981, ?1, '{}', ?2, ?2, '{}')",
+        rusqlite::params![
+            serde_json::json!({
+                "lane_revision": ans_rev,
+                "reconciliation": {
+                    "binding_revision": 1,
+                    "bound_since": t0 - 90_000,
+                    "first_observed_at": t0 - 90_000,
+                    "consecutive_404": 2,
+                    "last_result_at": t0 - 10,
+                    "last_status": 404,
+                    "observer_authority_epoch": auth_ep,
+                    "active_request_sequence": serde_json::Value::Null
+                }
+            })
+            .to_string(),
+            t0 - 10,
+        ],
     )
     .unwrap();
     drop(db);
+    let mut pf_cfg = rt.ctx.config.clone();
+    pf_cfg.capabilities.answer.participation.mode =
+        crate::config::ParticipationMode::ParticipationFirst;
+    rt.ctx.store.runtime_state(&pf_cfg, false).unwrap();
     let ans_obs_stamp = crate::store::LaneObservationStamp {
         authority_epoch: auth_ep,
         generation: ctrl_gen,
@@ -4034,7 +4176,7 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
             .unwrap()
             .control_revision,
         authority_epoch: auth_ep,
-        lane_config_revision: rt.ctx.config.lane_revision(LaneId::Answer).unwrap(),
+        lane_config_revision: ans_rev.clone(),
     };
     assert!(
         rt.ctx
@@ -4052,9 +4194,6 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
             )
             .unwrap()
     );
-    let mut pf_cfg = rt.ctx.config.clone();
-    pf_cfg.capabilities.answer.participation.mode =
-        crate::config::ParticipationMode::ParticipationFirst;
     let mut pass_pf = crate::store::ReconciliationPass::default();
     let offer_pf_fresh = rt
         .ctx
@@ -4072,22 +4211,13 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         .unwrap()
         .expect("M-02: fresh PF offer");
     assert!(
+        pass_pf.lane_cached(LaneId::Answer),
+        "M-02: aged row 981 must genuinely warm pass_pf.lanes[Answer] cache"
+    );
+    assert!(
         !offer_pf_fresh.normal.1 && offer_pf_fresh.blocking.is_none(),
         "M-02: fresh answered=true Answer epoch must classify unresolved same-epoch job as nonblocking background"
     );
-    let _ = rt
-        .ctx
-        .store
-        .reconciliation_plan_filtered_with_history(
-            &pf_cfg,
-            LaneId::Answer,
-            &mut pass_pf,
-            0,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
     let offer_pf_cached = rt
         .ctx
         .store
@@ -4236,6 +4366,7 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         3,
         "L-01: real text/plain 502 transport outage must halve AIMD limit from 6 to 3"
     );
+    rt.ctx.config.capabilities.judge.participation.mode = crate::config::ParticipationMode::Strict;
     hold_challenge.store(true, Ordering::Relaxed);
     rt.plan().unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), hold_entered.notified()).await;
@@ -4348,7 +4479,291 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
         once_job_hits.load(Ordering::Relaxed) > hits_before,
         "L-02: --once plan must bypass an authentically open circuit breaker and dispatch the eligible GET"
     );
+    rt.shutdown().await.unwrap();
+    server.abort();
+}
 
+#[tokio::test]
+async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let target_hydrate = "1".repeat(64);
+    let target_local = "2".repeat(64);
+    let other_a = "3".repeat(64);
+    let other_b = "4".repeat(64);
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let asgn_hits = Arc::new(AtomicUsize::new(0));
+    let tx_hits = Arc::new(AtomicUsize::new(0));
+    let m = Arc::clone(&mode);
+    let ah = Arc::clone(&asgn_hits);
+    let th = Arc::clone(&tx_hits);
+    let th_id = target_hydrate.clone();
+    let tl_id = target_local.clone();
+    let oa_id = other_a.clone();
+    let ob_id = other_b.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let m = Arc::clone(&m);
+            let ah = Arc::clone(&ah);
+            let th = Arc::clone(&th);
+            let th_id = th_id.clone();
+            let tl_id = tl_id.clone();
+            let oa_id = oa_id.clone();
+            let ob_id = ob_id.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.contains("/api/hosted/me") {
+                    r#"{"address":"poaa11111111111111111111111111111111","registered":true}"#
+                        .to_owned()
+                } else if path.contains("/api/explorer/tx/") {
+                    th.fetch_add(1, Ordering::Relaxed);
+                    format!(
+                        r#"{{"id":"{th_id}","body":{{"answer_epoch":500,"answer":"alpha","words":["alpha"]}}}}"#
+                    )
+                } else if path.contains("/api/hosted/assignments") {
+                    ah.fetch_add(1, Ordering::Relaxed);
+                    match m.load(Ordering::Relaxed) {
+                        0 => {
+                            if path.contains("offset=1") {
+                                format!(
+                                    r#"{{"assignments":[{{"answer_txid":"{ob_id}","answer_epoch":500,"answer":"b","words":["b"]}}],"has_more":false}}"#
+                                )
+                            } else {
+                                format!(
+                                    r#"{{"assignments":[{{"answer_txid":"{oa_id}","answer_epoch":500,"answer":"a","words":["a"]}}],"has_more":true}}"#
+                                )
+                            }
+                        }
+                        1 => format!(
+                            r#"{{"assignments":[{{"answer_txid":"{tl_id}","answer_epoch":500,"answer":"alpha","words":["alpha"]}}],"has_more":false}}"#
+                        ),
+                        _ => format!(
+                            r#"{{"assignments":[{{"answer_txid":"{th_id}"}}],"has_more":false}}"#
+                        ),
+                    }
+                } else {
+                    "{}".to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{addr}");
+    cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+    cfg.capabilities.answer.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.schedule.poll_seconds = 300;
+    cfg.capabilities.judge.schedule.retry_seconds = 1;
+    let (_tmp, mut rt, _stop) = fixture_with(cfg);
+    let t0 = now();
+    let ctrl_gen = rt.ctx.store.control().unwrap().generation;
+    let judge_rev = rt.ctx.config.lane_revision(LaneId::Judge).unwrap();
+
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('judge', ?1, 0)",
+        [t0 + 600],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (910, 'judge', ?1, 'prepared', ?2, ?3, ?3, ?3, ?4, ?5, 1)",
+        rusqlite::params![
+            target_hydrate,
+            serde_json::json!({"kind": "grade", "assignment": target_hydrate, "epoch": 500})
+                .to_string(),
+            t0 - 10,
+            ctrl_gen,
+            judge_rev
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+         VALUES (910, ?1, '{}', ?2, ?2, '{}')",
+        rusqlite::params![
+            serde_json::json!({"lane_revision": judge_rev}).to_string(),
+            t0 - 10
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    mode.store(0, Ordering::Relaxed);
+    assert!(
+        rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    for expected_hits in 1..=2 {
+        rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+            rt.collect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(asgn_hits.load(Ordering::Relaxed), expected_hits);
+    }
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap(),
+        "R3-M1: terminal multi-page Page::Partial (more=false) is paced by plan() and must NOT bid as launchable"
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    assert_eq!(
+        asgn_hits.load(Ordering::Relaxed),
+        2,
+        "R3-M1: terminal partial advance must launch zero extra assignment GETs"
+    );
+
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute("DELETE FROM operation_evidence", []).unwrap();
+    db.execute("DELETE FROM read_state", []).unwrap();
+    db.execute("DELETE FROM operations", []).unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (911, 'judge', ?1, 'prepared', ?2, ?3, ?3, ?3, ?4, ?5, 1)",
+        rusqlite::params![
+            target_local,
+            serde_json::json!({"kind": "grade", "assignment": target_local, "epoch": 500})
+                .to_string(),
+            t0 - 10,
+            ctrl_gen,
+            judge_rev
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+         VALUES (911, ?1, '{}', ?2, ?2, '{}')",
+        rusqlite::params![
+            serde_json::json!({"lane_revision": judge_rev}).to_string(),
+            t0 - 10
+        ],
+    )
+    .unwrap();
+    drop(db);
+    mode.store(1, Ordering::Relaxed);
+    assert!(
+        rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(asgn_hits.load(Ordering::Relaxed), 3);
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap(),
+        "R3-M2: found assignment with answer_epoch consumes locally and must NOT bid for a probe"
+    );
+    rt.ctx.authority_epoch += 1;
+    rt.ctx
+        .store
+        .set_authority_epoch(rt.ctx.authority_epoch)
+        .unwrap();
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap(),
+        "R3-DS1: stale targeted inventory gets paced in plan() pre-step and must NOT bid as launchable"
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    assert_eq!(
+        asgn_hits.load(Ordering::Relaxed),
+        3,
+        "R3-DS1: stale targeted inventory advance must pace without launching HTTP"
+    );
+
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute("DELETE FROM operation_evidence", []).unwrap();
+    db.execute("DELETE FROM read_state", []).unwrap();
+    db.execute("DELETE FROM operations", []).unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (912, 'judge', ?1, 'prepared', ?2, ?3, ?3, ?3, ?4, ?5, 1)",
+        rusqlite::params![
+            target_hydrate,
+            serde_json::json!({"kind": "grade", "assignment": target_hydrate, "epoch": 500})
+                .to_string(),
+            t0 - 10,
+            ctrl_gen,
+            judge_rev
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+         VALUES (912, ?1, '{}', ?2, ?2, '{}')",
+        rusqlite::params![
+            serde_json::json!({"lane_revision": judge_rev}).to_string(),
+            t0 - 10
+        ],
+    )
+    .unwrap();
+    drop(db);
+    mode.store(2, Ordering::Relaxed);
+    assert!(
+        rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(asgn_hits.load(Ordering::Relaxed), 4);
+    assert!(
+        rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap(),
+        "R3-M2: found assignment without answer_epoch requires hydration GET and MUST report launchable target"
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tx_hits.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < dl {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        tx_hits.load(Ordering::Relaxed),
+        1,
+        "R3-M2: advance_lane must dispatch the predicted hydration GET /api/explorer/tx/<id>"
+    );
     rt.shutdown().await.unwrap();
     server.abort();
 }

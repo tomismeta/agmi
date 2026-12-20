@@ -101,7 +101,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   presentation views and modular human/`agmi.cli.v1` renderers (alongside `src/doctor.rs`, `src/epoch.rs`).
 - **`src/config.rs`, `src/admin.rs`, `src/lifecycle/`, `src/registration.rs`**: validated lane config,
   revision-checked atomic patches, account onboarding/rotation, and create-only PoW registration.
-- **`formal/`, `tests/formal_conformance/` & `tools/verify-formal.py`**: pinned Lean 4 (`v4.37.1`)
+- **`formal/`, `tests/formal_conformance/` & `tools/verify-formal.py`**: pinned Lean 4 (`v4.36.0`)
   proofs (`formal/lean/`), private zero-dep Kani crate (`formal/kani/`), modular Rust/Lean lockstep
   oracle (`tests/formal_conformance/`), and CI proof-inventory verifier (`tools/verify-formal.py`).
 
