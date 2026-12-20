@@ -198,13 +198,22 @@ impl HostContext {
     pub(in crate::runtime) fn begin_inventory(
         &mut self,
         offset: Option<u64>,
+        targeted: bool,
     ) -> Result<Option<ReadFlight>> {
-        self.launch_read(
+        let activity_kind = if targeted {
+            crate::protocol::ActivityKind::InventoryTarget
+        } else if offset.unwrap_or(0) == 0 {
+            crate::protocol::ActivityKind::InventoryHead
+        } else {
+            crate::protocol::ActivityKind::InventoryPage
+        };
+        self.launch_read_with_activity(
             LaneId::Judge,
             Self::discovery_key(LaneId::Judge),
             Endpoint::Assignments,
             None,
             offset,
+            activity_kind,
         )
     }
     pub(in crate::runtime) fn judge_inventory_offset(&self) -> Result<u64> {

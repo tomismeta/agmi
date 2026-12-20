@@ -2626,3 +2626,193 @@ fn wave4_r1_w4_06_07_retired_ack_o1_writer_lock_and_unacknowledged_filters() {
         "writer-locked retired_404 apply scaled with unrelated Answer backlog: small={steps_small}, large={steps_large}"
     );
 }
+
+#[test]
+fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitization() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::Config {
+        state_dir: dir.path().join("state"),
+        ..Default::default()
+    };
+    let store = Store::open(&cfg).unwrap();
+    let started_at = now().saturating_sub(10);
+    let sampled_at = now();
+    store.set_authority_epoch(7).unwrap();
+    let counter = crate::net::traffic::TrafficCounter::new(started_at);
+    let generation = counter.generation();
+    counter.record(
+        generation,
+        crate::protocol::ActivityKind::ChallengeDiscovery as usize,
+        crate::net::traffic::Counter::Logical,
+        4,
+    );
+    counter.record(
+        generation,
+        crate::protocol::ActivityKind::ChallengeDiscovery as usize,
+        crate::net::traffic::Counter::Joined,
+        2,
+    );
+    counter.record(
+        generation,
+        crate::protocol::ActivityKind::ChallengeDiscovery as usize,
+        crate::net::traffic::Counter::Dispatches,
+        2,
+    );
+    counter.record(
+        generation,
+        crate::protocol::ActivityKind::ChallengeDiscovery as usize,
+        crate::net::traffic::Counter::Attempts,
+        2,
+    );
+    counter.record(
+        generation,
+        crate::protocol::ActivityKind::ChallengeDiscovery as usize,
+        crate::net::traffic::Counter::Usable,
+        4,
+    );
+    counter.record(
+        generation,
+        crate::protocol::ActivityKind::ChallengeDiscovery as usize,
+        crate::net::traffic::Counter::Changed,
+        2,
+    );
+    let snapshot = counter
+        .snapshot(
+            sampled_at,
+            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+            &crate::protocol::ACTIVITY_KIND_NAMES,
+            crate::net::traffic::PressureView::healthy(0),
+        )
+        .unwrap();
+
+    // Single-origin runtime writes request_activity with NO origin_delivery / fallbacks.
+    store
+        .runtime_state_for_instance_with_diagnostics(
+            &cfg,
+            false,
+            false,
+            Some("inst-wave1"),
+            None,
+            None,
+            Some(&snapshot),
+        )
+        .unwrap();
+
+    // Also inject a dummy read_schedule sibling directly into raw runtime_policy to prove M5 strips BOTH siblings.
+    let raw_policy: String = store
+        .db
+        .query_row(
+            "SELECT policy FROM runtime_policy WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut pol: Value = serde_json::from_str(&raw_policy).unwrap();
+    pol["read_schedule"] = json!({"schema": 1, "entries": []});
+    store
+        .db
+        .execute(
+            "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
+            [pol.to_string()],
+        )
+        .unwrap();
+
+    // Verbose status & reads carry top-level request_activity with per-kind rows, while effective_runtime.policy strips both siblings.
+    let status = store.status(&cfg).unwrap();
+    assert!(
+        status["effective_runtime"]["policy"]
+            .get("request_activity")
+            .is_none(),
+        "effective_runtime.policy must strip request_activity"
+    );
+    assert!(
+        status["effective_runtime"]["policy"]
+            .get("read_schedule")
+            .is_none(),
+        "effective_runtime.policy must strip read_schedule"
+    );
+    assert!(
+        status["effective_runtime"]["policy"]
+            .get("process")
+            .is_some(),
+        "legacy runtime_policy members must remain intact"
+    );
+    assert_eq!(
+        status["request_activity"]["window_15m"]["rows"][0]["kind"],
+        "challenge_discovery"
+    );
+    assert_eq!(
+        status["request_activity"]["window_15m"]["rows"][0]["logical"],
+        4
+    );
+    assert_eq!(
+        status["request_activity"]["window_15m"]["rows"][0]["joined"],
+        2
+    );
+
+    let reads = crate::health::reads_projection(&cfg).unwrap();
+    assert_eq!(
+        reads["request_activity"]["window_15m"]["rows"][0]["kind"],
+        "challenge_discovery"
+    );
+
+    // Health summary & compact health emit aggregate totals only (no per-kind rows).
+    let summary = crate::health::summary_report(&status);
+    assert_eq!(summary["request_activity"]["window_15m"]["logical"], 4);
+    assert!(
+        summary["request_activity"]["window_15m"]
+            .get("rows")
+            .is_none(),
+        "health summary must omit per-kind rows"
+    );
+    let mut compact = status.clone();
+    crate::health::compact_diagnostics(&mut compact);
+    assert_eq!(compact["request_activity"]["window_15m"]["logical"], 4);
+    assert!(
+        compact["request_activity"]["window_15m"]
+            .get("rows")
+            .is_none(),
+        "compact health must omit per-kind rows"
+    );
+
+    // Enriching a synthetic status payload with raw effective_runtime.policy siblings must strip them and never fall back.
+    let mut polluted = status.clone();
+    polluted.as_object_mut().unwrap().remove("request_activity");
+    polluted["effective_runtime"]["policy"]["request_activity"] =
+        serde_json::to_value(&snapshot).unwrap();
+    polluted["effective_runtime"]["policy"]["read_schedule"] = json!({"schema": 1});
+    let mut enriched = polluted.clone();
+    crate::health::enrich_status(&mut enriched, crate::health::Options::default(), sampled_at);
+    assert!(
+        enriched["effective_runtime"]["policy"]
+            .get("request_activity")
+            .is_none()
+    );
+    assert!(
+        enriched["effective_runtime"]["policy"]
+            .get("read_schedule")
+            .is_none()
+    );
+    assert!(
+        enriched.get("request_activity").is_none(),
+        "enrich_status must not resurrect request_activity from raw effective_runtime.policy"
+    );
+
+    // Stopped controller suppresses top-level request_activity across status and reads.
+    store
+        .db
+        .execute(
+            "UPDATE runtime_state SET controller_stopped=1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    let stopped_status = store.status(&cfg).unwrap();
+    assert!(stopped_status.get("request_activity").is_none());
+    assert!(
+        stopped_status["effective_runtime"]["policy"]
+            .get("request_activity")
+            .is_none()
+    );
+    let stopped_reads = crate::health::reads_projection(&cfg).unwrap();
+    assert!(stopped_reads.get("request_activity").is_none());
+}

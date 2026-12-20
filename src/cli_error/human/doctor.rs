@@ -1,8 +1,8 @@
 use super::common::{
     anchor_ui, fmt_json, fmt_opt_bool, opt_u64, render_answerloop_strip, render_core_row,
     render_lane_row, render_next, render_origin_delivery, render_origin_delivery_windows,
-    render_release_notice, render_risk_caveat, render_unrepresented_issues, short_chars,
-    unattended_label,
+    render_release_notice, render_request_activity, render_risk_caveat,
+    render_unrepresented_issues, short_chars, unattended_label,
 };
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{self, DiagnosticView, DoctorView, OriginPolicyView, RepairRowView};
@@ -221,6 +221,9 @@ pub(super) fn render_diagnostic_tail(
     }
     if let Some(windows) = &diag.origin_delivery_windows {
         render_origin_delivery_windows(out, windows, ui);
+    }
+    if let Some(activity) = &diag.request_activity {
+        render_request_activity(out, activity, ui);
     }
     if let Some(al) = &diag.work.answer.answerloop {
         render_answerloop_strip(out, al, ui);

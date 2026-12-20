@@ -1,4 +1,5 @@
 pub mod origins;
+pub mod traffic;
 
 use anyhow::Result;
 use reqwest::{Client, ClientBuilder, Url};

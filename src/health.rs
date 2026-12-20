@@ -349,9 +349,112 @@ pub(crate) fn extract_origin_delivery_windows(status: &Value) -> Option<Value> {
     Some(sanitized)
 }
 
+/// Strip internal disposable root telemetry siblings (`request_activity`, `read_schedule`)
+/// from public `effective_runtime.policy` projections while preserving legacy policy fields.
+pub(crate) fn strip_internal_runtime_policy_fields(value: &mut Value) {
+    if let Some(policy) = value
+        .get_mut("effective_runtime")
+        .and_then(|er| er.get_mut("policy"))
+        .and_then(Value::as_object_mut)
+    {
+        policy.remove("request_activity");
+        policy.remove("read_schedule");
+    }
+}
+
+pub(crate) fn sanitize_request_activity(value: &Value, reference_at: Option<i64>) -> Option<Value> {
+    let snapshot: crate::net::traffic::RequestActivitySnapshot =
+        serde_json::from_value(value.clone()).ok()?;
+    if !snapshot.validate_with_reference(
+        crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+        &crate::protocol::ACTIVITY_KIND_NAMES,
+        &crate::protocol::ACTIVITY_CLASS_NAMES,
+        reference_at,
+    ) {
+        return None;
+    }
+    serde_json::to_value(&snapshot).ok()
+}
+
+pub(crate) fn sanitize_request_activity_compact(
+    value: &Value,
+    reference_at: Option<i64>,
+) -> Option<Value> {
+    if let Ok(snapshot) =
+        serde_json::from_value::<crate::net::traffic::RequestActivitySnapshot>(value.clone())
+        && snapshot.validate_with_reference(
+            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+            &crate::protocol::ACTIVITY_KIND_NAMES,
+            &crate::protocol::ACTIVITY_CLASS_NAMES,
+            reference_at,
+        )
+    {
+        return serde_json::to_value(snapshot.compact_summary()).ok();
+    }
+    let summary = serde_json::from_value::<crate::net::traffic::CompactRequestActivitySnapshot>(
+        value.clone(),
+    )
+    .ok()?;
+    summary
+        .validate_with_reference(
+            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+            &crate::protocol::ACTIVITY_CLASS_NAMES,
+            reference_at,
+        )
+        .then(|| serde_json::to_value(&summary).ok())
+        .flatten()
+}
+
+/// Extract the store-validated top-level `request_activity` snapshot.
+/// Never falls back to `effective_runtime.policy.request_activity`.
+pub(crate) fn extract_request_activity(status: &Value) -> Option<Value> {
+    if status["controller_stopped"] == true
+        || matches!(
+            status["process_identity"].as_str(),
+            Some("stopped" | "mismatch")
+        )
+        || matches!(
+            status["components"]["controller"]["state"].as_str(),
+            Some("stale" | "stopped" | "unobserved")
+        )
+    {
+        return None;
+    }
+    let reference_at = status["sampled_at"]
+        .as_i64()
+        .or_else(|| status["checked_at"].as_i64());
+    status
+        .get("request_activity")
+        .and_then(|raw| sanitize_request_activity(raw, reference_at))
+}
+
+/// Extract aggregate-only compact `request_activity` summary (no per-kind `rows`).
+/// Never falls back to `effective_runtime.policy.request_activity`.
+pub(crate) fn extract_request_activity_compact(status: &Value) -> Option<Value> {
+    if status["controller_stopped"] == true
+        || matches!(
+            status["process_identity"].as_str(),
+            Some("stopped" | "mismatch")
+        )
+        || matches!(
+            status["components"]["controller"]["state"].as_str(),
+            Some("stale" | "stopped" | "unobserved")
+        )
+    {
+        return None;
+    }
+    let reference_at = status["sampled_at"]
+        .as_i64()
+        .or_else(|| status["checked_at"].as_i64());
+    status
+        .get("request_activity")
+        .and_then(|raw| sanitize_request_activity_compact(raw, reference_at))
+}
+
 /// Project the same local readiness/risk evaluation as health and doctor.
 /// Status does not probe filesystem capacity; health qualifies that separately.
 pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
+    strip_internal_runtime_policy_fields(status);
     let mut report = evaluate_evidence(options, status, at);
     assessment::attach(&mut report, status);
     for field in [
@@ -391,6 +494,11 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
         status["origin_delivery_windows"] = windows.clone();
     } else if let Some(obj) = status.as_object_mut() {
         obj.remove("origin_delivery_windows");
+    }
+    if let Some(activity) = report.get("request_activity").filter(|v| v.is_object()) {
+        status["request_activity"] = activity.clone();
+    } else if let Some(obj) = status.as_object_mut() {
+        obj.remove("request_activity");
     }
 }
 
@@ -636,12 +744,14 @@ fn local_status_with(
     } else {
         json!({"enabled":null,"reason":"current_runtime_policy_unavailable"})
     };
+    strip_internal_runtime_policy_fields(&mut status);
     if (status["controller_stopped"] == true
         || matches!(process["state"].as_str(), Some("stopped" | "mismatch")))
         && let Some(object) = status.as_object_mut()
     {
         object.remove("origin_delivery");
         object.remove("origin_delivery_windows");
+        object.remove("request_activity");
     }
     status["process_observation"] = process;
     status["selected_image"] = selected;
@@ -679,6 +789,9 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
             if let Some(windows) = extract_origin_delivery_windows(&status) {
                 out["origin_delivery_windows"] = windows;
             }
+            if let Some(activity) = extract_request_activity(&status) {
+                out["request_activity"] = activity;
+            }
             if status["operational_disposition"].is_object() {
                 out["operational_disposition"] = status["operational_disposition"].clone();
             }
@@ -699,6 +812,14 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
                     data["origin_delivery_windows"] = sanitized;
                 } else if let Some(obj) = data.as_object_mut() {
                     obj.remove("origin_delivery_windows");
+                }
+            }
+            if let Some(raw_activity) = data.get("request_activity").cloned() {
+                let reference_at = data["sampled_at"].as_i64();
+                if let Some(sanitized) = sanitize_request_activity(&raw_activity, reference_at) {
+                    data["request_activity"] = sanitized;
+                } else if let Some(obj) = data.as_object_mut() {
+                    obj.remove("request_activity");
                 }
             }
             Ok(data)
@@ -1224,6 +1345,9 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     }
     if let Some(windows) = extract_origin_delivery_windows(status) {
         result["origin_delivery_windows"] = windows;
+    }
+    if let Some(activity) = extract_request_activity(status) {
+        result["request_activity"] = activity;
     }
     result["evidence"] = json!("local_only");
     result["notifications"] = json!("local_exit_status_and_journal");
@@ -1808,6 +1932,9 @@ pub fn summary_report(report: &Value) -> Value {
     }
     if let Some(windows) = extract_origin_delivery_windows(report) {
         summary["origin_delivery_windows"] = windows;
+    }
+    if let Some(activity) = extract_request_activity_compact(report) {
+        summary["request_activity"] = activity;
     }
     summary
 }

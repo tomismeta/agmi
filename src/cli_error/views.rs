@@ -554,6 +554,101 @@ impl OriginDeliveryWindowsView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct ActivityRowView {
+    pub(super) logical: Option<u64>,
+    pub(super) joined: Option<u64>,
+    pub(super) dispatches: Option<u64>,
+    pub(super) attempts: Option<u64>,
+    pub(super) usable: Option<u64>,
+    pub(super) changed: Option<u64>,
+    pub(super) deferred: Option<u64>,
+    pub(super) restricted: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ActivityWindowTotalsView {
+    pub(super) logical: Option<u64>,
+    pub(super) dispatches: Option<u64>,
+    pub(super) attempts: Option<u64>,
+    pub(super) joined: Option<u64>,
+    pub(super) usable: Option<u64>,
+    pub(super) changed: Option<u64>,
+    pub(super) restricted: Option<u64>,
+    pub(super) deferred: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) rows: Vec<ActivityRowView>,
+}
+
+impl ActivityWindowTotalsView {
+    pub(super) fn summed(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+        if self.rows.is_empty() {
+            (
+                self.logical.unwrap_or(0),
+                self.dispatches.unwrap_or(0),
+                self.attempts.unwrap_or(0),
+                self.joined.unwrap_or(0),
+                self.usable.unwrap_or(0),
+                self.changed.unwrap_or(0),
+                self.restricted.unwrap_or(0),
+                self.deferred.unwrap_or(0),
+            )
+        } else {
+            self.rows.iter().fold((0, 0, 0, 0, 0, 0, 0, 0), |acc, r| {
+                (
+                    acc.0.saturating_add(r.logical.unwrap_or(0)),
+                    acc.1.saturating_add(r.dispatches.unwrap_or(0)),
+                    acc.2.saturating_add(r.attempts.unwrap_or(0)),
+                    acc.3.saturating_add(r.joined.unwrap_or(0)),
+                    acc.4.saturating_add(r.usable.unwrap_or(0)),
+                    acc.5.saturating_add(r.changed.unwrap_or(0)),
+                    acc.6.saturating_add(r.restricted.unwrap_or(0)),
+                    acc.7.saturating_add(r.deferred.unwrap_or(0)),
+                )
+            })
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ActivityPressureView {
+    pub(super) background_limit: Option<u64>,
+    pub(super) background_in_flight: Option<u64>,
+    pub(super) aggregate_open: Option<bool>,
+    pub(super) probe_in_flight: Option<bool>,
+    pub(super) next_probe_at: Option<i64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) open_classes: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct RequestActivityView {
+    pub(super) sampled_at: Option<i64>,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) window_15m: ActivityWindowTotalsView,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) window_1h: ActivityWindowTotalsView,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) pressure: ActivityPressureView,
+}
+
+impl RequestActivityView {
+    pub(super) fn has_activity(&self) -> bool {
+        let active = |v: &ActivityWindowTotalsView| {
+            let (l, d, a, _, _, _, _, def) = v.summed();
+            l > 0 || d > 0 || a > 0 || def > 0
+        };
+        active(&self.window_15m)
+            || active(&self.window_1h)
+            || self.pressure.aggregate_open == Some(true)
+            || !self.pressure.open_classes.is_empty()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct OriginPolicyView {
     pub(super) status: Option<String>,
     pub(super) configured: Option<bool>,
@@ -625,6 +720,8 @@ pub(super) struct DiagnosticView {
     pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) request_activity: Option<RequestActivityView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) operational_disposition: Option<OperationalDispositionView>,
     #[serde(deserialize_with = "de_vec")]
@@ -766,6 +863,8 @@ pub(super) struct HealthSummaryView {
     pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) request_activity: Option<RequestActivityView>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) issues: Vec<String>,
     #[serde(deserialize_with = "de_vec")]
@@ -1298,6 +1397,8 @@ pub(super) struct ReadsView {
     pub(super) origin_delivery: Option<OriginDeliveryView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) request_activity: Option<RequestActivityView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) operational_disposition: Option<OperationalDispositionView>,
     #[serde(deserialize_with = "de_vec")]

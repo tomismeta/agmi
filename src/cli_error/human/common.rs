@@ -2,11 +2,11 @@ use super::{render_actions, render_wait, sanitized_step};
 use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
-    AnswerLoopObservabilityView, AnswerLoopStripView, ComponentView, CurrentEpochView,
-    DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView, OperationalDispositionView,
-    OriginDeliveryView, OriginDeliveryWindowsView, OriginLatencyHistogramView,
-    OriginWindowSummaryView, QualityTelemetryView, ReadinessView, ReleaseAdvisoryView, RouteView,
-    TimeoutAttributionView,
+    ActivityWindowTotalsView, AnswerLoopObservabilityView, AnswerLoopStripView, ComponentView,
+    CurrentEpochView, DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView,
+    OperationalDispositionView, OriginDeliveryView, OriginDeliveryWindowsView,
+    OriginLatencyHistogramView, OriginWindowSummaryView, QualityTelemetryView, ReadinessView,
+    ReleaseAdvisoryView, RequestActivityView, RouteView, TimeoutAttributionView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -599,6 +599,59 @@ pub(super) fn render_origin_delivery_windows(
         out,
         "{} {}",
         ui.bold("Network windows:"),
+        segments.join(" · ")
+    );
+}
+
+fn format_activity_window_summary(w: &ActivityWindowTotalsView) -> Option<String> {
+    let (logical, dispatches, attempts, joined, usable, changed, restricted, deferred) = w.summed();
+    if logical == 0 && dispatches == 0 && attempts == 0 && deferred == 0 {
+        return None;
+    }
+    let mut parts = vec![format!("{dispatches} disp"), format!("{attempts} att")];
+    if logical != dispatches {
+        parts.insert(0, format!("{logical} log"));
+    }
+    if usable > 0 || changed > 0 {
+        parts.push(format!("{usable} ok/{changed} chg"));
+    }
+    if joined > 0 {
+        parts.push(format!("{joined} join"));
+    }
+    if restricted > 0 {
+        parts.push(format!("{restricted} restr"));
+    }
+    if deferred > 0 {
+        parts.push(format!("{deferred} def"));
+    }
+    Some(parts.join(", "))
+}
+
+pub(super) fn render_request_activity(out: &mut String, activity: &RequestActivityView, ui: &Ui) {
+    if !activity.has_activity() {
+        return;
+    }
+    let mut segments = Vec::new();
+    if let Some(w15) = format_activity_window_summary(&activity.window_15m) {
+        segments.push(format!("15m: {w15}"));
+    } else {
+        segments.push("15m: idle".to_owned());
+    }
+    if let Some(w1h) = format_activity_window_summary(&activity.window_1h) {
+        segments.push(format!("1h: {w1h}"));
+    }
+    if activity.pressure.aggregate_open == Some(true) {
+        segments.push(ui.warn("pressure: aggregate-open"));
+    } else if !activity.pressure.open_classes.is_empty() {
+        segments.push(ui.warn(&format!(
+            "pressure: open [{}]",
+            activity.pressure.open_classes.join(",")
+        )));
+    }
+    let _ = writeln!(
+        out,
+        "{} {}",
+        ui.bold("Request activity:"),
         segments.join(" · ")
     );
 }

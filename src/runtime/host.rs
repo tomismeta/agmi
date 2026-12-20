@@ -285,7 +285,13 @@ pub async fn recovery_resolve(
             }
         };
         if let Some(response) = runtime.finish_read(&flight, result)? {
-            runtime.recovery_response(&mut op, &key, &response)?;
+            runtime.recovery_response_with_activity(
+                &mut op,
+                &key,
+                &response,
+                flight.activity_kind,
+                flight.activity_generation,
+            )?;
         }
     }
     let op = runtime
@@ -763,6 +769,7 @@ pub(super) struct RuntimeStateKey {
     pub(super) authority_epoch: u64,
     pub(super) origin_policy_revision: String,
     pub(super) origin_delivery_generation: u64,
+    pub(super) traffic_generation: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -771,6 +778,96 @@ pub(super) struct AdmissionObservationKey {
     pub(super) state: &'static str,
     pub(super) reasons: Vec<&'static str>,
     pub(super) valid_until: Option<i64>,
+}
+
+/// Private, non-serialized in-memory digest tracker for `changed` accounting.
+/// Cleared on authority/credential/origin-generation/control-revision change or clock regression.
+type InventoryDigestKey = (u64, Option<bool>, bool, [u8; 32]);
+
+#[derive(Default)]
+pub(super) struct TrafficDigestTracker {
+    stamp: Option<(u64, u64, u64, i64, [i64; LaneId::COUNT])>,
+    last_now: Option<i64>,
+    identity: Option<HostedIdentityOutcome>,
+    challenge: [Option<[u8; 32]>; LaneId::COUNT],
+    inventory: [Option<InventoryDigestKey>; 2],
+    hydration: std::collections::BTreeMap<String, [u8; 32]>,
+    operations: std::collections::BTreeMap<(i64, i64, u8), [u8; 32]>,
+}
+
+impl TrafficDigestTracker {
+    const MAX_HYDRATION_ENTRIES: usize = 64;
+    const MAX_OPERATION_ENTRIES: usize = 256;
+
+    pub(super) fn clear(&mut self) {
+        self.identity = None;
+        self.challenge = [None; LaneId::COUNT];
+        self.inventory = [None; 2];
+        self.hydration.clear();
+        self.operations.clear();
+    }
+
+    pub(super) fn sync(&mut self, stamp: (u64, u64, u64, i64, [i64; LaneId::COUNT]), now_s: i64) {
+        if self.stamp != Some(stamp) || self.last_now.is_some_and(|prev| now_s < prev) {
+            self.clear();
+            self.stamp = Some(stamp);
+        }
+        self.last_now = Some(now_s);
+    }
+
+    pub(super) fn observe_identity(&mut self, outcome: HostedIdentityOutcome) -> bool {
+        let changed = self.identity != Some(outcome);
+        self.identity = Some(outcome);
+        changed
+    }
+
+    pub(super) fn observe_challenge(&mut self, lane: LaneId, digest: [u8; 32]) -> bool {
+        let idx = crate::runtime::registry::lane_index(lane);
+        let changed = self.challenge[idx] != Some(digest);
+        self.challenge[idx] = Some(digest);
+        changed
+    }
+
+    pub(super) fn observe_inventory(
+        &mut self,
+        targeted: bool,
+        page_key: (u64, Option<bool>, bool, [u8; 32]),
+    ) -> bool {
+        let idx = usize::from(targeted);
+        let changed = self.inventory[idx] != Some(page_key);
+        self.inventory[idx] = Some(page_key);
+        changed
+    }
+
+    pub(super) fn observe_hydration(&mut self, id: &str, digest: [u8; 32]) -> bool {
+        let changed = self.hydration.get(id) != Some(&digest);
+        if !self.hydration.contains_key(id) && self.hydration.len() >= Self::MAX_HYDRATION_ENTRIES {
+            self.hydration.pop_first();
+        }
+        self.hydration.insert(id.to_owned(), digest);
+        changed
+    }
+
+    pub(super) fn observe_operation(
+        &mut self,
+        op_id: i64,
+        binding_revision: i64,
+        phase: u8,
+        digest: [u8; 32],
+    ) -> bool {
+        // Evict stale binding revisions for this operation so rebinds start a fresh baseline.
+        self.operations
+            .retain(|&(id, rev, _), _| id != op_id || rev == binding_revision);
+        let key = (op_id, binding_revision, phase);
+        let changed = self.operations.get(&key) != Some(&digest);
+        if !self.operations.contains_key(&key)
+            && self.operations.len() >= Self::MAX_OPERATION_ENTRIES
+        {
+            self.operations.pop_first();
+        }
+        self.operations.insert(key, digest);
+        changed
+    }
 }
 
 pub(super) struct HostContext {
@@ -786,6 +883,7 @@ pub(super) struct HostContext {
     authority_epoch: u64,
     origin_policy_revision: String,
     origin_membership_fingerprint: String,
+    origin_digest_generation: u64,
     credential_digest: Option<String>,
     sequence: u64,
     wake: Arc<Notify>,
@@ -802,6 +900,9 @@ pub(super) struct HostContext {
     last_runtime_state: Option<(RuntimeStateKey, Instant)>,
     last_delivery_telemetry_revision: Option<u64>,
     last_window_telemetry_revision: Option<(u64, i64, bool, &'static str)>,
+    last_activity_telemetry_revision: Option<(u64, i64, bool)>,
+    traffic: Arc<crate::net::traffic::TrafficCounter>,
+    traffic_digests: TrafficDigestTracker,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
     fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
     last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
@@ -810,6 +911,260 @@ pub(super) struct HostContext {
     staged_ordinary_challenge: Vec<LaneId>,
     physical_challenges: Vec<PhysicalChallengeFlight>,
     next_physical_challenge_id: u64,
+}
+
+impl HostContext {
+    pub(in crate::runtime) fn traffic_generation(&self) -> u64 {
+        self.traffic.generation()
+    }
+
+    pub(in crate::runtime) fn reset_traffic(&mut self) {
+        self.traffic.reset(now());
+        self.traffic_digests.clear();
+        self.last_activity_telemetry_revision = None;
+    }
+
+    pub(in crate::runtime) fn flight_activity(
+        &self,
+        kind: crate::protocol::ActivityKind,
+    ) -> Option<crate::net::traffic::FlightActivity> {
+        self.controller.then(|| {
+            crate::net::traffic::FlightActivity::new(
+                Arc::clone(&self.traffic),
+                self.traffic.generation(),
+                kind as usize,
+            )
+        })
+    }
+
+    pub(in crate::runtime) fn record_activity_for_gen(
+        &self,
+        generation: u64,
+        kind: crate::protocol::ActivityKind,
+        counter: crate::net::traffic::Counter,
+        delta: u64,
+    ) {
+        if self.controller && delta > 0 {
+            self.traffic
+                .record(generation, kind as usize, counter, delta);
+        }
+    }
+
+    pub(in crate::runtime) fn request_activity_snapshot(
+        &self,
+    ) -> Option<crate::net::traffic::RequestActivitySnapshot> {
+        self.traffic.snapshot(
+            now(),
+            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+            &crate::protocol::ACTIVITY_KIND_NAMES,
+            crate::net::traffic::PressureView::healthy(0),
+        )
+    }
+
+    fn sync_traffic_digests(&mut self) {
+        let account_gen = self.store.control().map(|c| c.generation).unwrap_or(0);
+        let mut lane_revs = [0i64; LaneId::COUNT];
+        for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
+            lane_revs[idx] = self
+                .store
+                .lane_control(lane)
+                .map(|c| c.control_revision)
+                .unwrap_or(0);
+        }
+        let stamp = (
+            self.authority_epoch,
+            self.traffic.generation(),
+            self.origin_digest_generation,
+            account_gen,
+            lane_revs,
+        );
+        self.traffic_digests.sync(stamp, now());
+    }
+
+    pub(in crate::runtime) fn record_identity_activity(
+        &mut self,
+        generation: u64,
+        outcome: HostedIdentityOutcome,
+    ) {
+        if !self.controller || generation != self.traffic.generation() {
+            return;
+        }
+        if matches!(
+            outcome,
+            HostedIdentityOutcome::Verified | HostedIdentityOutcome::IdentityMismatch
+        ) {
+            self.sync_traffic_digests();
+            let changed = self.traffic_digests.observe_identity(outcome);
+            self.record_activity_for_gen(
+                generation,
+                crate::protocol::ActivityKind::Identity,
+                crate::net::traffic::Counter::Usable,
+                1,
+            );
+            if changed {
+                self.record_activity_for_gen(
+                    generation,
+                    crate::protocol::ActivityKind::Identity,
+                    crate::net::traffic::Counter::Changed,
+                    1,
+                );
+            }
+        }
+    }
+
+    pub(in crate::runtime) fn record_challenge_activity(
+        &mut self,
+        generation: u64,
+        kind: crate::protocol::ActivityKind,
+        lane: LaneId,
+        challenge: &Challenge,
+    ) {
+        if !self.controller || generation != self.traffic.generation() {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(challenge.epoch.to_le_bytes());
+        h.update([u8::from(challenge.answered)]);
+        h.update((challenge.fingerprint.len() as u64).to_le_bytes());
+        h.update(challenge.fingerprint.as_bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        self.sync_traffic_digests();
+        let changed = self.traffic_digests.observe_challenge(lane, digest);
+        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
+        if changed {
+            self.record_activity_for_gen(
+                generation,
+                kind,
+                crate::net::traffic::Counter::Changed,
+                1,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn record_inventory_activity(
+        &mut self,
+        generation: u64,
+        kind: crate::protocol::ActivityKind,
+        targeted: bool,
+        offset: u64,
+        has_more: Option<bool>,
+        page_complete: bool,
+        ids: &[String],
+        rows_json: &Value,
+    ) {
+        if !self.controller || generation != self.traffic.generation() {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(offset.to_le_bytes());
+        h.update([match has_more {
+            None => 0u8,
+            Some(false) => 1u8,
+            Some(true) => 2u8,
+        }]);
+        h.update([u8::from(page_complete)]);
+        for id in ids {
+            h.update((id.len() as u64).to_le_bytes());
+            h.update(id.as_bytes());
+        }
+        if let Ok(bytes) = serde_json::to_vec(rows_json) {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        self.sync_traffic_digests();
+        let changed = self
+            .traffic_digests
+            .observe_inventory(targeted, (offset, has_more, page_complete, digest));
+        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
+        if changed {
+            self.record_activity_for_gen(
+                generation,
+                kind,
+                crate::net::traffic::Counter::Changed,
+                1,
+            );
+        }
+    }
+
+    pub(in crate::runtime) fn record_hydration_activity(
+        &mut self,
+        generation: u64,
+        assignment_id: &str,
+        body: &Value,
+    ) {
+        if !self.controller || generation != self.traffic.generation() {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update((assignment_id.len() as u64).to_le_bytes());
+        h.update(assignment_id.as_bytes());
+        if let Ok(bytes) = serde_json::to_vec(body) {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        self.sync_traffic_digests();
+        let changed = self
+            .traffic_digests
+            .observe_hydration(assignment_id, digest);
+        self.record_activity_for_gen(
+            generation,
+            crate::protocol::ActivityKind::Hydration,
+            crate::net::traffic::Counter::Usable,
+            1,
+        );
+        if changed {
+            self.record_activity_for_gen(
+                generation,
+                crate::protocol::ActivityKind::Hydration,
+                crate::net::traffic::Counter::Changed,
+                1,
+            );
+        }
+    }
+
+    pub(in crate::runtime) fn record_operation_activity(
+        &mut self,
+        generation: u64,
+        kind: crate::protocol::ActivityKind,
+        op_id: i64,
+        binding_revision: i64,
+        state_changed: bool,
+        body: &Value,
+    ) {
+        if !self.controller || generation != self.traffic.generation() {
+            return;
+        }
+        let phase = match kind {
+            crate::protocol::ActivityKind::JobCurrent
+            | crate::protocol::ActivityKind::JobHistorical => 0u8,
+            _ => 1u8,
+        };
+        let mut h = Sha256::new();
+        h.update(op_id.to_le_bytes());
+        h.update(binding_revision.to_le_bytes());
+        h.update([phase]);
+        if let Ok(bytes) = serde_json::to_vec(body) {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        self.sync_traffic_digests();
+        let digest_changed =
+            self.traffic_digests
+                .observe_operation(op_id, binding_revision, phase, digest);
+        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
+        if state_changed || digest_changed {
+            self.record_activity_for_gen(
+                generation,
+                kind,
+                crate::net::traffic::Counter::Changed,
+                1,
+            );
+        }
+    }
 }
 
 /// Top-level runtime owner separating shared host context from per-lane actors

@@ -1071,3 +1071,121 @@ fn invalid_reload_keeps_effective_snapshot_and_cap_lowering_keeps_unknowns() {
         "unknown"
     );
 }
+
+#[tokio::test]
+async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restriction() {
+    let (_temp, mut runtime, _stop) = fixture();
+    // Configure both Answer and Mine lanes so a shared ordinary /challenge launches once for 2 logical lanes.
+    runtime.ctx.config.capabilities.answer.mode = crate::config::Mode::ReadOnly;
+    runtime.ctx.config.capabilities.mine.mode = crate::config::Mode::ReadOnly;
+    runtime.ctx.config.capabilities.judge.mode = crate::config::Mode::Off;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    runtime.ctx.config.network.base_url = format!("http://{addr}");
+    persist(&runtime);
+    runtime.reload().unwrap();
+    assert!(!runtime.ctx.reload_blocked);
+
+    // Serve 3 sequential /challenge responses:
+    // 1) epoch 100, answered=false (baseline -> changed=2)
+    // 2) epoch 100, answered=false (identical -> changed=0)
+    // 3) 429 with Retry-After + body error (restricted=1, usable=0)
+    let server = tokio::spawn(async move {
+        for idx in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            let (status, headers, body) = match idx {
+                0 | 1 => (
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    r#"{"epoch":100,"words":["alpha","beta"],"min_chars":4,"max_chars":200,"answered":false}"#,
+                ),
+                _ => (
+                    "429 Too Many Requests",
+                    "Content-Type: application/json\r\nRetry-After: 5\r\n",
+                    r#"{"error":"rate_limited","retry_after":5}"#,
+                ),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    async fn settle_physical(runtime: &mut HostAccess) {
+        for _ in 0..100 {
+            runtime.collect().await.unwrap();
+            if runtime.ctx.physical_challenges.is_empty() {
+                return;
+            }
+            tokio::select! {
+                _ = runtime.ctx.wake.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+        panic!("physical challenge flight did not settle");
+    }
+
+    // Flight 1: shared ordinary challenge across Answer + Mine.
+    runtime.stage_ordinary_challenge(LaneId::Answer);
+    runtime.stage_ordinary_challenge(LaneId::Mine);
+    runtime.flush_staged_ordinary_challenge().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    settle_physical(&mut runtime).await;
+
+    // Flight 2: identical repeat shared ordinary challenge (changed must stay 2).
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    runtime.stage_ordinary_challenge(LaneId::Answer);
+    runtime.stage_ordinary_challenge(LaneId::Mine);
+    runtime.flush_staged_ordinary_challenge().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    settle_physical(&mut runtime).await;
+
+    // Flight 3: 429 restriction on single Answer ordinary challenge.
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.stage_ordinary_challenge(LaneId::Answer);
+    runtime.flush_staged_ordinary_challenge().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    settle_physical(&mut runtime).await;
+
+    server.await.unwrap();
+
+    let snap = runtime.ctx.request_activity_snapshot().unwrap();
+    let row = snap
+        .window_15m
+        .rows
+        .iter()
+        .find(|r| r.kind == "challenge_discovery")
+        .expect("challenge_discovery row present");
+    assert_eq!(row.logical, 5, "2 + 2 + 1 logical lane reads");
+    assert_eq!(row.joined, 2, "1 + 1 + 0 joined secondary lanes");
+    assert_eq!(row.dispatches, 3, "3 physical flights dispatched");
+    assert_eq!(row.attempts, 3, "3 physical HTTP attempts");
+    assert_eq!(row.usable, 4, "2 + 2 + 0 usable lane observations");
+    assert_eq!(row.changed, 2, "only baseline flight 1 changed state");
+    assert_eq!(row.restricted, 1, "429 counts restricted once per flight");
+
+    // Verify single-origin heartbeat emits request_activity even without fallback origins.
+    runtime.refresh_runtime_state(true).unwrap();
+    let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(
+        status["request_activity"]["window_15m"]["rows"][0]["kind"],
+        "challenge_discovery"
+    );
+    assert_eq!(
+        status["request_activity"]["window_15m"]["rows"][0]["joined"],
+        2
+    );
+    assert!(
+        status["effective_runtime"]["policy"]
+            .get("request_activity")
+            .is_none()
+    );
+}

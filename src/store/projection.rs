@@ -1895,11 +1895,12 @@ impl Store {
             None,
             lane_revisions,
         )?;
-        let (origin_delivery, origin_delivery_windows) = self.diagnostic_origin_delivery_pair(
-            policy.as_ref(),
-            facts_snapshot.authority_epoch,
-            facts_snapshot.at,
-        )?;
+        let (origin_delivery, origin_delivery_windows, request_activity) = self
+            .diagnostic_runtime_telemetry(
+                policy.as_ref(),
+                facts_snapshot.authority_epoch,
+                facts_snapshot.at,
+            )?;
         let default_cfg = Config::default();
         let operational_disposition = self.operational_disposition_in_tx(
             effective_config.as_ref().unwrap_or(&default_cfg),
@@ -1917,6 +1918,9 @@ impl Store {
         }
         if let Some(windows) = origin_delivery_windows {
             out["origin_delivery_windows"] = windows;
+        }
+        if let Some(activity) = request_activity {
+            out["request_activity"] = activity;
         }
         Ok(out)
     }
@@ -2490,25 +2494,39 @@ impl Store {
     /// Extract and validate `origin_delivery` and sibling `origin_delivery_windows` from
     /// `runtime_policy` JSON using a single `runtime_state` + `control` gate lookup, applying
     /// rolling freshness bounds to the windowed telemetry so unclean exits never project stale windows.
-    pub(super) fn diagnostic_origin_delivery_pair(
+    /// Strip internal disposable root telemetry siblings (`request_activity`, `read_schedule`)
+    /// from public `effective_runtime.policy` projections while preserving all legacy fields.
+    pub(super) fn sanitize_public_runtime_policy(policy: Option<&Value>) -> Option<Value> {
+        policy.map(|raw| {
+            let mut sanitized = raw.clone();
+            if let Some(obj) = sanitized.as_object_mut() {
+                obj.remove("request_activity");
+                obj.remove("read_schedule");
+            }
+            sanitized
+        })
+    }
+
+    pub(super) fn diagnostic_runtime_telemetry(
         &self,
         policy: Option<&Value>,
         authority_epoch: Option<u64>,
         at: i64,
-    ) -> Result<(Option<Value>, Option<Value>)> {
+    ) -> Result<(Option<Value>, Option<Value>, Option<Value>)> {
         const MAX_WINDOW_SNAPSHOT_STALE_SECONDS: i64 = 300;
         let Some(policy) = policy else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         let raw_delivery = policy.get("origin_delivery").filter(|v| v.is_object());
         let raw_windows = policy
             .get("origin_delivery_windows")
             .filter(|v| v.is_object());
-        if raw_delivery.is_none() && raw_windows.is_none() {
-            return Ok((None, None));
+        let raw_activity = policy.get("request_activity").filter(|v| v.is_object());
+        if raw_delivery.is_none() && raw_windows.is_none() && raw_activity.is_none() {
+            return Ok((None, None, None));
         }
         if !self.has_table("runtime_state")? {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         let Some((stopped, runtime_instance, observed_at)): Option<(bool, Option<String>, i64)> =
             self.db
@@ -2519,16 +2537,16 @@ impl Store {
                 )
                 .optional()?
         else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         if stopped {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         let Some(epoch) = authority_epoch else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         let generation = self.control()?.generation;
         let recorded = &policy["process"];
@@ -2536,7 +2554,7 @@ impl Store {
             || recorded["authority_epoch"].as_u64() != Some(epoch)
             || recorded["account_generation"].as_i64() != Some(generation)
         {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         let delivery = raw_delivery.and_then(|raw| {
             let snapshot =
@@ -2609,7 +2627,28 @@ impl Store {
         } else {
             None
         };
-        Ok((delivery, windows))
+        let activity = if windows_fresh {
+            raw_activity.and_then(|raw| {
+                let snapshot =
+                    serde_json::from_value::<crate::net::traffic::RequestActivitySnapshot>(
+                        raw.clone(),
+                    )
+                    .ok()?;
+                if !snapshot.validate_with_reference(
+                    crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+                    &crate::protocol::ACTIVITY_KIND_NAMES,
+                    &crate::protocol::ACTIVITY_CLASS_NAMES,
+                    Some(at),
+                ) {
+                    return None;
+                }
+                let validated = serde_json::to_value(&snapshot).ok()?;
+                (&validated == raw).then_some(validated)
+            })
+        } else {
+            None
+        };
+        Ok((delivery, windows, activity))
     }
 
     pub(super) fn diagnostic_applied_config(
@@ -2740,9 +2779,10 @@ impl Store {
         let status_at = accounting.as_ref().map_or_else(now, |a| a.cutoff.at);
         let facts_snapshot = inspection::SnapshotFacts::load(&self.db, status_at)?;
         let authority_epoch = facts_snapshot.authority_epoch;
+        let public_policy = Self::sanitize_public_runtime_policy(policy.as_ref());
         let effective=runtime.as_ref().map(|(revision,reload,capabilities,at)| -> Result<Value>{
             Ok(json!({"revision":revision,"runtime_instance":runtime_instance,"authority_epoch":authority_epoch,
-                "reload_blocked":reload,"capabilities":serde_json::from_str::<Value>(capabilities)?,"observed_at":at,"policy":policy}))
+                "reload_blocked":reload,"capabilities":serde_json::from_str::<Value>(capabilities)?,"observed_at":at,"policy":public_policy}))
         }).transpose()?;
         let stopped: bool = self.db.query_row(
             "SELECT COALESCE((SELECT controller_stopped FROM runtime_state WHERE singleton=1),0)",
@@ -3580,13 +3620,16 @@ impl Store {
         status["last_progress_at"] = json!(last_progress);
         status["last_safety_observation_at"] = json!(safety);
         status["last_reported_build"] = json!(policy.as_ref().map(|p| &p["build"]));
-        let (origin_delivery, origin_delivery_windows) =
-            self.diagnostic_origin_delivery_pair(policy.as_ref(), authority_epoch, status_at)?;
+        let (origin_delivery, origin_delivery_windows, request_activity) =
+            self.diagnostic_runtime_telemetry(policy.as_ref(), authority_epoch, status_at)?;
         if let Some(delivery) = origin_delivery {
             status["origin_delivery"] = delivery;
         }
         if let Some(windows) = origin_delivery_windows {
             status["origin_delivery_windows"] = windows;
+        }
+        if let Some(activity) = request_activity {
+            status["request_activity"] = activity;
         }
         status["process_identity"] = json!("not_assessed");
         status["evidence"] = json!("local_only");

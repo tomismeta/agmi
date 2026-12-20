@@ -351,8 +351,43 @@ impl GradeServices<'_> {
     pub(super) fn effect_allowed(&self) -> bool {
         self.host.effect_allowed(LaneId::Judge)
     }
-    pub(super) fn begin_discovery(&mut self, offset: Option<u64>) -> Result<Option<ReadFlight>> {
-        self.host.begin_inventory(offset)
+    pub(super) fn begin_discovery(
+        &mut self,
+        offset: Option<u64>,
+        targeted: bool,
+    ) -> Result<Option<ReadFlight>> {
+        self.host.begin_inventory(offset, targeted)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_inventory_activity(
+        &mut self,
+        flight: &ReadFlight,
+        targeted: bool,
+        offset: u64,
+        has_more: Option<bool>,
+        page_complete: bool,
+        ids: &[String],
+        rows_json: &Value,
+    ) {
+        self.host.record_inventory_activity(
+            flight.activity_generation,
+            flight.activity_kind,
+            targeted,
+            offset,
+            has_more,
+            page_complete,
+            ids,
+            rows_json,
+        );
+    }
+    pub(super) fn record_hydration_activity(
+        &mut self,
+        flight: &ReadFlight,
+        assignment_id: &str,
+        body: &Value,
+    ) {
+        self.host
+            .record_hydration_activity(flight.activity_generation, assignment_id, body);
     }
     pub(super) fn inventory_offset(&self) -> Result<u64> {
         self.host.judge_inventory_offset()

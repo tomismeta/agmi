@@ -9,6 +9,62 @@ use crate::net::origins::{
     OriginDeliverySnapshot, OriginFailure, OriginPlan, OriginRouter, RetryAdmissionFence,
     RetryFenceToken, classify_read_transport_failure, is_effect_preconnect_failure,
 };
+use crate::net::traffic::{CLASS_COUNT, FlightActivity, KIND_COUNT};
+
+pub(crate) const CONTROLLER_ACTIVITY_SCOPE: &str = "controller_protocol";
+pub(crate) const ACTIVITY_KIND_NAMES: [&str; KIND_COUNT] = [
+    "identity",
+    "challenge_discovery",
+    "challenge_target",
+    "inventory_head",
+    "inventory_page",
+    "inventory_target",
+    "hydration",
+    "job_current",
+    "job_historical",
+    "receipt_current",
+    "receipt_historical",
+    "answer_effect",
+    "grade_effect",
+    "mine_effect",
+];
+pub(crate) const ACTIVITY_CLASS_NAMES: [&str; CLASS_COUNT] = [
+    "identity",
+    "challenge",
+    "inventory",
+    "hydration",
+    "job",
+    "receipt",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum ActivityKind {
+    Identity = 0,
+    ChallengeDiscovery = 1,
+    ChallengeTarget = 2,
+    InventoryHead = 3,
+    InventoryPage = 4,
+    InventoryTarget = 5,
+    Hydration = 6,
+    JobCurrent = 7,
+    JobHistorical = 8,
+    ReceiptCurrent = 9,
+    ReceiptHistorical = 10,
+    AnswerEffect = 11,
+    GradeEffect = 12,
+    MineEffect = 13,
+}
+
+impl ActivityKind {
+    pub(crate) fn for_effect(lane: LaneId) -> Self {
+        match lane {
+            LaneId::Answer => Self::AnswerEffect,
+            LaneId::Judge => Self::GradeEffect,
+            LaneId::Mine => Self::MineEffect,
+        }
+    }
+}
 use anyhow::{Result, ensure};
 use reqwest::{
     Client, Url,
@@ -107,6 +163,7 @@ impl EffectIntent {
             Self::Mine(_) => Endpoint::Mine,
         }
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prepare_with_header_slot_and_cutoff(
         &self,
         protocol: &Protocol,
@@ -116,6 +173,28 @@ impl EffectIntent {
         header_slot: HeaderRestrictionsSlot,
         cutoff: Option<EffectDispatchCutoff>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+        self.prepare_with_header_slot_cutoff_and_activity(
+            protocol,
+            payload,
+            deadline,
+            meta,
+            header_slot,
+            cutoff,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_header_slot_cutoff_and_activity(
+        &self,
+        protocol: &Protocol,
+        payload: &Value,
+        deadline: EffectDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+        cutoff: Option<EffectDispatchCutoff>,
+        activity: Option<FlightActivity>,
+    ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
         protocol.prepare_submission_with_slot(
             self.lane(),
             payload,
@@ -123,6 +202,7 @@ impl EffectIntent {
             meta,
             Some(header_slot),
             cutoff,
+            activity,
         )
     }
 }
@@ -396,6 +476,7 @@ struct QueryRequest<'a> {
     header_slot: Option<HeaderRestrictionsSlot>,
     effect_cutoff: Option<EffectDispatchCutoff>,
     fence_token: Option<RetryFenceToken>,
+    activity: Option<FlightActivity>,
 }
 
 struct RequestExecutionPlan {
@@ -408,6 +489,7 @@ struct RequestExecutionPlan {
     allow_status_failover: bool,
     fence_token: RetryFenceToken,
     effect_cutoff: Option<EffectDispatchCutoff>,
+    activity: Option<FlightActivity>,
 }
 
 impl Protocol {
@@ -569,10 +651,11 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
-        self.get_with_slot(endpoint, parameter, deadline, meta, None, None)
+        self.get_with_slot(endpoint, parameter, deadline, meta, None, None, None)
             .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn get_with_header_slot_and_token(
         &self,
         endpoint: Endpoint,
@@ -582,6 +665,29 @@ impl Protocol {
         header_slot: HeaderRestrictionsSlot,
         fence_token: RetryFenceToken,
     ) -> Result<HostedResponse> {
+        self.get_with_header_slot_token_and_activity(
+            endpoint,
+            parameter,
+            deadline,
+            meta,
+            header_slot,
+            fence_token,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn get_with_header_slot_token_and_activity(
+        &self,
+        endpoint: Endpoint,
+        parameter: Option<&str>,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+        fence_token: RetryFenceToken,
+        activity: Option<FlightActivity>,
+    ) -> Result<HostedResponse> {
         self.get_with_slot(
             endpoint,
             parameter,
@@ -589,10 +695,12 @@ impl Protocol {
             meta,
             Some(header_slot),
             Some(fence_token),
+            activity,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_with_slot(
         &self,
         endpoint: Endpoint,
@@ -601,6 +709,7 @@ impl Protocol {
         meta: RequestMeta,
         header_slot: Option<HeaderRestrictionsSlot>,
         fence_token: Option<RetryFenceToken>,
+        activity: Option<FlightActivity>,
     ) -> Result<HostedResponse> {
         ensure!(
             !endpoint.is_effect(),
@@ -625,6 +734,7 @@ impl Protocol {
             header_slot,
             effect_cutoff: None,
             fence_token,
+            activity,
         })?
         .await
     }
@@ -637,10 +747,11 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
-        self.assignment_page_with_slot(offset, limit, deadline, meta, None, None)
+        self.assignment_page_with_slot(offset, limit, deadline, meta, None, None, None)
             .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn assignment_page_with_header_slot_and_token(
         &self,
         offset: u64,
@@ -650,6 +761,29 @@ impl Protocol {
         header_slot: HeaderRestrictionsSlot,
         fence_token: RetryFenceToken,
     ) -> Result<HostedResponse> {
+        self.assignment_page_with_header_slot_token_and_activity(
+            offset,
+            limit,
+            deadline,
+            meta,
+            header_slot,
+            fence_token,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assignment_page_with_header_slot_token_and_activity(
+        &self,
+        offset: u64,
+        limit: u64,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+        fence_token: RetryFenceToken,
+        activity: Option<FlightActivity>,
+    ) -> Result<HostedResponse> {
         self.assignment_page_with_slot(
             offset,
             limit,
@@ -657,10 +791,12 @@ impl Protocol {
             meta,
             Some(header_slot),
             Some(fence_token),
+            activity,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn assignment_page_with_slot(
         &self,
         offset: u64,
@@ -669,6 +805,7 @@ impl Protocol {
         meta: RequestMeta,
         header_slot: Option<HeaderRestrictionsSlot>,
         fence_token: Option<RetryFenceToken>,
+        activity: Option<FlightActivity>,
     ) -> Result<HostedResponse> {
         ensure!((1..=100).contains(&limit), "invalid inventory page bounds");
         self.request_query(QueryRequest {
@@ -681,6 +818,7 @@ impl Protocol {
             header_slot,
             effect_cutoff: None,
             fence_token,
+            activity,
         })?
         .await
     }
@@ -693,9 +831,10 @@ impl Protocol {
         deadline: EffectDeadline,
         meta: RequestMeta,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
-        self.prepare_submission_with_slot(kind, payload, deadline, meta, None, None)
+        self.prepare_submission_with_slot(kind, payload, deadline, meta, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_submission_with_slot(
         &self,
         kind: LaneId,
@@ -704,6 +843,7 @@ impl Protocol {
         meta: RequestMeta,
         header_slot: Option<HeaderRestrictionsSlot>,
         effect_cutoff: Option<EffectDispatchCutoff>,
+        activity: Option<FlightActivity>,
     ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
         ensure!(
             self.key.is_some() && !self.address.is_empty(),
@@ -734,6 +874,7 @@ impl Protocol {
             header_slot,
             effect_cutoff,
             fence_token: None,
+            activity,
         })
     }
 
@@ -805,6 +946,7 @@ impl Protocol {
             header_slot,
             effect_cutoff,
             fence_token,
+            activity,
         } = req;
         let urls = self.build_candidate_urls(endpoint, parameter, page)?;
         if endpoint.authenticated() && self.key.is_none() {
@@ -827,6 +969,7 @@ impl Protocol {
             allow_status_failover,
             fence_token: fence_token.unwrap_or_else(|| self.router.fence().capture_token()),
             effect_cutoff,
+            activity,
         };
         // Validate request construction synchronously before returning (preserves dispatch preflight).
         let _ = Self::build_attempt_request(&self.client, &plan, self.key.as_ref(), 0, deadline)?;
@@ -973,6 +1116,10 @@ impl Protocol {
                     return Err(error);
                 }
             };
+            if let Some(activity) = &plan.activity {
+                activity.record_dispatch_once();
+                activity.record_attempt();
+            }
             let attempt_started = Instant::now();
             let mut attempt_window_recorded = false;
             let use_header_budget = !plan.is_effect && attempt_plan.unvisited_distinct() > 0;
@@ -1112,6 +1259,9 @@ impl Protocol {
                 transport::header_restrictions(&context, status, header_delay, observed_at);
             let has_header_restriction =
                 !header_restrictions.is_empty() || header_retry_after_invalid;
+            if has_header_restriction && let Some(activity) = &plan.activity {
+                activity.record_restricted_once();
+            }
             if let Some(slot) = &header_slot {
                 slot.record_with_fence(
                     header_restrictions,
@@ -1238,6 +1388,9 @@ impl Protocol {
             // BEFORE returning the assembled response to the coordinator.
             let discovered_restrictions = hosted.restrictions();
             if !discovered_restrictions.is_empty() {
+                if let Some(activity) = &plan.activity {
+                    activity.record_restricted_once();
+                }
                 if let Some(slot) = &header_slot {
                     slot.record_with_fence(
                         discovered_restrictions,

@@ -25,6 +25,8 @@ pub(in crate::runtime) struct EffectInFlight {
     header_restrictions: crate::protocol::HeaderRestrictionsSlot,
     account_gate: AccountAdmissionGuard,
     lane_gate: crate::store::LaneAdmissionGuard,
+    activity_kind: crate::protocol::ActivityKind,
+    activity_generation: u64,
 }
 impl Drop for EffectInFlight {
     fn drop(&mut self) {
@@ -108,6 +110,7 @@ impl HostContext {
         }
         if let Some(response) = response {
             let outcome = classify_hosted_identity(&self.config, &response);
+            self.record_identity_activity(read.flight.activity_generation, outcome);
             self.store.complete_identity_read(
                 Some(response.status),
                 crate::protocol::failure_category(&response),
@@ -260,7 +263,10 @@ impl HostContext {
             identity_permit_admit_before: permit_admit_before,
             stop: Some(self.stop.clone()),
         };
-        let prepared = match ready.intent.prepare_with_header_slot_and_cutoff(
+        let activity_kind = crate::protocol::ActivityKind::for_effect(selected_lane);
+        let activity_generation = self.traffic_generation();
+        let flight_activity = self.flight_activity(activity_kind);
+        let prepared = match ready.intent.prepare_with_header_slot_cutoff_and_activity(
             &self.protocol,
             ready
                 .op
@@ -271,6 +277,7 @@ impl HostContext {
             meta,
             header_restrictions.clone(),
             Some(cutoff),
+            flight_activity,
         ) {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -295,6 +302,12 @@ impl HostContext {
         else {
             return Ok(());
         };
+        self.record_activity_for_gen(
+            activity_generation,
+            activity_kind,
+            crate::net::traffic::Counter::Logical,
+            1,
+        );
         let dispatch_sequence = committed.sequence;
         anyhow::ensure!(
             dispatch_sequence == next_sequence,
@@ -339,6 +352,8 @@ impl HostContext {
             header_restrictions,
             account_gate,
             lane_gate,
+            activity_kind,
+            activity_generation,
         });
         Ok(())
     }
@@ -418,7 +433,10 @@ impl HostContext {
             && current.binding_revision == effect.op.binding_revision
         {
             if let Some(response) = response {
+                let prev_state = current.state.clone();
+                let prev_binding_revision = current.binding_revision;
                 let outcome = classify_source(current.kind, &response, ResponseSource::Submit);
+                let semantic_usable = !matches!(outcome, Outcome::Unknown { .. });
                 self.outcome(
                     &mut current,
                     outcome,
@@ -426,6 +444,24 @@ impl HostContext {
                     response.retry_after_seconds,
                     Some((&effect.account_gate, &effect.lane_gate)),
                 )?;
+                if semantic_usable {
+                    self.record_activity_for_gen(
+                        effect.activity_generation,
+                        effect.activity_kind,
+                        crate::net::traffic::Counter::Usable,
+                        1,
+                    );
+                    if current.state != prev_state
+                        || current.binding_revision != prev_binding_revision
+                    {
+                        self.record_activity_for_gen(
+                            effect.activity_generation,
+                            effect.activity_kind,
+                            crate::net::traffic::Counter::Changed,
+                            1,
+                        );
+                    }
+                }
             } else {
                 current.state = "unknown".into();
                 current.next_at = not_before(self.retry_delay(current.kind, None));

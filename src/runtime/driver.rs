@@ -53,6 +53,7 @@ impl HostAccess {
                 authority_epoch,
                 origin_policy_revision,
                 origin_membership_fingerprint,
+                origin_digest_generation: 0,
                 credential_digest,
                 sequence: 0,
                 wake: Arc::new(Notify::new()),
@@ -72,6 +73,9 @@ impl HostAccess {
                 last_runtime_state: None,
                 last_delivery_telemetry_revision: None,
                 last_window_telemetry_revision: None,
+                last_activity_telemetry_revision: None,
+                traffic: Arc::new(crate::net::traffic::TrafficCounter::new(now())),
+                traffic_digests: TrafficDigestTracker::default(),
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
                 last_wait: std::array::from_fn(|_| None),
@@ -152,10 +156,12 @@ impl HostContext {
             self.origin_policy_revision = downgraded.origin_plan().effective_revision().to_owned();
             self.origin_membership_fingerprint =
                 downgraded.origin_plan().membership_fingerprint().to_owned();
+            self.origin_digest_generation = self.origin_digest_generation.saturating_add(1);
             if cleared_credential {
                 self.credential_digest = None;
             }
             self.protocol = Arc::new(downgraded);
+            self.reset_traffic();
         }
         Ok(())
     }
@@ -200,7 +206,10 @@ impl HostContext {
                 let changed = config.revision()? != self.config.revision()?;
                 let origin_changed =
                     origin_policy.effective_revision != self.origin_policy_revision;
-                if authority != self.authority {
+                let membership_changed = origin_policy.plan.membership_fingerprint()
+                    != self.origin_membership_fingerprint;
+                let authority_changed = authority != self.authority;
+                if authority_changed {
                     self.protocol.origin_router().fence().revoke_authority();
                     self.authority_epoch = self
                         .authority_epoch
@@ -211,10 +220,11 @@ impl HostContext {
                     self.authority = authority;
                     self.permit = None;
                 }
+                let mut replaced_credential = false;
                 if let Some(protocol) = protocol {
                     let prev_instance = self.protocol.credential_instance();
                     let prev_ref = self.protocol.credential_reference().to_owned();
-                    let replaced_credential = protocol.credential_instance() != prev_instance
+                    replaced_credential = protocol.credential_instance() != prev_instance
                         || protocol.credential_reference() != prev_ref;
                     self.protocol = Arc::new(protocol);
                     // Only clear challenge_auth_denied when the parsed credential/instance
@@ -227,6 +237,10 @@ impl HostContext {
                     self.origin_policy_revision = origin_policy.effective_revision;
                     self.origin_membership_fingerprint =
                         origin_policy.plan.membership_fingerprint().to_owned();
+                    self.origin_digest_generation = self.origin_digest_generation.saturating_add(1);
+                }
+                if authority_changed || replaced_credential || membership_changed {
+                    self.reset_traffic();
                 }
                 self.credential_digest = credential_digest;
                 if changed {
@@ -906,7 +920,7 @@ impl HostAccess {
 
     /// Flush Answer/Mine ordinary `/challenge` intents staged during Pass 1 into sealed
     /// 1-or-2 subscriber physical flights before Pass 2 reconciliation begins.
-    fn flush_staged_ordinary_challenge(&mut self) -> Result<()> {
+    pub(in crate::runtime) fn flush_staged_ordinary_challenge(&mut self) -> Result<()> {
         let staged = std::mem::take(&mut self.ctx.staged_ordinary_challenge);
         if staged.is_empty() || self.ctx.stopping() || self.ctx.reload_blocked {
             return Ok(());
@@ -1023,6 +1037,25 @@ impl HostAccess {
             }
 
             // ZERO fallible operations after SQLite commit!
+            let activity_generation = self.ctx.traffic_generation();
+            let admitted_count = admitted.len() as u64;
+            self.ctx.record_activity_for_gen(
+                activity_generation,
+                crate::protocol::ActivityKind::ChallengeDiscovery,
+                crate::net::traffic::Counter::Logical,
+                admitted_count,
+            );
+            if admitted_count > 1 {
+                self.ctx.record_activity_for_gen(
+                    activity_generation,
+                    crate::protocol::ActivityKind::ChallengeDiscovery,
+                    crate::net::traffic::Counter::Joined,
+                    admitted_count - 1,
+                );
+            }
+            let flight_activity = self
+                .ctx
+                .flight_activity(crate::protocol::ActivityKind::ChallengeDiscovery);
             let protocol = Arc::clone(&self.ctx.protocol);
             let wake = Arc::clone(&self.ctx.wake);
             let fence_token = protocol.capture_fence_token();
@@ -1035,13 +1068,14 @@ impl HostAccess {
                 self.ctx.next_physical_challenge_id.saturating_add(1);
             let task = tokio::spawn(async move {
                 let result = protocol
-                    .get_with_header_slot_and_token(
+                    .get_with_header_slot_token_and_activity(
                         Endpoint::Challenge,
                         None,
                         deadline,
                         physical_meta,
                         header_slot,
                         fence_token,
+                        flight_activity,
                     )
                     .await;
                 let _ = sender.send((Instant::now(), result));
@@ -1066,6 +1100,7 @@ impl HostAccess {
                     lane_stamp: cand.lane_stamp.clone(),
                     sequence: cand.sequence,
                     shared_phase_locked: cand.shared_phase_locked,
+                    activity_generation,
                 };
                 match lane {
                     LaneId::Answer => self.lanes.answer.install_ordinary_challenge(claim),
@@ -1159,6 +1194,7 @@ impl HostAccess {
             authority_epoch: self.ctx.authority_epoch,
             origin_policy_revision: self.ctx.origin_policy_revision.clone(),
             origin_delivery_generation: self.ctx.protocol.delivery_generation(),
+            traffic_generation: self.ctx.traffic_generation(),
         };
         let now_instant = Instant::now();
         match &mut self.ctx.last_runtime_state {
@@ -1193,16 +1229,38 @@ impl HostAccess {
                     };
                     let updated_windows =
                         windows_need_refresh.then(|| self.ctx.protocol.delivery_windows_snapshot());
-                    self.ctx.store.heartbeat_with_origin_delivery(
+                    let act_rev = self.ctx.traffic.revision();
+                    let activity_needs_refresh = match self.ctx.last_activity_telemetry_revision {
+                        None => true,
+                        Some((prev_rev, prev_min, prev_active)) => {
+                            prev_rev != act_rev || (prev_active && prev_min != now_minute)
+                        }
+                    };
+                    let updated_activity = if activity_needs_refresh {
+                        self.ctx.traffic.snapshot(
+                            now(),
+                            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
+                            &crate::protocol::ACTIVITY_KIND_NAMES,
+                            crate::net::traffic::PressureView::healthy(0),
+                        )
+                    } else {
+                        None
+                    };
+                    self.ctx.store.heartbeat_with_diagnostics(
                         updated_delivery.as_ref(),
                         updated_windows.as_ref(),
+                        updated_activity.as_ref(),
                     )?;
                     if updated_delivery.is_some() {
                         self.ctx.last_delivery_telemetry_revision = Some(current_rev);
                     }
-                    if let Some(ref win) = updated_windows {
+                    if let Some(win) = &updated_windows {
                         self.ctx.last_window_telemetry_revision =
                             Some((win_rev, win.sampled_at / 60, win.has_activity(), cur_expl));
+                    }
+                    if let Some(act) = &updated_activity {
+                        self.ctx.last_activity_telemetry_revision =
+                            Some((act_rev, act.sampled_at / 60, act.has_activity()));
                     }
                     *last_written = now_instant;
                 }
@@ -1221,13 +1279,16 @@ impl HostAccess {
                     .origin_router()
                     .current_preference_explanation();
                 let windows = self.ctx.protocol.delivery_windows_snapshot();
-                self.ctx.store.runtime_state_for_instance_with_windows(
+                let act_rev = self.ctx.traffic.revision();
+                let activity = self.ctx.request_activity_snapshot();
+                self.ctx.store.runtime_state_for_instance_with_diagnostics(
                     &self.ctx.config,
                     self.ctx.reload_blocked,
                     once,
                     Some(&self.ctx.authority_instance),
                     Some(&delivery),
                     Some(&windows),
+                    activity.as_ref(),
                 )?;
                 self.ctx.last_runtime_state = Some((key, now_instant));
                 self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
@@ -1237,6 +1298,9 @@ impl HostAccess {
                     windows.has_activity(),
                     cur_expl,
                 ));
+                self.ctx.last_activity_telemetry_revision = activity
+                    .as_ref()
+                    .map(|act| (act_rev, act.sampled_at / 60, act.has_activity()));
                 self.ctx.last_admission_observations = std::array::from_fn(|_| None);
             }
         }
@@ -1247,6 +1311,7 @@ impl HostAccess {
         self.last_runtime_state = None;
         self.last_delivery_telemetry_revision = None;
         self.last_window_telemetry_revision = None;
+        self.last_activity_telemetry_revision = None;
         self.identity_nonblocking = self.controller && !once;
         if self.ctx.controller && self.ctx.config.effective_answer_loop().is_none() {
             self.ctx

@@ -1,6 +1,7 @@
 use super::common::{
     anchor_ui, epoch_label, fmt_opt_bool, format_operational_disposition, join_slice, opt_u64,
     render_answerloop_strip, render_origin_delivery, render_origin_delivery_windows,
+    render_request_activity,
 };
 use super::doctor::render_diagnostic_tail;
 use super::{render_actions, sanitized_step};
@@ -911,6 +912,9 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     }
     if let Some(windows) = &view.origin_delivery_windows {
         render_origin_delivery_windows(out, windows, ui);
+    }
+    if let Some(activity) = &view.request_activity {
+        render_request_activity(out, activity, ui);
     }
     if let Some(list) = join_slice(&view.issues, ", ") {
         let _ = writeln!(out, "  Issues:   {}", ui.err(&list));

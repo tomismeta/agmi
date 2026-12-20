@@ -276,6 +276,15 @@ impl JudgeLane {
                 };
                 let has_more = pagination.has_more;
                 let page_complete = pagination.end_of_inventory;
+                services.record_inventory_activity(
+                    &read.flight,
+                    active_target.is_some(),
+                    offset,
+                    has_more,
+                    page_complete,
+                    &ids,
+                    &response.body["assignments"],
+                );
                 let rows = response.body["assignments"]
                     .as_array_mut()
                     .context("assignment rows missing")?;
@@ -508,7 +517,9 @@ impl JudgeLane {
             }
             JudgeReadKind::Hydration { id } => {
                 if let Some(response) = response {
-                    self.accept_assignment(services, &id, Some(&response))?;
+                    if self.accept_assignment(services, &id, Some(&response))? {
+                        services.record_hydration_activity(&read.flight, &id, &response.body);
+                    }
                 } else {
                     self.pace_and_drop_target_inventory(services);
                 }
@@ -568,10 +579,15 @@ impl JudgeLane {
     }
 
     fn continue_inventory_page(&mut self, services: &mut GradeServices<'_>) -> Result<bool> {
-        let Some(offset) = self.inventory.as_ref().filter(|i| i.more).map(|i| i.offset) else {
+        let Some((offset, targeted)) = self
+            .inventory
+            .as_ref()
+            .filter(|i| i.more)
+            .map(|i| (i.offset, i.target.is_some()))
+        else {
             return Ok(false);
         };
-        if let Some(flight) = services.begin_discovery(Some(offset))? {
+        if let Some(flight) = services.begin_discovery(Some(offset), targeted)? {
             self.read = Some(JudgeRead {
                 flight,
                 kind: JudgeReadKind::Page { offset },
@@ -596,7 +612,7 @@ impl JudgeLane {
             None if self.target_cursor.is_some() => self.ordinary_offset.unwrap_or(0),
             None => services.inventory_offset()?,
         };
-        if let Some(flight) = services.begin_discovery(Some(offset))? {
+        if let Some(flight) = services.begin_discovery(Some(offset), target.is_some())? {
             if target.is_none() {
                 services.discovered()?;
             }
@@ -1097,7 +1113,7 @@ impl JudgeLane {
                     }
                 }
                 Ok(false) => {
-                    self.accept_assignment(services, &id, None)?;
+                    let _ = self.accept_assignment(services, &id, None)?;
                     if self.selected.is_some() || self.ready.is_some() || self.inventory.is_none() {
                         return Ok(());
                     }
@@ -1132,7 +1148,7 @@ impl JudgeLane {
         services: &mut GradeServices<'_>,
         id: &str,
         hydrated: Option<&Response>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if services.assignment_excluded(id) {
             if self
                 .inventory
@@ -1142,13 +1158,13 @@ impl JudgeLane {
                 self.inventory = None;
                 self.clear_target_cursor();
             }
-            return Ok(());
+            return Ok(false);
         }
         let inventory = self.inventory.as_ref().expect("assignment inventory");
         let source = inventory.candidate_source(id)?;
         if !services.observation_current(&source.observation)? {
             self.pace_and_drop_target_inventory(services);
-            return Ok(());
+            return Ok(false);
         }
         let assignment = match parse_selected_assignment(&inventory.response, id, hydrated) {
             Ok(assignment) => assignment,
@@ -1156,7 +1172,7 @@ impl JudgeLane {
                 services.evaluate_assignment(id, false)?;
                 self.report(services, None, Some("assignment_unreadable"), Some(id))?;
                 self.pace_and_drop_target_inventory(services);
-                return Ok(());
+                return Ok(false);
             }
         };
         services.evaluate_assignment(id, true)?;
@@ -1166,7 +1182,7 @@ impl JudgeLane {
                     let binding = services.binding(&op)?;
                     if !services.draft_current(&binding)? {
                         self.inventory = None;
-                        return Ok(());
+                        return Ok(true);
                     }
                     let supersession_detail = if op.strict_epoch != Some(assignment.epoch) {
                         Some("epoch_changed")
@@ -1246,7 +1262,7 @@ impl JudgeLane {
                                 assignment,
                                 observation: source.observation.clone(),
                             });
-                            return Ok(());
+                            return Ok(true);
                         }
                     }
                 }
@@ -1266,7 +1282,7 @@ impl JudgeLane {
                 observation: source.observation.clone(),
             });
         }
-        Ok(())
+        Ok(true)
     }
     fn prepare(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
         if self.model.occupied()

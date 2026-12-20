@@ -15,6 +15,8 @@ pub(in crate::runtime) struct ReadFlight {
     pub(in crate::runtime) task: tokio::task::JoinHandle<()>,
     pub(in crate::runtime) completion: oneshot::Receiver<(Instant, Result<HostedResponse>)>,
     header_restrictions: crate::protocol::HeaderRestrictionsSlot,
+    pub(in crate::runtime) activity_kind: crate::protocol::ActivityKind,
+    pub(in crate::runtime) activity_generation: u64,
 }
 impl Drop for ReadFlight {
     fn drop(&mut self) {
@@ -84,6 +86,7 @@ pub(in crate::runtime) struct ChallengeClaim {
     pub lane_stamp: AdmissionStampSnapshot,
     pub sequence: u64,
     pub shared_phase_locked: bool,
+    pub activity_generation: u64,
 }
 
 pub(in crate::runtime) struct TargetedChallengeRead<T> {
@@ -225,7 +228,13 @@ impl Recovery {
                 continue;
             }
             if let Some(response) = response {
-                runtime.recovery_response(&mut read.op, &read.flight.key, &response)?;
+                runtime.recovery_response_with_activity(
+                    &mut read.op,
+                    &read.flight.key,
+                    &response,
+                    read.flight.activity_kind,
+                    read.flight.activity_generation,
+                )?;
             }
         }
         Ok(())
@@ -300,6 +309,21 @@ impl Recovery {
                 )? {
                     continue;
                 }
+                let activity_kind = match (endpoint, service) {
+                    (
+                        Endpoint::Job,
+                        crate::store::ReconciliationService::Fair
+                        | crate::store::ReconciliationService::Missing,
+                    ) => crate::protocol::ActivityKind::JobHistorical,
+                    (Endpoint::Job, _) => crate::protocol::ActivityKind::JobCurrent,
+                    (
+                        Endpoint::Receipt,
+                        crate::store::ReconciliationService::Fair
+                        | crate::store::ReconciliationService::Missing,
+                    ) => crate::protocol::ActivityKind::ReceiptHistorical,
+                    (Endpoint::Receipt, _) => crate::protocol::ActivityKind::ReceiptCurrent,
+                    _ => HostContext::infer_activity_kind(kind, &key, endpoint, None),
+                };
                 Some(runtime.launch_reserved_read(
                     kind,
                     key.clone(),
@@ -307,6 +331,7 @@ impl Recovery {
                     Some(resource),
                     None,
                     (meta, sequence),
+                    activity_kind,
                 )?)
             } else {
                 runtime.launch_read(kind, key.clone(), endpoint, Some(resource), None)?
@@ -436,10 +461,103 @@ impl HostContext {
         if !started {
             return Ok(None);
         }
-        self.launch_reserved_read(kind, key, endpoint, resource, offset, (meta, sequence))
-            .map(Some)
+        let activity_kind = Self::infer_activity_kind(kind, &key, endpoint, offset);
+        self.launch_reserved_read(
+            kind,
+            key,
+            endpoint,
+            resource,
+            offset,
+            (meta, sequence),
+            activity_kind,
+        )
+        .map(Some)
     }
 
+    pub(in crate::runtime) fn launch_read_with_activity(
+        &mut self,
+        kind: LaneId,
+        key: ReadKey,
+        endpoint: Endpoint,
+        resource: Option<&str>,
+        offset: Option<u64>,
+        activity_kind: crate::protocol::ActivityKind,
+    ) -> Result<Option<ReadFlight>> {
+        let cutoff = self.deadline_now();
+        if self.stopping()
+            || self
+                .store
+                .request_not_before(&self.config, endpoint, resource)?
+                > cutoff
+            || self.store.read_backoff(&key)?.next_at > cutoff
+        {
+            return Ok(None);
+        }
+        let meta = self.meta(Some(kind), Some(&key), None, None)?;
+        let sequence = self.sequence;
+        let started = if !self.controller && matches!(key, ReadKey::Operation { .. }) {
+            self.store.manual_recovery_read_started(
+                &self.config,
+                kind,
+                &key,
+                (self.authority_epoch, sequence),
+            )?
+        } else if matches!(key, ReadKey::Operation { .. }) {
+            self.store.reconciliation_read_started(
+                &self.config,
+                kind,
+                &key,
+                self.authority_epoch,
+                sequence,
+                &mut self.reconciliation_pass,
+            )?
+        } else {
+            self.store.read_started(&key)?
+        };
+        if !started {
+            return Ok(None);
+        }
+        self.launch_reserved_read(
+            kind,
+            key,
+            endpoint,
+            resource,
+            offset,
+            (meta, sequence),
+            activity_kind,
+        )
+        .map(Some)
+    }
+
+    fn infer_activity_kind(
+        _kind: LaneId,
+        key: &ReadKey,
+        endpoint: Endpoint,
+        offset: Option<u64>,
+    ) -> crate::protocol::ActivityKind {
+        use crate::protocol::ActivityKind;
+        match (endpoint, key) {
+            (Endpoint::Identity, _) | (_, ReadKey::Identity) => ActivityKind::Identity,
+            (Endpoint::Challenge, ReadKey::Discovery { .. }) => ActivityKind::ChallengeDiscovery,
+            (Endpoint::Challenge, _) => ActivityKind::ChallengeTarget,
+            (Endpoint::Assignments, _) => {
+                if offset.unwrap_or(0) == 0 {
+                    ActivityKind::InventoryHead
+                } else {
+                    ActivityKind::InventoryPage
+                }
+            }
+            (Endpoint::ExplorerTx, _) => ActivityKind::Hydration,
+            (Endpoint::Job, _) => ActivityKind::JobCurrent,
+            (Endpoint::Receipt, _) => ActivityKind::ReceiptCurrent,
+            (Endpoint::Answer, _) => ActivityKind::AnswerEffect,
+            (Endpoint::Grade, _) => ActivityKind::GradeEffect,
+            (Endpoint::Mine, _) => ActivityKind::MineEffect,
+            _ => ActivityKind::Identity,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_reserved_read(
         &mut self,
         kind: LaneId,
@@ -448,6 +566,7 @@ impl HostContext {
         resource: Option<&str>,
         offset: Option<u64>,
         (meta, sequence): (RequestMeta, u64),
+        activity_kind: crate::protocol::ActivityKind,
     ) -> Result<ReadFlight> {
         let deadline = ReadDeadline::seconds(if key == ReadKey::Identity {
             self.config.identity.read_http_seconds
@@ -465,6 +584,14 @@ impl HostContext {
             Some(self.admission_stamp(kind)?)
         };
         self.heartbeat()?;
+        let activity_generation = self.traffic_generation();
+        self.record_activity_for_gen(
+            activity_generation,
+            activity_kind,
+            crate::net::traffic::Counter::Logical,
+            1,
+        );
+        let flight_activity = self.flight_activity(activity_kind);
         // F3: Capture retry-admission token synchronously after the SQLite admission check
         // and BEFORE handing off to the spawned async task.
         let fence_token = protocol.capture_fence_token();
@@ -473,24 +600,26 @@ impl HostContext {
         let task = tokio::spawn(async move {
             let result = if let Some(offset) = offset {
                 protocol
-                    .assignment_page_with_header_slot_and_token(
+                    .assignment_page_with_header_slot_token_and_activity(
                         offset,
                         100,
                         deadline,
                         meta,
                         header_slot,
                         fence_token,
+                        flight_activity,
                     )
                     .await
             } else {
                 protocol
-                    .get_with_header_slot_and_token(
+                    .get_with_header_slot_token_and_activity(
                         endpoint,
                         resource.as_deref(),
                         deadline,
                         meta,
                         header_slot,
                         fence_token,
+                        flight_activity,
                     )
                     .await
             };
@@ -510,6 +639,8 @@ impl HostContext {
             task,
             completion,
             header_restrictions,
+            activity_kind,
+            activity_generation,
         })
     }
 
@@ -1049,6 +1180,12 @@ impl HostContext {
                 else {
                     return Ok(None);
                 };
+                self.record_challenge_activity(
+                    claim.activity_generation,
+                    crate::protocol::ActivityKind::ChallengeDiscovery,
+                    lane,
+                    &challenge,
+                );
                 let observation = self.build_observation(
                     lane,
                     claim.lane_stamp.clone(),
@@ -1175,7 +1312,7 @@ impl HostContext {
     }
 
     pub(in crate::runtime) fn observe_challenge(
-        &self,
+        &mut self,
         kind: LaneId,
         flight: &ReadFlight,
         response: &Response,
@@ -1187,7 +1324,7 @@ impl HostContext {
             .lane_stamp
             .as_ref()
             .context("lane observation admission stamp missing")?;
-        self.observe_validated_challenge(
+        let challenge = self.observe_validated_challenge(
             kind,
             &flight.key,
             LaneObservationStamp {
@@ -1199,7 +1336,16 @@ impl HostContext {
             },
             admission,
             response,
-        )
+        )?;
+        if let Some(challenge) = &challenge {
+            self.record_challenge_activity(
+                flight.activity_generation,
+                flight.activity_kind,
+                kind,
+                challenge,
+            );
+        }
+        Ok(challenge)
     }
 
     pub(in crate::runtime) fn queued_job_next_at(
@@ -1229,11 +1375,29 @@ impl HostContext {
         Ok(not_before(delay).max(retained))
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn recovery_response(
         &mut self,
         op: &mut Operation,
         key: &ReadKey,
         response: &Response,
+    ) -> Result<()> {
+        let activity_kind = if op.txid.is_some() {
+            crate::protocol::ActivityKind::ReceiptCurrent
+        } else {
+            crate::protocol::ActivityKind::JobCurrent
+        };
+        let generation = self.traffic_generation();
+        self.recovery_response_with_activity(op, key, response, activity_kind, generation)
+    }
+
+    pub(in crate::runtime) fn recovery_response_with_activity(
+        &mut self,
+        op: &mut Operation,
+        key: &ReadKey,
+        response: &Response,
+        activity_kind: crate::protocol::ActivityKind,
+        activity_generation: u64,
     ) -> Result<()> {
         if !self.store.read_current(key)? {
             return Ok(());
@@ -1259,6 +1423,8 @@ impl HostContext {
         {
             return Ok(());
         }
+        let prev_state = op.state.clone();
+        let prev_binding_revision = op.binding_revision;
         if let Some(txid) = op.txid.as_deref() {
             let (result_facts, evidence) =
                 receipt_facts(op.kind, response, txid, &self.config.network.address, true);
@@ -1307,6 +1473,18 @@ impl HostContext {
             };
             let binding = self.store.operation_binding(op)?;
             self.store.complete_reconciliation(&binding, op, event)?;
+            if result_facts.usable {
+                let state_changed =
+                    op.state != prev_state || op.binding_revision != prev_binding_revision;
+                self.record_operation_activity(
+                    activity_generation,
+                    activity_kind,
+                    op.id,
+                    prev_binding_revision,
+                    state_changed,
+                    &response.body,
+                );
+            }
         } else if op.job_id.is_some() {
             let disputed = self.store.job_expiry_conflict(op)?;
             let (result_facts, outcome) = crate::protocol::classify_wallet(
@@ -1351,6 +1529,18 @@ impl HostContext {
                     self.store.safety_observed(op.id)?;
                 }
                 self.outcome(op, outcome, false, response.retry_after_seconds, None)?;
+            }
+            if result_facts.usable {
+                let state_changed =
+                    op.state != prev_state || op.binding_revision != prev_binding_revision;
+                self.record_operation_activity(
+                    activity_generation,
+                    activity_kind,
+                    op.id,
+                    prev_binding_revision,
+                    state_changed,
+                    &response.body,
+                );
             }
         }
         Ok(())

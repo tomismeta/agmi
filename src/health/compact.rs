@@ -831,6 +831,9 @@ pub fn compact_diagnostics(data: &mut Value) {
     if let Some(windows) = super::extract_origin_delivery_windows(source) {
         out["origin_delivery_windows"] = windows;
     }
+    if let Some(activity) = super::extract_request_activity_compact(source) {
+        out["request_activity"] = activity;
+    }
     let resources = source["components"]["api"]["resources"]
         .as_array()
         .filter(|rows| {
@@ -1037,6 +1040,14 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         out["components"]["api"] = api_compact;
         push_omitted_unique(&mut omitted, "work_detail_and_api");
+        truncated = true;
+        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
+    }
+    if !fits && out.get("request_activity").is_some() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("request_activity");
+        }
+        push_omitted_unique(&mut omitted, "request_activity");
         truncated = true;
         fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }

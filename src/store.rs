@@ -71,7 +71,7 @@ mod schema;
 pub(crate) mod state;
 pub(crate) use reads::{
     DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey, ReconciliationPass,
-    ReconciliationReadCompletion,
+    ReconciliationReadCompletion, ReconciliationService,
 };
 
 use schema::initialize_schema;
@@ -3809,6 +3809,7 @@ impl Store {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn runtime_state_for_instance_with_windows(
         &self,
         config: &Config,
@@ -3817,6 +3818,28 @@ impl Store {
         instance: Option<&str>,
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
         origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
+    ) -> Result<()> {
+        self.runtime_state_for_instance_with_diagnostics(
+            config,
+            reload_blocked,
+            once,
+            instance,
+            origin_delivery,
+            origin_delivery_windows,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn runtime_state_for_instance_with_diagnostics(
+        &self,
+        config: &Config,
+        reload_blocked: bool,
+        once: bool,
+        instance: Option<&str>,
+        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
+        origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
+        request_activity: Option<&crate::net::traffic::RequestActivitySnapshot>,
     ) -> Result<()> {
         self.continuity()?;
         // Reserve the writer before reading metadata that concurrent lane controls can change.
@@ -3851,6 +3874,9 @@ impl Store {
         }
         if let Some(windows) = origin_delivery_windows {
             policy["origin_delivery_windows"] = serde_json::to_value(windows)?;
+        }
+        if let Some(activity) = request_activity {
+            policy["request_activity"] = serde_json::to_value(activity)?;
         }
         let mut revisions = serde_json::Map::new();
         for lane in LaneId::ALL {
@@ -3891,13 +3917,26 @@ impl Store {
         self.heartbeat_with_origin_delivery(None, None)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn heartbeat_with_origin_delivery(
         &self,
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
         origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
     ) -> Result<()> {
+        self.heartbeat_with_diagnostics(origin_delivery, origin_delivery_windows, None)
+    }
+
+    pub(crate) fn heartbeat_with_diagnostics(
+        &self,
+        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
+        origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
+        request_activity: Option<&crate::net::traffic::RequestActivitySnapshot>,
+    ) -> Result<()> {
         self.continuity()?;
-        if origin_delivery.is_none() && origin_delivery_windows.is_none() {
+        if origin_delivery.is_none()
+            && origin_delivery_windows.is_none()
+            && request_activity.is_none()
+        {
             self.db.execute(
                 "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
                 [now()],
@@ -3927,6 +3966,9 @@ impl Store {
                     "origin_delivery_windows".into(),
                     serde_json::to_value(windows)?,
                 );
+            }
+            if let Some(activity) = request_activity {
+                obj.insert("request_activity".into(), serde_json::to_value(activity)?);
             }
             tx.execute(
                 "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
