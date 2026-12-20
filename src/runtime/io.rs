@@ -8,6 +8,7 @@ pub(in crate::runtime) struct ReadFlight {
     pub(in crate::runtime) authority_epoch: u64,
     pub(in crate::runtime) lane_stamp: Option<AdmissionStampSnapshot>,
     pub(in crate::runtime) sequence: u64,
+    pub(in crate::runtime) launch_order: u64,
     pub(in crate::runtime) started_at: i64,
     pub(in crate::runtime) completed_at: i64,
     finished: Option<Instant>,
@@ -141,7 +142,7 @@ pub(in crate::runtime) fn challenge_participation_assessment(
 pub(in crate::runtime) struct PhysicalChallengeFlight {
     pub id: u64,
     pub authority_epoch: u64,
-    pub started_at: i64,
+    pub launch_order: u64,
     pub subscribers: Vec<LaneId>,
     pub task: tokio::task::JoinHandle<()>,
     pub completion: oneshot::Receiver<(Instant, Result<HostedResponse>)>,
@@ -221,6 +222,7 @@ impl Recovery {
         runtime: &mut HostContext,
         kind: LaneId,
         global_recovery_budget: usize,
+        blocking_only: bool,
     ) -> Result<usize> {
         if runtime.stopping() || self.reads.len() >= 2 || global_recovery_budget == 0 {
             return Ok(0);
@@ -314,6 +316,9 @@ impl Recovery {
                 continue;
             };
             let flight = if let Some(service) = service {
+                if blocking_only && service != crate::store::ReconciliationService::Recent {
+                    continue;
+                }
                 let activity_kind = match (endpoint, service) {
                     (
                         Endpoint::Job,
@@ -354,21 +359,13 @@ impl Recovery {
                     | crate::decision::read_demand::Plan::Probe => {}
                     crate::decision::read_demand::Plan::DeferUntil(_)
                     | crate::decision::read_demand::Plan::Join => {
-                        runtime.record_activity(
-                            activity_kind,
-                            crate::net::traffic::Counter::Deferred,
-                            1,
-                        );
+                        runtime.record_deferred_transition(activity_kind);
                         continue;
                     }
                 }
                 // H4: Synchronously reserve route/breaker lease BEFORE SQLite claim.
                 let Some(lease) = runtime.protocol.reserve_read_lease(endpoint) else {
-                    runtime.record_activity(
-                        activity_kind,
-                        crate::net::traffic::Counter::Deferred,
-                        1,
-                    );
+                    runtime.record_deferred_transition(activity_kind);
                     continue;
                 };
                 let meta = runtime.meta(Some(kind), Some(&key), None, None)?;
@@ -563,10 +560,16 @@ impl HostContext {
         {
             return Ok(None);
         }
-        // H4: Reserve synchronous route/breaker lease BEFORE any SQLite claim.
-        let Some(lease) = self.protocol.reserve_read_lease(endpoint) else {
-            self.record_activity(activity_kind, crate::net::traffic::Counter::Deferred, 1);
-            return Ok(None);
+        // H4: Reserve synchronous route/breaker lease BEFORE any SQLite claim in continuous
+        // controller mode; manual CLI and explicit `--once` reads bypass background breaker deferral (R1-12).
+        let lease = if self.controller && self.once.is_none() {
+            let Some(lease) = self.protocol.reserve_read_lease(endpoint) else {
+                self.record_deferred_transition(activity_kind);
+                return Ok(None);
+            };
+            Some(lease)
+        } else {
+            None
         };
         let meta = self.meta(Some(kind), Some(&key), None, None)?;
         let sequence = self.sequence;
@@ -605,7 +608,7 @@ impl HostContext {
             offset,
             (meta, sequence),
             activity_kind,
-            Some(lease),
+            lease,
         )
         .map(Some)
     }
@@ -667,6 +670,7 @@ impl HostContext {
         };
         self.heartbeat()?;
         let activity_generation = self.traffic_generation();
+        self.clear_deferred_transition(activity_kind);
         self.record_activity_for_gen(
             activity_generation,
             activity_kind,
@@ -679,59 +683,34 @@ impl HostContext {
         let fence_token = protocol.capture_fence_token();
         let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
         let header_slot = header_restrictions.clone();
+        let launch_order = self.next_causal_seq();
         let task = tokio::spawn(async move {
-            let result = match (offset, lease) {
-                (Some(offset), Some(lease)) => {
+            let result = match offset {
+                Some(offset) => {
                     protocol
-                        .assignment_page_with_lease(
+                        .assignment_page_with_slot(
                             offset,
                             100,
                             deadline,
                             meta,
-                            header_slot,
-                            fence_token,
+                            Some(header_slot),
+                            Some(fence_token),
                             flight_activity,
                             lease,
                         )
                         .await
                 }
-                (Some(offset), None) => {
+                None => {
                     protocol
-                        .assignment_page_with_header_slot_token_and_activity(
-                            offset,
-                            100,
-                            deadline,
-                            meta,
-                            header_slot,
-                            fence_token,
-                            flight_activity,
-                        )
-                        .await
-                }
-                (None, Some(lease)) => {
-                    protocol
-                        .get_with_lease(
+                        .get_with_slot(
                             endpoint,
                             resource.as_deref(),
                             deadline,
                             meta,
-                            header_slot,
-                            fence_token,
+                            Some(header_slot),
+                            Some(fence_token),
                             flight_activity,
                             lease,
-                        )
-                        .await
-                }
-                (None, None) => {
-                    protocol
-                        .get_with_header_slot_token_and_activity(
-                            endpoint,
-                            resource.as_deref(),
-                            deadline,
-                            meta,
-                            header_slot,
-                            fence_token,
-                            flight_activity,
                         )
                         .await
                 }
@@ -745,6 +724,7 @@ impl HostContext {
             authority_epoch: self.authority_epoch,
             lane_stamp,
             sequence,
+            launch_order,
             started_at: now(),
             completed_at: 0,
             finished: None,
@@ -2177,7 +2157,9 @@ mod recovery_tests {
                 [],
             )
             .unwrap();
-            recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
+            recovery
+                .plan(&mut runtime, LaneId::Judge, 2, false)
+                .unwrap();
             assert_eq!(recovery.reads.len(), 2);
             let (recent_stream, path) =
                 tokio::time::timeout(Duration::from_secs(5), accept(&listener))
@@ -2188,7 +2170,9 @@ mod recovery_tests {
             let missing_cursor = schedule(&db, "reconciliation:missing:judge");
             for job in ["arrival-1", "arrival-2", "arrival-3"] {
                 seed(&mut runtime, &db, job);
-                recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
+                recovery
+                    .plan(&mut runtime, LaneId::Judge, 2, false)
+                    .unwrap();
                 assert_eq!(recovery.reads.len(), 2);
                 assert_eq!(schedule(&db, "reconciliation:fair:judge"), fair);
                 assert_eq!(
@@ -2214,7 +2198,9 @@ mod recovery_tests {
                 [],
             )
             .unwrap();
-            recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
+            recovery
+                .plan(&mut runtime, LaneId::Judge, 2, false)
+                .unwrap();
             assert_eq!(recovery.reads.len(), 2);
             let (historical_stream, path) =
                 tokio::time::timeout(Duration::from_secs(5), accept(&listener))
@@ -2394,7 +2380,9 @@ mod recovery_tests {
 
         let before = now();
         let mut recovery = Recovery::default();
-        recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
+        recovery
+            .plan(&mut runtime, LaneId::Judge, 2, false)
+            .unwrap();
         assert_eq!(recovery.reads.len(), 1);
 
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2518,7 +2506,9 @@ mod recovery_tests {
         .unwrap();
 
         let mut recovery = Recovery::default();
-        let claimed = recovery.plan(&mut runtime, LaneId::Answer, 2).unwrap();
+        let claimed = recovery
+            .plan(&mut runtime, LaneId::Answer, 2, false)
+            .unwrap();
         assert_eq!(claimed, 1);
 
         let txid_resp = txid.clone();
@@ -2574,7 +2564,9 @@ mod recovery_tests {
         assert_eq!(witness.repeats, 1);
 
         // 3. Immediate follow-up automatic Recovery::plan must defer op.id (0 claimed) under C5 tier 1.
-        let claimed_again = recovery.plan(&mut runtime, LaneId::Answer, 2).unwrap();
+        let claimed_again = recovery
+            .plan(&mut runtime, LaneId::Answer, 2, false)
+            .unwrap();
         assert_eq!(
             claimed_again, 0,
             "witnessed historical open receipt must be delayed on next automatic plan"

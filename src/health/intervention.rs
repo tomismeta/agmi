@@ -80,7 +80,7 @@ impl<'a> Finding<'a> {
     }
 }
 
-pub(super) fn unknown_work(reason: &str) -> Value {
+pub fn unknown_work(reason: &str) -> Value {
     let finding = Finding::unknown(reason);
     let mut work = json!({});
     for name in LANES {
@@ -101,7 +101,7 @@ pub(super) fn unknown_work(reason: &str) -> Value {
     work
 }
 
-pub(super) fn unknown(reason: &str) -> Value {
+pub fn unknown(reason: &str) -> Value {
     let finding = Finding::unknown(reason);
     let mut result = finding.value(None, None);
     result["unattended"] = Value::Null;

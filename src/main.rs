@@ -3018,8 +3018,19 @@ fn simulate_answer_cli_ok(data: &Value) -> bool {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .build()
+        .expect("tokio compact runtime initialization");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let arguments: Vec<_> = std::env::args_os().collect();
     let json_requested = arguments.iter().any(|argument| argument == "--json");
     let raw_config_arg = arguments

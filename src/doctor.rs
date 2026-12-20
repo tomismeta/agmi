@@ -86,22 +86,7 @@ fn compact_release_advisory_summary(advisory: &Value, minimal_only: bool) -> Opt
 }
 
 fn json_serialized_len(value: &Value) -> usize {
-    struct ByteCount(usize);
-    impl std::io::Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = ByteCount(0);
-    if serde_json::to_writer(&mut count, value).is_ok() {
-        count.0
-    } else {
-        usize::MAX
-    }
+    crate::net::traffic::json_serialized_len(value).unwrap_or(usize::MAX)
 }
 
 fn json_fits_compact_budget(value: &Value) -> bool {

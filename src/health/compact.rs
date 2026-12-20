@@ -22,22 +22,7 @@ const REPAIR_BUCKETS: [&str; 4] = ["eligible", "ineligible", "applied", "skipped
 const COMPACT_LIMIT: usize = 15 * 1024;
 
 fn json_byte_len(value: &Value) -> usize {
-    struct ByteCount(usize);
-    impl std::io::Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = ByteCount(0);
-    if serde_json::to_writer(&mut count, value).is_ok() {
-        count.0
-    } else {
-        usize::MAX
-    }
+    crate::net::traffic::json_serialized_len(value).unwrap_or(usize::MAX)
 }
 
 fn within_budget(value: &Value) -> bool {

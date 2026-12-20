@@ -1540,7 +1540,7 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
     let delivery = router.delivery_snapshot();
     let windows = router.delivery_windows_snapshot_at(t0, at);
     store
-        .heartbeat_with_origin_delivery(Some(&delivery), Some(&windows))
+        .heartbeat_with_diagnostics(Some(&delivery), Some(&windows), None, None)
         .unwrap();
 
     // Verify policy["origin_delivery"] remains 100% prior-release round-trip clean (zero extra keys!).
@@ -1818,7 +1818,7 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
     router.record_window_outcome_at(at, 0, WindowOutcome::Success, Some(100));
     let fresh_win = router.delivery_windows_snapshot_at(t0, at);
     store
-        .heartbeat_with_origin_delivery(None, Some(&fresh_win))
+        .heartbeat_with_diagnostics(None, Some(&fresh_win), None, None)
         .unwrap();
     let mut live_st = store.status(&cfg).unwrap();
     assert!(live_st.get("origin_delivery_windows").is_some());
@@ -3271,5 +3271,57 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
     assert_eq!(
         status_after_unanswered["work"]["judge"]["observation_schedule"]["state"],
         "scheduled_idle"
+    );
+
+    // R1-07: Historical-only `read_schedule` entry (`wake_at: None`, `reason: "ordinary"`,
+    // `historical_count: 1`, `earliest_historical_recheck_at: Some(...)`) MUST qualify in
+    // `reads_projection().read_schedule` while NOT emitting `observation_schedule` on `status`
+    // or promoting `health` to `scheduled_idle`.
+    let hist_only = crate::store::ReadScheduleSnapshot {
+        schema: crate::store::READ_SCHEDULE_SCHEMA,
+        sampled_at: t0,
+        lanes: vec![crate::store::ReadScheduleLane {
+            lane: "judge".into(),
+            control_revision: jdg_lc.control_revision,
+            config_revision: jdg_rev.clone(),
+            source_seq: None,
+            source_at: 0,
+            evidence_until: 0,
+            ordinary_at: t0 + 90,
+            wake_at: None,
+            reason: "ordinary".into(),
+            paired: false,
+            historical_count: 1,
+            earliest_historical_recheck_at: Some(t0 + 300),
+        }],
+    };
+    assert!(hist_only.validate());
+    assert!(
+        store
+            .update_read_schedule_only("inst-w6", 7, control.generation, Some(&hist_only))
+            .unwrap()
+    );
+    let reads_hist = store.reads_projection().unwrap();
+    let hist_arr = reads_hist["read_schedule"]
+        .as_array()
+        .expect("R1-07: historical-only read_schedule entry must qualify in reads");
+    assert_eq!(hist_arr.len(), 1);
+    assert_eq!(hist_arr[0]["lane"], "judge");
+    assert_eq!(hist_arr[0]["state"], "ordinary");
+    assert_eq!(hist_arr[0]["historical_count"], 1);
+    assert_eq!(hist_arr[0]["earliest_historical_recheck_at"], t0 + 300);
+
+    let st_hist = store.status(&cfg).unwrap();
+    assert!(
+        st_hist["work"]["judge"]
+            .get("observation_schedule")
+            .is_none(),
+        "R1-07: historical-only read_schedule entry must NOT promote work.observation_schedule"
+    );
+    let mut h_hist = st_hist.clone();
+    crate::health::enrich_status(&mut h_hist, crate::health::Options::default(), t0);
+    assert_ne!(
+        h_hist["work"]["judge"]["refresh"]["state"], "scheduled_idle",
+        "R1-07: historical-only read_schedule entry must NOT promote health to scheduled_idle"
     );
 }

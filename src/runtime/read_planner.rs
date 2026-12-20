@@ -34,7 +34,7 @@ pub(crate) struct ClockSample {
 impl ClockSample {
     /// Convert a monotonic `Tick` deadline into a conservative ceiling Unix timestamp (seconds).
     /// Never converts a relative monotonic tick by `div_ceil(1000)` alone.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn tick_to_unix_s(&self, deadline_tick: Tick) -> i64 {
         let remaining_ms = deadline_tick.saturating_sub(self.now_tick);
         let total_ms = (self.unix_ms as i128).saturating_add(remaining_ms as i128);
@@ -50,7 +50,7 @@ impl ClockSample {
     }
 
     /// Convert a wall-clock Unix timestamp (milliseconds) to a monotonic `Tick`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn unix_ms_to_tick(&self, wall_ms: i64) -> Tick {
         self.unix_ms_to_tick_i128(wall_ms as i128)
     }
@@ -203,6 +203,9 @@ pub(crate) struct ProbeArbitration {
 #[derive(Debug)]
 pub(crate) struct ReadPlanner {
     clock: PlannerClock,
+    /// Sticky clock-drift flag (R1-05): survives intermediate `sample_clock()` calls
+    /// until the driver consumes it via `take_clock_drift()`.
+    pending_drift: bool,
     recovery_fair_mask: u8,
     probe_fair_mask: u8,
     probe_pool_next_recovery: bool,
@@ -225,6 +228,7 @@ impl ReadPlanner {
     pub(crate) fn with_clock(clock: PlannerClock) -> Self {
         Self {
             clock,
+            pending_drift: false,
             recovery_fair_mask: 0,
             probe_fair_mask: 0,
             probe_pool_next_recovery: false,
@@ -234,12 +238,25 @@ impl ReadPlanner {
     }
 
     pub(crate) fn sample_clock(&mut self) -> ClockSample {
-        self.clock.sample_now()
+        let sample = self.clock.sample_now();
+        if sample.drift_detected {
+            self.pending_drift = true;
+        }
+        sample
+    }
+
+    /// Consume any sticky clock-drift signal accumulated across intermediate clock samples.
+    pub(crate) fn take_clock_drift(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_drift, false)
     }
 
     #[cfg(test)]
     pub(crate) fn sample_clock_raw(&mut self, now_tick: Tick, unix_ms: i64) -> ClockSample {
-        self.clock.sample_raw(now_tick, unix_ms)
+        let sample = self.clock.sample_raw(now_tick, unix_ms);
+        if sample.drift_detected {
+            self.pending_drift = true;
+        }
+        sample
     }
 
     /// Evaluate the pure admission kernel for one read demand.
@@ -282,7 +299,6 @@ impl ReadPlanner {
     /// Arbitrate a single-probe bottleneck across foreground and recovery pools:
     /// - Alternates foreground/recovery pools when both are eligible (foreground first).
     /// - Within the selected pool, runs `decision::fairness::choose` against `probe_fair_mask`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn choose_probe(
         &self,
         now: Tick,
@@ -321,7 +337,6 @@ impl ReadPlanner {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn choose_probe_pool(
         &self,
         now: Tick,
@@ -343,7 +358,6 @@ impl ReadPlanner {
     }
 
     /// Commit a single-probe arbitration choice only after a successful physical claim.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn commit_probe_choice(&mut self, arb: ProbeArbitration, committed: bool) {
         if !committed {
             return;
@@ -362,7 +376,6 @@ impl ReadPlanner {
 
     /// Return the oldest-last-served eligible foreground source within `group` (`0..3`),
     /// where `eligible_sources_mask` has bit `s` set for each overdue competing source.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn oldest_foreground_source(
         &self,
         group: u8,
@@ -376,7 +389,6 @@ impl ReadPlanner {
     }
 
     /// Move `source` to the newest-served tail for `group`, preserving relative order of others.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record_foreground_source_served(&mut self, group: u8, source: u8) {
         let Some(order) = self.foreground_source_order.get_mut(usize::from(group)) else {
             return;
@@ -413,6 +425,7 @@ impl ReadPlanner {
 
     /// Reset ephemeral planner state when authority, credentials, or origin policy changes.
     pub(crate) fn reset_for_generation(&mut self) {
+        self.pending_drift = false;
         self.recovery_fair_mask = 0;
         self.probe_fair_mask = 0;
         self.probe_pool_next_recovery = false;

@@ -928,6 +928,10 @@ pub(super) struct HostContext {
     pub(in crate::runtime) last_causal_accel_at: [Option<i64>; 2],
     pub(in crate::runtime) suppressed_challenge_wake_epoch: Option<(u64, i64)>,
     pub(in crate::runtime) last_read_schedule_json: Option<String>,
+    /// Monotonic causal launch/observation order (R1-09: immune to same-second collisions).
+    pub(in crate::runtime) causal_seq: u64,
+    /// Per-`ActivityKind` active-deferral bitmask (R1-08: transition-based `Deferred` accounting).
+    pub(in crate::runtime) deferred_active: u16,
 }
 
 /// Runtime-only C6 elective scheduled-idle overlay (Section 8.2 / 8.3).
@@ -967,13 +971,11 @@ pub(in crate::runtime) struct PendingWake {
     pub destination: WakeDestination,
     pub reason: WakeReason,
     pub source_version: u64,
-    pub observed_at: i64,
+    pub causal_order: u64,
     pub authority_epoch: u64,
     pub control_generation: i64,
     pub origin_digest_generation: u64,
-    pub source_lane_revision: String,
     pub dest_lane_revision: String,
-    pub source_sequence: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1000,12 +1002,36 @@ impl HostContext {
         self.traffic.generation()
     }
 
+    pub(in crate::runtime) fn next_causal_seq(&mut self) -> u64 {
+        self.causal_seq = self.causal_seq.saturating_add(1);
+        self.causal_seq
+    }
+
+    pub(in crate::runtime) fn record_deferred_transition(
+        &mut self,
+        kind: crate::protocol::ActivityKind,
+    ) {
+        let bit = 1u16 << (kind as usize);
+        if (self.deferred_active & bit) == 0 {
+            self.deferred_active |= bit;
+            self.record_activity(kind, crate::net::traffic::Counter::Deferred, 1);
+        }
+    }
+
+    pub(in crate::runtime) fn clear_deferred_transition(
+        &mut self,
+        kind: crate::protocol::ActivityKind,
+    ) {
+        self.deferred_active &= !(1u16 << (kind as usize));
+    }
+
     pub(in crate::runtime) fn reset_traffic(&mut self) {
         self.traffic.reset(now());
         self.traffic_digests.clear();
         self.planner.reset_for_generation();
         self.historical_receipts.clear();
         self.last_discovery_failure = [None; LaneId::COUNT];
+        self.deferred_active = 0;
         self.clear_runtime_schedule_overlays();
         self.last_activity_telemetry_revision = None;
     }
@@ -1086,6 +1112,25 @@ impl HostContext {
         self.traffic_digests.sync(stamp, now());
     }
 
+    fn finish_usable_activity(
+        &mut self,
+        generation: u64,
+        kind: crate::protocol::ActivityKind,
+        observe: impl FnOnce(&mut TrafficDigestTracker) -> bool,
+    ) {
+        self.sync_traffic_digests();
+        let changed = observe(&mut self.traffic_digests);
+        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
+        if changed {
+            self.record_activity_for_gen(
+                generation,
+                kind,
+                crate::net::traffic::Counter::Changed,
+                1,
+            );
+        }
+    }
+
     pub(in crate::runtime) fn record_identity_activity(
         &mut self,
         generation: u64,
@@ -1098,22 +1143,9 @@ impl HostContext {
             outcome,
             HostedIdentityOutcome::Verified | HostedIdentityOutcome::IdentityMismatch
         ) {
-            self.sync_traffic_digests();
-            let changed = self.traffic_digests.observe_identity(outcome);
-            self.record_activity_for_gen(
-                generation,
-                crate::protocol::ActivityKind::Identity,
-                crate::net::traffic::Counter::Usable,
-                1,
-            );
-            if changed {
-                self.record_activity_for_gen(
-                    generation,
-                    crate::protocol::ActivityKind::Identity,
-                    crate::net::traffic::Counter::Changed,
-                    1,
-                );
-            }
+            self.finish_usable_activity(generation, crate::protocol::ActivityKind::Identity, |d| {
+                d.observe_identity(outcome)
+            });
         }
     }
 
@@ -1133,17 +1165,7 @@ impl HostContext {
         h.update((challenge.fingerprint.len() as u64).to_le_bytes());
         h.update(challenge.fingerprint.as_bytes());
         let digest: [u8; 32] = h.finalize().into();
-        self.sync_traffic_digests();
-        let changed = self.traffic_digests.observe_challenge(lane, digest);
-        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
-        if changed {
-            self.record_activity_for_gen(
-                generation,
-                kind,
-                crate::net::traffic::Counter::Changed,
-                1,
-            );
-        }
+        self.finish_usable_activity(generation, kind, |d| d.observe_challenge(lane, digest));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1173,24 +1195,11 @@ impl HostContext {
             h.update((id.len() as u64).to_le_bytes());
             h.update(id.as_bytes());
         }
-        if let Ok(bytes) = serde_json::to_vec(rows_json) {
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(&bytes);
-        }
+        hash_json_into(&mut h, rows_json);
         let digest: [u8; 32] = h.finalize().into();
-        self.sync_traffic_digests();
-        let changed = self
-            .traffic_digests
-            .observe_inventory(targeted, (offset, has_more, page_complete, digest));
-        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
-        if changed {
-            self.record_activity_for_gen(
-                generation,
-                kind,
-                crate::net::traffic::Counter::Changed,
-                1,
-            );
-        }
+        self.finish_usable_activity(generation, kind, |d| {
+            d.observe_inventory(targeted, (offset, has_more, page_complete, digest))
+        });
     }
 
     pub(in crate::runtime) fn record_hydration_activity(
@@ -1205,29 +1214,11 @@ impl HostContext {
         let mut h = Sha256::new();
         h.update((assignment_id.len() as u64).to_le_bytes());
         h.update(assignment_id.as_bytes());
-        if let Ok(bytes) = serde_json::to_vec(body) {
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(&bytes);
-        }
+        hash_json_into(&mut h, body);
         let digest: [u8; 32] = h.finalize().into();
-        self.sync_traffic_digests();
-        let changed = self
-            .traffic_digests
-            .observe_hydration(assignment_id, digest);
-        self.record_activity_for_gen(
-            generation,
-            crate::protocol::ActivityKind::Hydration,
-            crate::net::traffic::Counter::Usable,
-            1,
-        );
-        if changed {
-            self.record_activity_for_gen(
-                generation,
-                crate::protocol::ActivityKind::Hydration,
-                crate::net::traffic::Counter::Changed,
-                1,
-            );
-        }
+        self.finish_usable_activity(generation, crate::protocol::ActivityKind::Hydration, |d| {
+            d.observe_hydration(assignment_id, digest)
+        });
     }
 
     pub(in crate::runtime) fn record_operation_activity(
@@ -1251,25 +1242,34 @@ impl HostContext {
         h.update(op_id.to_le_bytes());
         h.update(binding_revision.to_le_bytes());
         h.update([phase]);
-        if let Ok(bytes) = serde_json::to_vec(body) {
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(&bytes);
-        }
+        hash_json_into(&mut h, body);
         let digest: [u8; 32] = h.finalize().into();
-        self.sync_traffic_digests();
-        let digest_changed =
-            self.traffic_digests
-                .observe_operation(op_id, binding_revision, phase, digest);
-        self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
-        if state_changed || digest_changed {
-            self.record_activity_for_gen(
-                generation,
-                kind,
-                crate::net::traffic::Counter::Changed,
-                1,
-            );
-        }
+        self.finish_usable_activity(generation, kind, |d| {
+            d.observe_operation(op_id, binding_revision, phase, digest) || state_changed
+        });
     }
+}
+
+/// Stream JSON directly into a SHA-256 hasher with zero intermediate `Vec<u8>` allocation (A2).
+struct Sha256Writer<'a> {
+    hasher: &'a mut Sha256,
+    written: u64,
+}
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.written = self.written.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn hash_json_into(hasher: &mut Sha256, value: &Value) {
+    let mut writer = Sha256Writer { hasher, written: 0 };
+    let _ = serde_json::to_writer(&mut writer, value);
+    let len = writer.written;
+    hasher.update(len.to_le_bytes());
 }
 
 /// Top-level runtime owner separating shared host context from per-lane actors

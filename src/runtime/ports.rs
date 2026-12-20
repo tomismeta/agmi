@@ -275,10 +275,11 @@ impl HostContext {
         &mut self,
         lane: LaneId,
         global_recovery_budget: usize,
+        blocking_only: bool,
     ) -> Result<usize> {
         let index = lane_index(lane);
         let mut recovery = std::mem::take(&mut self.recovery[index]);
-        let result = recovery.plan(self, lane, global_recovery_budget);
+        let result = recovery.plan(self, lane, global_recovery_budget, blocking_only);
         self.recovery[index] = recovery;
         result
     }

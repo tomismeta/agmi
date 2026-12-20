@@ -28,6 +28,7 @@ fn base_builder() -> ClientBuilder {
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .http1_only()
         .no_proxy()
+        .pool_max_idle_per_host(2)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
 }
@@ -39,14 +40,14 @@ pub(crate) fn client(kind: ClientKind) -> Result<Client> {
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_keepalive_interval(Duration::from_secs(10))
             .tcp_keepalive_retries(3)
-            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION"))),
         ClientKind::HostedWithConnectTimeout(connect_timeout) => base_builder()
             .connect_timeout(connect_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_keepalive_interval(Duration::from_secs(10))
             .tcp_keepalive_retries(3)
-            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(concat!("agmi/", env!("CARGO_PKG_VERSION"))),
         ClientKind::Registration(timeout) => base_builder()
             .timeout(timeout)

@@ -83,6 +83,37 @@ impl HostContext {
             && !self.stopping()
             && !self.reload_blocked
         {
+            if self.controller && self.once.is_none() {
+                let sample = self.planner.sample_clock();
+                if sample.at_max_tick() {
+                    return Ok(());
+                }
+                let floor = self
+                    .store
+                    .request_not_before(&self.config, Endpoint::Identity, None)?
+                    .max(self.store.read_backoff(&ReadKey::Identity)?.next_at);
+                let gates_ready_work = !self.identity_nonblocking;
+                let demand = crate::runtime::read_adapter::build_identity_demand(
+                    &sample,
+                    kind,
+                    floor,
+                    gates_ready_work,
+                );
+                let pressure = self
+                    .protocol
+                    .class_pressure_state(Endpoint::Identity, sample.now_tick);
+                let admission = crate::runtime::read_adapter::build_admission(
+                    &sample, true, false, true, pressure, None,
+                );
+                if !matches!(
+                    self.planner.admit(sample.now_tick, demand, admission),
+                    crate::decision::read_demand::Plan::Dispatch
+                        | crate::decision::read_demand::Plan::Probe
+                ) {
+                    self.record_deferred_transition(crate::protocol::ActivityKind::Identity);
+                    return Ok(());
+                }
+            }
             self.identity = self
                 .launch_read(kind, ReadKey::Identity, Endpoint::Identity, None, None)?
                 .map(|flight| IdentityRead {

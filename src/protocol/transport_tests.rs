@@ -2223,4 +2223,80 @@ mod authority_tests {
         let restored = clean.capture_token();
         assert!(clean.secondary_attempt_allowed(restored));
     }
+
+    #[tokio::test]
+    async fn r1_02_neutral_body_read_failures_do_not_open_circuit_breakers() {
+        use tokio::io::AsyncWriteExt;
+        // Serve two 200 OK responses whose Content-Length exceeds the transmitted bytes
+        // (EOF mid-body -> ReadFailure::BodyInterrupted). R1-02 / A8 requires post-send
+        // body-read errors to settle as Neutral without opening origin or aggregate breakers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"truncated\":",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.network.base_url = format!("http://{addr}");
+        cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+        let proto = Protocol::new(&cfg).unwrap();
+        let meta = RequestMeta {
+            request_id: "req".into(),
+            database_id: "db".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Answer),
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+        for _ in 0..2 {
+            let lease = proto
+                .reserve_read_lease(Endpoint::Job)
+                .expect("neutral body interruption must keep job lease open");
+            let hosted = proto
+                .get_with_slot(
+                    Endpoint::Job,
+                    Some("job-r1-02"),
+                    ReadDeadline::seconds(5).unwrap(),
+                    meta.clone(),
+                    Some(HeaderRestrictionsSlot::new()),
+                    Some(proto.capture_fence_token()),
+                    None,
+                    Some(lease),
+                )
+                .await
+                .expect("truncated body returns assembled HostedResponse with read_failure");
+            assert_eq!(
+                hosted.response.read_failure,
+                Some(crate::protocol::ReadFailure::BodyInterrupted),
+                "expected BodyInterrupted read_failure on truncated body"
+            );
+            assert!(
+                hosted.class_settlement.is_none(),
+                "truncated body must not carry an unsettled 2xx class settlement"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server must accept both HTTP requests without hanging")
+            .unwrap();
+
+        // Both aggregate and job class must remain Closed (unblocked) after 2 body errors.
+        assert_eq!(proto.blocked_classes_mask(), 0);
+        assert!(
+            proto.reserve_read_lease(Endpoint::Job).is_some(),
+            "R1-02: two post-send BodyInterrupted errors must NOT open breakers"
+        );
+    }
 }

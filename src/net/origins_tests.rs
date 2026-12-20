@@ -1356,3 +1356,111 @@ fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
         "re-armed class probe must become eligible again after 15s without wedging HalfOpen"
     );
 }
+
+#[test]
+fn r1_04_isolated_open_primary_gets_recovery_probe_while_fallback_healthy() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![url("https://fallback.example")],
+        Some(2),
+        15,
+        15,
+        300, // sticky fallback for 5 minutes
+        true,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+    let t0 = Instant::now();
+
+    // Trip isolated primary (origin 0) to Open via 2 transport outages while fallback (origin 1) succeeds.
+    for step in 0..2 {
+        let at = t0 + Duration::from_secs(step);
+        let lease = router.reserve_read_lease_at(at, 1).expect("lease");
+        let (mut ap, mut bl) = lease.into_parts();
+        bl.as_mut().unwrap().mark_sent();
+        router.record_breaker_intermediate_outage(bl.as_mut().unwrap(), 0);
+        let _ = router.settle_breaker_transport(
+            bl.as_mut(),
+            1,
+            crate::decision::circuit_breaker::ObservationKind::Http2xxValid,
+            false,
+        );
+        router.record_success(&mut ap, 1, true, Some(OriginFailure::Connect));
+    }
+
+    // Immediately after primary opens, fallback (origin 1) serves normal traffic.
+    let during_open = router
+        .reserve_read_lease_at(t0 + Duration::from_secs(2), 1)
+        .expect("fallback serves traffic while primary is Open");
+    assert_eq!(during_open.attempt_plan.candidates[0], 1);
+    drop(during_open);
+
+    // While sticky failover is active (< 300s), traffic continues using fallback origin 1.
+    let mid_sticky = router
+        .reserve_read_lease_at(t0 + Duration::from_secs(60), 1)
+        .expect("fallback stays preferred during sticky window");
+    assert_eq!(mid_sticky.attempt_plan.candidates[0], 1);
+    drop(mid_sticky);
+
+    // Once sticky failover elapses (and primary's Open cooldown has elapsed),
+    // reserve_read_lease_at MUST probe elapsed primary (origin 0) rather than skipping it forever.
+    let probe_at = t0 + Duration::from_secs(305);
+    let probe_lease = router
+        .reserve_read_lease_at(probe_at, 1)
+        .expect("elapsed open primary must get recovery probe");
+    assert_eq!(
+        probe_lease.attempt_plan.candidates[0], 0,
+        "R1-04: elapsed isolated Open primary must be probed once primary is preferred again"
+    );
+    let (mut ap, mut bl) = probe_lease.into_parts();
+    bl.as_mut().unwrap().mark_sent();
+    let _ = router.settle_breaker_transport(
+        bl.as_mut(),
+        0,
+        crate::decision::circuit_breaker::ObservationKind::Http2xxValid,
+        false,
+    );
+    router.record_success(&mut ap, 0, false, None);
+    // Primary is now Closed again and immediately preferred over fallback.
+    let after_close = router
+        .reserve_read_lease_at(probe_at + Duration::from_secs(1), 1)
+        .expect("recovered primary serves immediately");
+    assert_eq!(after_close.attempt_plan.candidates[0], 0);
+}
+
+#[test]
+fn r1_10_unsent_halfopen_probe_release_preserves_pressure_generation() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::primary_only(url("https://primary.example"));
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+    let t0 = Instant::now();
+
+    // Open class 1 via 2 structured 503s.
+    for _ in 0..2 {
+        let lease = router.reserve_read_lease_at(t0, 1).expect("lease");
+        let (_ap, mut bl) = lease.into_parts();
+        bl.as_mut().unwrap().mark_sent();
+        let _ = router.settle_breaker_transport(
+            bl.as_mut(),
+            0,
+            crate::decision::circuit_breaker::ObservationKind::Structured503,
+            false,
+        );
+    }
+
+    let t_probe = t0 + Duration::from_secs(60);
+    let gen_before = router.pressure_generation();
+    let probe_lease = router
+        .reserve_read_lease_at(t_probe, 1)
+        .expect("eligible class probe");
+    // Drop unsent (simulates SQLite refusing claim after lease acquisition).
+    drop(probe_lease);
+    assert_eq!(
+        router.pressure_generation(),
+        gen_before,
+        "R1-10: unsent HalfOpen probe release must NOT bump pressure_generation"
+    );
+    // Probe remains immediately re-claimable because no wire attempt was sent.
+    assert!(router.reserve_read_lease_at(t_probe, 1).is_some());
+}

@@ -68,8 +68,11 @@ export RUSTUP_TOOLCHAIN=$rust RUSTC="$sysroot/bin/rustc"
 export PATH="$sysroot/bin:$PATH"
 # A cached agmi executable could have used an earlier linker or wrapper. Keep
 # dependency caches, but recreate the executable and its link map together.
+# Wrap only workspace members so dependency fingerprints stay cacheable across
+# fresh checkouts while the final `agmi` binary always links with Clang + LLD
+# against Rust's native musl archive and emits a fresh link map.
 rustup run "$rust" cargo clean --release --target "$target" -p agmi
-export AGMI_MUSL_RUSTC_WRAPPER=1 RUSTC_WRAPPER="$AGMI_MUSL_SCRIPT"
+export AGMI_MUSL_RUSTC_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$AGMI_MUSL_SCRIPT"
 rustup run "$rust" cargo zigbuild --locked --release --target "$target" --bin agmi
 
 binary="$CARGO_TARGET_DIR/$target/release/agmi"

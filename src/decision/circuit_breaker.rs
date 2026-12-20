@@ -32,18 +32,17 @@ pub enum State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(dead_code)]
 pub enum Event {
     Success = 0,
     Outage = 1,
     ServiceUnavailable = 2,
     Neutral = 3,
+    #[cfg(any(test, kani))]
     Cancelled = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(dead_code)]
 pub enum ObservationKind {
     TransportOutage = 0,
     Structured503 = 1,
@@ -97,7 +96,7 @@ impl ConcurrencyWindow {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(test, kani))]
     pub const fn valid(&self) -> bool {
         self.limit >= AIMD_MIN_LIMIT && self.limit <= AIMD_MAX_LIMIT && self.good < self.limit
     }
@@ -159,8 +158,11 @@ pub fn apply_event(
     if !generation_matches || seq == 0 || seq <= breaker.last_applied_start_seq {
         return breaker;
     }
-    if matches!(event, Event::Neutral | Event::Cancelled) {
-        return breaker;
+    match event {
+        Event::Neutral => return breaker,
+        #[cfg(any(test, kani))]
+        Event::Cancelled => return breaker,
+        _ => {}
     }
     if breaker.state == State::HalfOpen {
         match (owner_opt, breaker.owner) {
@@ -179,32 +181,11 @@ pub fn apply_event(
             last_applied_start_seq: seq,
         },
         Event::Outage | Event::ServiceUnavailable => match breaker.state {
-            State::Closed => {
-                if open_immediately {
-                    Breaker {
-                        state: State::Open,
-                        strikes: 2,
-                        last_failure: Some(now),
-                        until: now
-                            .saturating_add(open_delay_ms(BASE_OPEN_SECONDS, stagger_seconds)),
-                        owner: None,
-                        last_applied_start_seq: seq,
-                    }
-                } else {
-                    Breaker {
-                        state: State::Suspect,
-                        strikes: 1,
-                        last_failure: Some(now),
-                        until: 0,
-                        owner: None,
-                        last_applied_start_seq: seq,
-                    }
-                }
-            }
-            State::Suspect => {
-                let within_window = breaker.last_failure.is_some_and(|prev| {
-                    prev <= now && now.saturating_sub(prev) < SUSPECT_WINDOW_MS
-                });
+            State::Closed | State::Suspect => {
+                let within_window = breaker.state == State::Suspect
+                    && breaker.last_failure.is_some_and(|prev| {
+                        prev <= now && now.saturating_sub(prev) < SUSPECT_WINDOW_MS
+                    });
                 if open_immediately || within_window {
                     Breaker {
                         state: State::Open,
@@ -248,7 +229,9 @@ pub fn apply_event(
                 }
             }
         },
-        Event::Neutral | Event::Cancelled => breaker,
+        Event::Neutral => breaker,
+        #[cfg(any(test, kani))]
+        Event::Cancelled => breaker,
     }
 }
 
@@ -506,7 +489,9 @@ pub fn update_window(
                 }
             }
         }
-        Event::ServiceUnavailable | Event::Neutral | Event::Cancelled => window,
+        Event::ServiceUnavailable | Event::Neutral => window,
+        #[cfg(any(test, kani))]
+        Event::Cancelled => window,
     }
 }
 
@@ -1113,6 +1098,31 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_and_neutral_events_preserve_breaker_and_window() {
+        let breaker = Breaker {
+            state: State::Suspect,
+            strikes: 1,
+            last_failure: Some(1_000),
+            until: 0,
+            owner: None,
+            last_applied_start_seq: 1,
+        };
+        let window = ConcurrencyWindow {
+            limit: 4,
+            good: 2,
+            last_cut: Some(500),
+        };
+        assert_eq!(
+            apply_event(breaker, Event::Cancelled, 2_000, 2, None, true, false, 0),
+            breaker
+        );
+        assert_eq!(
+            update_window(window, 2_000, Event::Cancelled, false),
+            window
+        );
+    }
 
     #[test]
     fn breaker_open_ladder_and_correlated_aggregate_opening() {

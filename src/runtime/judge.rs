@@ -191,10 +191,10 @@ impl JudgeLane {
     pub(super) fn has_read(&self) -> bool {
         self.read.is_some()
     }
-    pub(super) fn ordinary_inventory_flight_started_at(&self) -> Option<i64> {
+    pub(super) fn ordinary_inventory_flight_launch_order(&self) -> Option<u64> {
         self.read.as_ref().and_then(|r| {
             (matches!(r.kind, JudgeReadKind::Page { .. }) && r.target.is_none())
-                .then_some(r.flight.started_at)
+                .then_some(r.flight.launch_order)
         })
     }
     pub(super) fn collect(&mut self, services: &mut GradeServices<'_>) -> Result<()> {

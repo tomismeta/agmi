@@ -992,6 +992,7 @@ pub struct RouteLease {
     attempt_plan: AttemptPlan,
     breaker_lease: Option<BreakerLease>,
     router_token: u64,
+    #[cfg(test)]
     endpoint_class_id: u8,
 }
 
@@ -1000,12 +1001,12 @@ impl RouteLease {
         self.router_token
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn endpoint_class_id(&self) -> u8 {
         self.endpoint_class_id
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn is_primary_probe(&self) -> bool {
         self.attempt_plan.is_primary_probe()
     }
@@ -1048,6 +1049,60 @@ impl OriginRouter {
         self.router_token
     }
 
+    /// Compute sticky candidate ordering under an already-held `RouterState` lock (A7).
+    fn compute_sticky_candidates(
+        &self,
+        guard: &RouterState,
+        now: Instant,
+        len: usize,
+        allow_probe: bool,
+    ) -> ([usize; MAX_CANDIDATE_ORIGINS], kernel::BeginRoute) {
+        let mut candidates = [0usize; MAX_CANDIDATE_ORIGINS];
+        for (slot, index) in candidates.iter_mut().take(len).enumerate() {
+            *index = slot;
+        }
+        let origin_count = u8::try_from(len).unwrap_or(1);
+        let preferred = guard.preferred.min(len - 1);
+        let sticky_active =
+            self.plan.sticky_seconds > 0 && guard.sticky_until.is_some_and(|until| now < until);
+        let sticky_expired = self.plan.sticky_seconds > 0
+            && preferred != 0
+            && guard.sticky_until.is_none_or(|until| now >= until);
+        let begun = kernel::begin_route(
+            kernel::StickyState {
+                origin_count,
+                preferred: u8::try_from(preferred).unwrap_or(0),
+                sticky_active,
+                sticky_expired,
+                probe_in_flight: guard.probe_in_flight,
+                generation: guard.generation,
+            },
+            allow_probe,
+        );
+        let start_origin = usize::from(begun.start_origin);
+        if start_origin != 0 {
+            candidates[0] = start_origin;
+            let mut pos = 1;
+            for index in 0..len {
+                if index != start_origin {
+                    candidates[pos] = index;
+                    pos += 1;
+                }
+            }
+        } else if begun.claimed_probe && preferred != 0 {
+            candidates[0] = 0;
+            candidates[1] = preferred;
+            let mut pos = 2;
+            for index in 1..len {
+                if index != preferred {
+                    candidates[pos] = index;
+                    pos += 1;
+                }
+            }
+        }
+        (candidates, begun)
+    }
+
     /// Synchronously obtain a generation-bound read route & circuit-breaker lease
     /// BEFORE SQLite claim. Single lock acquisition; works identically for single-origin
     /// and multi-origin plans; fails open on poisoned mutex (Section 5).
@@ -1084,6 +1139,7 @@ impl OriginRouter {
                 },
                 breaker_lease: None,
                 router_token: self.router_token,
+                #[cfg(test)]
                 endpoint_class_id,
             });
         };
@@ -1093,42 +1149,8 @@ impl OriginRouter {
 
         // Compute sticky candidate ordering without committing sticky probe yet.
         let (wanted_primary_probe, sticky_gen) = if len > 1 {
-            let preferred = guard.preferred.min(len - 1);
-            let sticky_active =
-                self.plan.sticky_seconds > 0 && guard.sticky_until.is_some_and(|until| now < until);
-            let sticky_expired = self.plan.sticky_seconds > 0
-                && preferred != 0
-                && guard.sticky_until.is_none_or(|until| now >= until);
-            let ks = kernel::StickyState {
-                origin_count,
-                preferred: u8::try_from(preferred).unwrap_or(0),
-                sticky_active,
-                sticky_expired,
-                probe_in_flight: guard.probe_in_flight,
-                generation: guard.generation,
-            };
-            let begun = kernel::begin_route(ks, true);
-            let start_origin = usize::from(begun.start_origin);
-            if start_origin != 0 {
-                base_candidates[0] = start_origin;
-                let mut pos = 1;
-                for index in 0..len {
-                    if index != start_origin {
-                        base_candidates[pos] = index;
-                        pos += 1;
-                    }
-                }
-            } else if begun.claimed_probe && preferred != 0 {
-                base_candidates[0] = 0;
-                base_candidates[1] = preferred;
-                let mut pos = 2;
-                for index in 1..len {
-                    if index != preferred {
-                        base_candidates[pos] = index;
-                        pos += 1;
-                    }
-                }
-            }
+            let (ordered, begun) = self.compute_sticky_candidates(&guard, now, len, true);
+            base_candidates = ordered;
             (begun.claimed_probe, begun.state.generation)
         } else {
             (false, 0)
@@ -1142,8 +1164,17 @@ impl OriginRouter {
             usize::from(endpoint_class_id),
         );
 
-        match decision {
-            ReserveDecision::Denied => None,
+        let (
+            candidates,
+            active_count,
+            budget,
+            breaker_generation,
+            start_seq,
+            probe_owner,
+            acquired_mask,
+            probe_origin,
+        ) = match decision {
+            ReserveDecision::Denied => return None,
             ReserveDecision::Probe {
                 origin_index,
                 owner,
@@ -1152,55 +1183,18 @@ impl OriginRouter {
                 start_seq,
                 budget,
             } => {
-                let mut candidates = [0usize; MAX_CANDIDATE_ORIGINS];
-                candidates[0] = origin_index;
-                // Section 5: Disarm/skip sticky failback probe if redirected away from primary.
-                let commit_sticky_probe = wanted_primary_probe && origin_index == 0;
-                let probe_claim = if commit_sticky_probe {
-                    guard.probe_in_flight = true;
-                    guard.window_telemetry_revision =
-                        guard.window_telemetry_revision.saturating_add(1);
-                    Some(ProbeClaim {
-                        state: Arc::clone(&self.state),
-                        generation: sticky_gen,
-                        released: false,
-                    })
-                } else {
-                    None
-                };
-                Some(RouteLease {
-                    attempt_plan: AttemptPlan {
-                        candidates,
-                        budget: kernel::AttemptBudget {
-                            origin_count: 1,
-                            max_attempts: budget,
-                            visited_origins: 0,
-                            attempts_used: 0,
-                            stale_retry_used: false,
-                        },
-                        generation: sticky_gen,
-                        is_primary_probe: commit_sticky_probe,
-                        endpoint_class: OriginEndpointClass::Read,
-                        fallback_accounted: false,
-                        origin_completion_recorded: false,
-                        probe_claim,
-                    },
-                    breaker_lease: Some(BreakerLease {
-                        state: Arc::clone(&self.state),
-                        router_token: self.router_token,
-                        breaker_generation,
-                        start_seq,
-                        endpoint_class_id: usize::from(endpoint_class_id),
-                        probe_owner: Some(owner),
-                        acquired_mask,
-                        probe_origin: origin_index,
-                        sent: false,
-                        had_prior_transport_loss: false,
-                        settled: false,
-                    }),
-                    router_token: self.router_token,
-                    endpoint_class_id,
-                })
+                let mut cands = [0usize; MAX_CANDIDATE_ORIGINS];
+                cands[0] = origin_index;
+                (
+                    cands,
+                    1usize,
+                    budget,
+                    breaker_generation,
+                    start_seq,
+                    Some(owner),
+                    acquired_mask,
+                    origin_index,
+                )
             }
             ReserveDecision::Normal {
                 candidates,
@@ -1208,56 +1202,65 @@ impl OriginRouter {
                 budget,
                 breaker_generation,
                 start_seq,
-            } => {
-                let commit_sticky_probe =
-                    wanted_primary_probe && active_count > 0 && candidates[0] == 0;
-                let probe_claim = if commit_sticky_probe {
-                    guard.probe_in_flight = true;
-                    guard.window_telemetry_revision =
-                        guard.window_telemetry_revision.saturating_add(1);
-                    Some(ProbeClaim {
-                        state: Arc::clone(&self.state),
-                        generation: sticky_gen,
-                        released: false,
-                    })
-                } else {
-                    None
-                };
-                Some(RouteLease {
-                    attempt_plan: AttemptPlan {
-                        candidates,
-                        budget: kernel::AttemptBudget {
-                            origin_count: u8::try_from(active_count).unwrap_or(1),
-                            max_attempts: budget,
-                            visited_origins: 0,
-                            attempts_used: 0,
-                            stale_retry_used: false,
-                        },
-                        generation: sticky_gen,
-                        is_primary_probe: commit_sticky_probe,
-                        endpoint_class: OriginEndpointClass::Read,
-                        fallback_accounted: false,
-                        origin_completion_recorded: false,
-                        probe_claim,
-                    },
-                    breaker_lease: Some(BreakerLease {
-                        state: Arc::clone(&self.state),
-                        router_token: self.router_token,
-                        breaker_generation,
-                        start_seq,
-                        endpoint_class_id: usize::from(endpoint_class_id),
-                        probe_owner: None,
-                        acquired_mask: 0,
-                        probe_origin: candidates[0],
-                        sent: false,
-                        had_prior_transport_loss: false,
-                        settled: false,
-                    }),
-                    router_token: self.router_token,
-                    endpoint_class_id,
-                })
-            }
-        }
+            } => (
+                candidates,
+                active_count,
+                budget,
+                breaker_generation,
+                start_seq,
+                None,
+                0,
+                candidates[0],
+            ),
+        };
+
+        // Section 5: Disarm/skip sticky failback probe if redirected away from primary.
+        let commit_sticky_probe = wanted_primary_probe && active_count > 0 && candidates[0] == 0;
+        let probe_claim = if commit_sticky_probe {
+            guard.probe_in_flight = true;
+            guard.window_telemetry_revision = guard.window_telemetry_revision.saturating_add(1);
+            Some(ProbeClaim {
+                state: Arc::clone(&self.state),
+                generation: sticky_gen,
+                released: false,
+            })
+        } else {
+            None
+        };
+        Some(RouteLease {
+            attempt_plan: AttemptPlan {
+                candidates,
+                budget: kernel::AttemptBudget {
+                    origin_count: u8::try_from(active_count).unwrap_or(1),
+                    max_attempts: budget,
+                    visited_origins: 0,
+                    attempts_used: 0,
+                    stale_retry_used: false,
+                },
+                generation: sticky_gen,
+                is_primary_probe: commit_sticky_probe,
+                endpoint_class: OriginEndpointClass::Read,
+                fallback_accounted: false,
+                origin_completion_recorded: false,
+                probe_claim,
+            },
+            breaker_lease: Some(BreakerLease {
+                state: Arc::clone(&self.state),
+                router_token: self.router_token,
+                breaker_generation,
+                start_seq,
+                endpoint_class_id: usize::from(endpoint_class_id),
+                probe_owner,
+                acquired_mask,
+                probe_origin,
+                sent: false,
+                had_prior_transport_loss: false,
+                settled: false,
+            }),
+            router_token: self.router_token,
+            #[cfg(test)]
+            endpoint_class_id,
+        })
     }
 
     /// Record an intermediate transport outage on one candidate origin before advancing
@@ -1347,6 +1350,16 @@ impl OriginRouter {
             Ok(guard) => guard.router_token == token,
             // Poisoned mutex fails open for breaker/lease gating (Section 5).
             Err(_) => true,
+        }
+    }
+
+    /// True when the aggregate breaker is Open and ready for a single scarce recovery probe.
+    pub fn aggregate_probe_needed(&self) -> bool {
+        match self.state.lock() {
+            Ok(guard) if guard.router_token == self.router_token => {
+                guard.breakers.aggregate_probe_needed(Instant::now())
+            }
+            _ => false,
         }
     }
 
@@ -1527,67 +1540,26 @@ impl OriginRouter {
             };
         }
 
-        let (start_origin, sticky_mirror, generation, is_primary_probe, probe_claim) =
-            match self.state.lock() {
-                Ok(mut guard) if self.router_epoch == guard.router_epoch => {
-                    let preferred = guard.preferred.min(len - 1);
-                    let sticky_active = self.plan.sticky_seconds > 0
-                        && guard.sticky_until.is_some_and(|until| now < until);
-                    let sticky_expired = self.plan.sticky_seconds > 0
-                        && preferred != 0
-                        && guard.sticky_until.is_none_or(|until| now >= until);
-                    let ks = kernel::StickyState {
-                        origin_count,
-                        preferred: u8::try_from(preferred).unwrap_or(0),
-                        sticky_active,
-                        sticky_expired,
-                        probe_in_flight: guard.probe_in_flight,
-                        generation: guard.generation,
-                    };
-                    let begun = kernel::begin_route(ks, allow_probe);
-                    let was_probe = guard.probe_in_flight;
-                    guard.probe_in_flight = begun.state.probe_in_flight;
-                    if guard.probe_in_flight != was_probe {
-                        guard.window_telemetry_revision =
-                            guard.window_telemetry_revision.saturating_add(1);
-                    }
-                    let claim = begun.claimed_probe.then(|| ProbeClaim {
-                        state: Arc::clone(&self.state),
-                        generation: begun.state.generation,
-                        released: false,
-                    });
-                    (
-                        usize::from(begun.start_origin),
-                        preferred,
-                        begun.state.generation,
-                        begun.claimed_probe,
-                        claim,
-                    )
+        let (generation, is_primary_probe, probe_claim) = match self.state.lock() {
+            Ok(mut guard) if self.router_epoch == guard.router_epoch => {
+                let (ordered, begun) =
+                    self.compute_sticky_candidates(&guard, now, len, allow_probe);
+                candidates = ordered;
+                let was_probe = guard.probe_in_flight;
+                guard.probe_in_flight = begun.state.probe_in_flight;
+                if guard.probe_in_flight != was_probe {
+                    guard.window_telemetry_revision =
+                        guard.window_telemetry_revision.saturating_add(1);
                 }
-                Ok(_) | Err(_) => (0, 0, 0, false, None),
-            };
-
-        if start_origin != 0 {
-            candidates[0] = start_origin;
-            let mut pos = 1;
-            for index in 0..len {
-                if index != start_origin {
-                    candidates[pos] = index;
-                    pos += 1;
-                }
+                let claim = begun.claimed_probe.then(|| ProbeClaim {
+                    state: Arc::clone(&self.state),
+                    generation: begun.state.generation,
+                    released: false,
+                });
+                (begun.state.generation, begun.claimed_probe, claim)
             }
-        } else if is_primary_probe && sticky_mirror != 0 {
-            // Probe primary first, then prefer the currently sticky mirror before other alternates.
-            candidates[0] = 0;
-            candidates[1] = sticky_mirror;
-            let mut pos = 2;
-            for index in 1..len {
-                if index != sticky_mirror {
-                    candidates[pos] = index;
-                    pos += 1;
-                }
-            }
-        }
+            Ok(_) | Err(_) => (0, false, None),
+        };
 
         AttemptPlan {
             candidates,

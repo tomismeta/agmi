@@ -4293,7 +4293,7 @@ mode = "manual"
                         "judge": {
                             "mode": "active",
                             "participation": {"mode": "participation_first", "max_unresolved_operations": "unbounded"},
-                            "schedule": {"poll_seconds": 120, "observation_max_age_seconds": 120, "retry_seconds": 10, "jitter_seconds": 0},
+                            "schedule": {"poll_seconds": 30, "observation_max_age_seconds": 120, "retry_seconds": 2, "jitter_seconds": 0},
                             "timeouts": {"read_http_seconds": 5},
                         },
                     }
@@ -4326,19 +4326,77 @@ mode = "manual"
                 c_state["open_receipt_txid"] = open_tx19
                 c_state["missing_job_id"] = "job-hist-missing-2"
             con = sqlite3.connect(c19_st / "state.sqlite3")
-            con.execute("DELETE FROM operations WHERE id=199")
             auth_ep_19 = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()[0]
             db_id_19 = con.execute("SELECT database_id FROM authority WHERE singleton=1").fetchone()[0]
-            # Op 101: historical confirmed judge receipt (absent from fresh empty inventory) with authentic open receipt.
-            # Op 102: historical judge missing job with consecutive_404 = 2.
-            # Op 103: current strict mine blocker (epoch 700 queued).
+            # Stage 19a: Op 101 is a historical confirmed judge receipt with strict solver epoch 698
+            # (< current 700, still inside the 4-epoch open settlement window) and no strict-lane
+            # unresolved blocker yet (Op 199 is `final` for epoch 700 so strict Mine observes
+            # `/challenge` without POSTing). Candidate must exercise real historical elective
+            # deferral (+300s) and publish R1-07 historical-only `read_schedule` (R1-11).
             con.execute(
                 """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
-                   VALUES (101, 'judge', 'tx-j-101-hist', NULL, ?, 'confirmed', '{}', 0, ?, ?, ?, 1, 1),
-                          (102, 'judge', 'tx-j-102-miss', 'job-hist-missing-2', NULL, 'queued', '{}', ?, ?, ?, ?, 1, 1),
+                   VALUES (101, 'judge', 'tx-j-101-hist', NULL, ?, 'confirmed', '{"solver": {"epoch": 698, "kind": "judge"}}', 0, ?, ?, ?, 1, 1)""",
+                (open_tx19, t19 - 1000, t19 - 1000, ctrl_gen_19),
+            )
+            con.execute(
+                """INSERT OR REPLACE INTO read_state
+                   (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight,
+                    started_at, finished_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+                   VALUES ('judge', 'receipt', '101:1', 101, 1, 0, 0, 0, ?, ?, ?, 200, 0, 0, 0)""",
+                (t19 - 200, t19 - 200, t19 - 200),
+            )
+            con.execute("UPDATE schedule SET next_at=? WHERE kind='answer'", (t19 + 3600,))
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('judge','mine')")
+            con.commit()
+            con.close()
+
+            # Candidate live run observes authentic open receipt for Op 101 and defers recheck to +300s without a second hit.
+            with c_lock:
+                r19_before = c_state["receipt_hits"]
+            c19_proc = subprocess.Popen(
+                [cand, "--config", str(c19_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            def c19_receipt_committed():
+                with c_lock:
+                    if c_state["receipt_hits"] <= r19_before:
+                        return False
+                c_tmp = sqlite3.connect(c19_st / "state.sqlite3")
+                row = c_tmp.execute(
+                    "SELECT failures, last_success_at FROM read_state WHERE operation_id=101"
+                ).fetchone()
+                pol = c_tmp.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                c_tmp.close()
+                if row is None or row[0] != 0 or (row[1] or 0) < t19 or pol is None:
+                    return False
+                rs = json.loads(pol[0]).get("read_schedule") or {}
+                lanes = {l["lane"]: l for l in rs.get("lanes", []) if isinstance(l, dict) and "lane" in l}
+                j = lanes.get("judge")
+                return j is not None and (j.get("historical_count") or 0) >= 1 and (j.get("earliest_historical_recheck_at") or 0) > t19 + 60
+            try:
+                wait_until(c19_receipt_committed, 12.0, c19_proc, "case 19 candidate historical elective deferral committed")
+                # Verify R1-07 live: historical-only ordinary summary surfaces in `reads` without promoting `status` to `scheduled_idle`.
+                c19_reads = run_json(cand, ["--config", str(c19_cfg), "reads"], expect_ok=True)["data"]
+                rs_rows = {r["lane"]: r for r in c19_reads.get("read_schedule", []) if isinstance(r, dict) and "lane" in r}
+                check("judge" in rs_rows and rs_rows["judge"].get("state") == "ordinary" and rs_rows["judge"].get("historical_count", 0) >= 1, f"case 19 reads missing historical-only ordinary judge entry: {rs_rows}")
+                c19_status = run_json(cand, ["--config", str(c19_cfg), "status"], expect_ok=True)["data"]
+                check("observation_schedule" not in c19_status["work"]["judge"], f"case 19 historical-only judge promoted to scheduled_idle in status: {c19_status['work']['judge']}")
+                with c_lock:
+                    check(c_state["receipt_hits"] == r19_before + 1, f"case 19 deferred Op 101 was re-polled during deferral: {c_state['receipt_hits'] - r19_before} hits")
+            finally:
+                stop_clean(c19_proc, "case 19 candidate")
+
+            con = sqlite3.connect(c19_st / "state.sqlite3")
+            op101_after_c = con.execute("SELECT state, updated_at FROM operations WHERE id=101").fetchone()
+            # Stage 19b: Seed missing-job streak 2 (Op 102), strict Mine blocker (Op 103), and live
+            # AnswerLoop `loop_active` (Op 104) right before rollback to verify read-only inspection,
+            # strict blocker preservation, and clean writer-takeover recovery on Prior (`v0.6.0`).
+            con.execute("DELETE FROM operations WHERE id=199")
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+                   VALUES (102, 'judge', 'tx-j-102-miss', 'job-hist-missing-2', NULL, 'queued', '{}', ?, ?, ?, ?, 1, 1),
                           (103, 'mine',  '700:strict-cur', 'job-cur-strict-700', NULL, 'queued', '{}', ?, ?, ?, ?, 1, 1)""",
                 (
-                    open_tx19, t19 - 1000, t19 - 1000, ctrl_gen_19,
                     t19 + 3600, t19 - 900, t19 - 900, ctrl_gen_19,
                     t19 + 3600, t19 - 20, t19 - 20, ctrl_gen_19,
                 ),
@@ -4367,47 +4425,15 @@ mode = "manual"
                 """INSERT OR REPLACE INTO read_state
                    (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight,
                     started_at, finished_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
-                   VALUES ('judge', 'receipt', '101:1', 101, 1, 0, 0, 0, ?, ?, ?, 200, 0, 0, 0),
-                          ('judge', 'job',     '102:1', 102, 1, 0, 0, 0, ?, ?, NULL, 404, ?, 0, 0),
-                          ('mine',  'job',     '103:1', 103, 1, 0, 0, 0, ?, ?, ?, 200, ?, 0, 0)""",
+                   VALUES ('judge', 'job', '102:1', 102, 1, 0, 0, 0, ?, ?, NULL, 404, ?, 0, 0),
+                          ('mine',  'job', '103:1', 103, 1, 0, 0, 0, ?, ?, ?, 200, ?, 0, 0)""",
                 (
-                    t19 - 200, t19 - 200, t19 - 200,
                     t19 - 60, t19 - 60, t19 + 3600,
                     t19 - 10, t19 - 10, t19 - 10, t19 + 3600,
                 ),
             )
-            con.execute("UPDATE schedule SET next_at=? WHERE kind IN ('answer','mine','judge')", (t19 + 3600,))
-            con.commit()
-            con.close()
-
-            # Candidate live run observes authentic open receipt for Op 101 without resetting updated_at or mutating siblings.
-            with c_lock:
-                r19_before = c_state["receipt_hits"]
-            c19_proc = subprocess.Popen(
-                [cand, "--config", str(c19_cfg), "run"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            def c19_receipt_committed():
-                with c_lock:
-                    if c_state["receipt_hits"] <= r19_before:
-                        return False
-                c_tmp = sqlite3.connect(c19_st / "state.sqlite3")
-                row = c_tmp.execute(
-                    "SELECT failures, last_success_at FROM read_state WHERE operation_id=101"
-                ).fetchone()
-                c_tmp.close()
-                return row is not None and row[0] == 0 and (row[1] or 0) >= t19
-            try:
-                wait_until(c19_receipt_committed, 10.0, c19_proc, "case 19 candidate receipt poll committed")
-            finally:
-                stop_clean(c19_proc, "case 19 candidate")
-
-            con = sqlite3.connect(c19_st / "state.sqlite3")
-            op101_after_c = con.execute("SELECT state, updated_at FROM operations WHERE id=101").fetchone()
             op102_after_c = con.execute("SELECT state, job_id FROM operations WHERE id=102").fetchone()
             op103_after_c = con.execute("SELECT state, job_id FROM operations WHERE id=103").fetchone()
-            # Seed an in-flight AnswerLoop `loop_active` row right before rollback to verify read-only
-            # inspection + clean writer-takeover recovery on Prior (`v0.6.0`).
             con.execute(
                 """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, created_at, updated_at, generation, revision)
                    VALUES (104, 'answer', '700:loop-700', NULL, NULL, 'loop_active', '{}', ?, ?, ?, 1)""",
@@ -4623,7 +4649,17 @@ mode = "manual"
             with c_lock:
                 check(c_state["challenge_hits_a"] == ch_b_rest, "case 20b prior bypassed candidate-ingested 429 restriction")
 
-            # Clear restriction and SIGKILL candidate mid-flight while /challenge is held by barrier.
+            # Clear restriction, drive live candidate through 2 transport outages into a genuine
+            # `Open -> HalfOpen` recovery probe (R1-11), hold that probe at the barrier, verify
+            # `probe_in_flight=true` in runtime telemetry, then SIGKILL mid-probe.
+            c20_raw_cfg = c20_cfg.read_text()
+            c20_cfg.write_text(
+                c20_raw_cfg
+                .replace("poll_seconds = 210", "poll_seconds = 5")
+                .replace("observation_max_age_seconds = 120", "observation_max_age_seconds = 10")
+                .replace("discovery_retry_seconds = 30", "discovery_retry_seconds = 2")
+                .replace("retry_seconds = 120", "retry_seconds = 2")
+            )
             con = sqlite3.connect(c20_st / "state.sqlite3")
             con.execute("DELETE FROM request_restrictions")
             con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
@@ -4633,20 +4669,44 @@ mode = "manual"
             c_state["hold_entered"].clear()
             c_state["hold_release"].clear()
             with c_lock:
-                c_state["hold_challenge"] = True
+                ch_20b_start = c_state["challenge_hits_a"]
+                c_state["mode_a"] = "edge_502"
+                c_state["hold_challenge"] = False
             c20_probe_proc = subprocess.Popen(
                 [cand, "--config", str(c20_cfg), "run"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
-                check(c_state["hold_entered"].wait(timeout=10.0), "case 20b candidate did not enter held /challenge flight")
+                # Wait for 2 failures to open the circuit breaker (`Suspect` -> `Open`, 15s base cooldown).
+                def c20b_breaker_opened():
+                    with c_lock:
+                        if c_state["challenge_hits_a"] < ch_20b_start + 2:
+                            return False
+                    c_tmp = sqlite3.connect(c20_st / "state.sqlite3")
+                    pol = c_tmp.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                    c_tmp.close()
+                    if pol is None:
+                        return False
+                    ra = json.loads(pol[0]).get("request_activity") or {}
+                    pr = ra.get("pressure") or {}
+                    return pr.get("aggregate_open") is True or "challenge" in (pr.get("open_classes") or [])
+                wait_until(c20b_breaker_opened, 18.0, c20_probe_proc, "case 20b live breaker opened after 2 outages")
+                # Arm barrier for the genuine HalfOpen recovery probe once cooldown elapses (~15-18s).
+                with c_lock:
+                    c_state["mode_a"] = "ok"
+                    c_state["hold_challenge"] = True
+                check(c_state["hold_entered"].wait(timeout=26.0), "case 20b candidate did not enter held HalfOpen recovery probe")
+                with c_lock:
+                    check(c_state["challenge_hits_a"] >= ch_20b_start + 3, f"case 20b expected >=3 hits (2 outages + HalfOpen probe), got {c_state['challenge_hits_a'] - ch_20b_start}")
             finally:
                 if c20_probe_proc.poll() is None:
                     c20_probe_proc.kill()
                     c20_probe_proc.wait(timeout=5)
                 with c_lock:
+                    c_state["mode_a"] = "ok"
                     c_state["hold_challenge"] = False
                 c_state["hold_release"].set()
+                c20_cfg.write_text(c20_raw_cfg)
 
             # Both binaries recover cleanly with zero leaked locks or permanent cooldown.
             for bin_path, lbl in ((prior, "prior"), (cand, "cand")):

@@ -1039,6 +1039,8 @@ impl Store {
         };
         let clamped_timeout = timeout.max(std::time::Duration::from_millis(50));
         db.busy_timeout(clamped_timeout)?;
+        let _ =
+            db.execute_batch("PRAGMA cache_size=-512; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;");
         let version_deadline = std::time::Instant::now() + clamped_timeout;
         let version: i64 = {
             let mut attempt = 0_u8;
@@ -1188,7 +1190,7 @@ impl Store {
             }
             check_sqlite_has_moved(&db)?;
             db.execute_batch(
-                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-512; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;",
             )?;
             let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
             if !journal_mode.eq_ignore_ascii_case("delete") {
@@ -1388,7 +1390,7 @@ impl Store {
                 .check_admission(&admission_path, &fs::symlink_metadata(&admission_path)?)?;
         }
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-512; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;",
         )?;
         let post_wal_metadata = fs::symlink_metadata(&path)?;
         if !same_journal_file(&opened_metadata, &post_wal_metadata) {
@@ -3791,6 +3793,11 @@ impl Store {
         self.runtime_state_for_instance(config, reload_blocked, once, None, None)
     }
 
+    /// Release unused SQLite page-cache memory back to the allocator to keep steady-state RSS low.
+    pub(crate) fn shrink_memory(&self) {
+        let _ = self.db.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub(crate) fn runtime_state_for_instance(
         &self,
         config: &Config,
@@ -3799,33 +3806,13 @@ impl Store {
         instance: Option<&str>,
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
     ) -> Result<()> {
-        self.runtime_state_for_instance_with_windows(
-            config,
-            reload_blocked,
-            once,
-            instance,
-            origin_delivery,
-            None,
-        )
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn runtime_state_for_instance_with_windows(
-        &self,
-        config: &Config,
-        reload_blocked: bool,
-        once: bool,
-        instance: Option<&str>,
-        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
-        origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
-    ) -> Result<()> {
         self.runtime_state_for_instance_with_diagnostics(
             config,
             reload_blocked,
             once,
             instance,
             origin_delivery,
-            origin_delivery_windows,
+            None,
             None,
             None,
         )
@@ -3919,16 +3906,7 @@ impl Store {
     }
 
     pub(crate) fn heartbeat(&self) -> Result<()> {
-        self.heartbeat_with_origin_delivery(None, None)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn heartbeat_with_origin_delivery(
-        &self,
-        origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
-        origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
-    ) -> Result<()> {
-        self.heartbeat_with_diagnostics(origin_delivery, origin_delivery_windows, None, None)
+        self.heartbeat_with_diagnostics(None, None, None, None)
     }
 
     pub(crate) fn heartbeat_with_diagnostics(
@@ -3955,16 +3933,7 @@ impl Store {
             "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
             [now()],
         )?;
-        if let Some(raw_policy) = tx
-            .query_row(
-                "SELECT policy FROM runtime_policy WHERE singleton=1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            && let Ok(mut policy) = serde_json::from_str::<Value>(&raw_policy)
-            && let Some(obj) = policy.as_object_mut()
-        {
+        Self::mutate_runtime_policy_in_tx(&tx, |obj| {
             if let Some(delivery) = origin_delivery {
                 obj.insert("origin_delivery".into(), serde_json::to_value(delivery)?);
             }
@@ -3987,13 +3956,39 @@ impl Store {
                     }
                 }
             }
+            Ok(true)
+        })?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn mutate_runtime_policy_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool>,
+    ) -> Result<bool> {
+        let Some(raw_policy) = tx
+            .query_row(
+                "SELECT policy FROM runtime_policy WHERE singleton=1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let Ok(mut policy) = serde_json::from_str::<Value>(&raw_policy) else {
+            return Ok(false);
+        };
+        let Some(obj) = policy.as_object_mut() else {
+            return Ok(false);
+        };
+        if mutate(obj)? {
             tx.execute(
                 "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
                 [serde_json::to_string(&policy)?],
             )?;
         }
-        tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Out-of-band update of ONLY the disposable `runtime_policy.read_schedule` sibling (C6).
@@ -4036,42 +4031,27 @@ impl Store {
         {
             return Ok(false);
         }
-        let Some(raw_policy) = tx
-            .query_row(
-                "SELECT policy FROM runtime_policy WHERE singleton=1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        let Ok(mut policy) = serde_json::from_str::<Value>(&raw_policy) else {
-            return Ok(false);
-        };
-        let Some(obj) = policy.as_object_mut() else {
-            return Ok(false);
-        };
         let next_value = read_schedule
             .filter(|sched| sched.validate())
             .map(serde_json::to_value)
             .transpose()?;
-        let changed = obj.get("read_schedule") != next_value.as_ref();
-        if !changed {
-            return Ok(true);
-        }
-        match next_value {
-            Some(value) => {
-                obj.insert("read_schedule".into(), value);
+        let found = Self::mutate_runtime_policy_in_tx(&tx, |obj| {
+            if obj.get("read_schedule") == next_value.as_ref() {
+                return Ok(false);
             }
-            None => {
-                obj.remove("read_schedule");
+            match next_value {
+                Some(value) => {
+                    obj.insert("read_schedule".into(), value);
+                }
+                None => {
+                    obj.remove("read_schedule");
+                }
             }
+            Ok(true)
+        })?;
+        if !found {
+            return Ok(false);
         }
-        tx.execute(
-            "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
-            [serde_json::to_string(&policy)?],
-        )?;
         tx.commit()?;
         Ok(true)
     }

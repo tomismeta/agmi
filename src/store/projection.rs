@@ -2818,20 +2818,6 @@ impl Store {
         kind: LaneId,
         entry: &crate::store::ReadScheduleLane,
     ) -> Result<Option<crate::store::reads::QualifiedReadScheduleLane>> {
-        if config.mode(kind) != Mode::Active || !config.lane_allows_elective_scheduled_idle(kind) {
-            return Ok(None);
-        }
-        // Only proof-bearing reasons ("settled" / "empty") with a future `wake_at` qualify.
-        if !matches!(entry.reason.as_str(), "settled" | "empty") {
-            return Ok(None);
-        }
-        let Some(wake_at) = entry.wake_at else {
-            return Ok(None);
-        };
-        // Strict half-open interval: `at == wake_at` restores exact original behavior.
-        if entry.source_at > at || at >= wake_at || wake_at <= entry.ordinary_at {
-            return Ok(None);
-        }
         // Metadata-only `effective_config` reconstructed from `runtime_policy` cannot
         // re-read relative guidance files from disk; compare against the controller's
         // captured `lane_revisions` entry (matching `work_projection` and `observation_stamp_matches`).
@@ -2855,6 +2841,40 @@ impl Store {
             return Ok(None);
         };
         if lane_paused || lane_control_rev != entry.control_revision {
+            return Ok(None);
+        }
+        // R1-07: Historical-only ordinary summaries qualify for `reads` without promoting
+        // `status`/`health` to `scheduled_idle`.
+        if entry.reason == "ordinary"
+            && entry.wake_at.is_none()
+            && !entry.paired
+            && entry.historical_count > 0
+        {
+            return Ok(Some(crate::store::reads::QualifiedReadScheduleLane {
+                lane: entry.lane.clone(),
+                reason: entry.reason.clone(),
+                wake_at: None,
+                evidence_until: None,
+                evidence_expired: false,
+                ordinary_at: entry.ordinary_at,
+                next_ordinary_at: None,
+                paired: false,
+                historical_count: entry.historical_count,
+                earliest_historical_recheck_at: entry.earliest_historical_recheck_at,
+            }));
+        }
+        if config.mode(kind) != Mode::Active || !config.lane_allows_elective_scheduled_idle(kind) {
+            return Ok(None);
+        }
+        // Only proof-bearing reasons ("settled" / "empty") with a future `wake_at` qualify.
+        if !matches!(entry.reason.as_str(), "settled" | "empty") {
+            return Ok(None);
+        }
+        let Some(wake_at) = entry.wake_at else {
+            return Ok(None);
+        };
+        // Strict half-open interval: `at == wake_at` restores exact original behavior.
+        if entry.source_at > at || at >= wake_at || wake_at <= entry.ordinary_at {
             return Ok(None);
         }
         // Exact Section 8.3 objective gap bound: `wake_at <= source_at + min(poll, objective) + 1`.
@@ -3007,8 +3027,8 @@ impl Store {
         Ok(Some(crate::store::reads::QualifiedReadScheduleLane {
             lane: entry.lane.clone(),
             reason: entry.reason.clone(),
-            wake_at,
-            evidence_until: entry.evidence_until,
+            wake_at: Some(wake_at),
+            evidence_until: Some(entry.evidence_until),
             evidence_expired: at >= entry.evidence_until,
             ordinary_at: entry.ordinary_at,
             next_ordinary_at: Some(wake_at),
@@ -4006,19 +4026,24 @@ impl Store {
         )?;
         let mut reads_schedule_views = Vec::with_capacity(read_schedule.len());
         for entry in &read_schedule {
-            if let Some(lane_obj) = status["work"]
-                .get_mut(&entry.lane)
-                .and_then(Value::as_object_mut)
-            {
-                // Do not attach scheduled_idle when admission is blocked on the lane.
-                let allowed = lane_obj
-                    .get("admission")
-                    .and_then(|a| a.get("allowed"))
-                    .and_then(Value::as_bool);
-                if allowed == Some(true) {
-                    lane_obj.insert("observation_schedule".into(), entry.status_view());
-                    reads_schedule_views.push(entry.reads_view());
+            if let Some(status_view) = entry.status_view() {
+                if let Some(lane_obj) = status["work"]
+                    .get_mut(&entry.lane)
+                    .and_then(Value::as_object_mut)
+                {
+                    // Do not attach scheduled_idle when admission is blocked on the lane.
+                    let allowed = lane_obj
+                        .get("admission")
+                        .and_then(|a| a.get("allowed"))
+                        .and_then(Value::as_bool);
+                    if allowed == Some(true) {
+                        lane_obj.insert("observation_schedule".into(), status_view);
+                        reads_schedule_views.push(entry.reads_view());
+                    }
                 }
+            } else {
+                // Historical-only ordinary summary appears in `reads` without altering `status`/`health`.
+                reads_schedule_views.push(entry.reads_view());
             }
         }
         if !reads_schedule_views.is_empty() {

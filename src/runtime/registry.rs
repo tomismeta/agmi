@@ -30,6 +30,14 @@ impl NativeLanes {
         }
     }
 
+    pub(super) fn advance_lane(&mut self, id: LaneId, host: &mut HostContext) -> Result<()> {
+        match id {
+            LaneId::Answer => self.answer.plan(&mut AnswerServices::new(host)),
+            LaneId::Judge => self.judge.plan(&mut GradeServices::new(host)),
+            LaneId::Mine => self.mine.plan(&mut MineServices::new(host)),
+        }
+    }
+
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = NativeLane<'_>> {
         [
             NativeLane::Answer(&mut self.answer),
@@ -47,13 +55,6 @@ pub(super) enum NativeLane<'a> {
 }
 
 impl NativeLane<'_> {
-    pub(super) fn advance(&mut self, host: &mut HostContext) -> Result<()> {
-        match self {
-            Self::Answer(lane) => lane.plan(&mut AnswerServices::new(host)),
-            Self::Judge(lane) => lane.plan(&mut GradeServices::new(host)),
-            Self::Mine(lane) => lane.plan(&mut MineServices::new(host)),
-        }
-    }
     pub(super) async fn stop(
         &mut self,
         host: &mut HostContext,

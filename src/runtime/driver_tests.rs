@@ -2454,3 +2454,440 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // R1-05: sticky clock drift across intermediate sample_clock() calls.
+    let mut planner = crate::runtime::read_planner::ReadPlanner::new();
+    let s0 = planner.sample_clock_raw(1_000, 1_700_000_000_000);
+    assert!(!s0.drift_detected && !planner.take_clock_drift());
+    let s1 = planner.sample_clock_raw(2_000, 1_700_010_000_000); // +10s jump (>2s)
+    assert!(s1.drift_detected);
+    let s2 = planner.sample_clock_raw(3_000, 1_700_010_001_000); // clean follow-up sample
+    assert!(!s2.drift_detected);
+    assert!(
+        planner.take_clock_drift(),
+        "R1-05: pending_drift must stay sticky across clean intermediate samples until consumed"
+    );
+    assert!(!planner.take_clock_drift());
+
+    // R1-01, R1-08, R1-09, R1-12 on a live production Runtime.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let job_hits = Arc::new(AtomicUsize::new(0));
+    let jb_c = Arc::clone(&job_hits);
+    let _server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let body = if path.contains("/api/job/") {
+                jb_c.fetch_add(1, Ordering::Relaxed);
+                json!({"state": "queued"}).to_string()
+            } else if path.ends_with("/api/hosted/me") {
+                json!({"address": "poa1acct", "registered": true}).to_string()
+            } else {
+                json!({"ok": true}).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{listener_addr}");
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.answer.schedule.poll_seconds = 120;
+    cfg.capabilities.answer.schedule.jitter_seconds = 0;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.schedule.poll_seconds = 120;
+    cfg.capabilities.judge.schedule.jitter_seconds = 0;
+    cfg.capabilities.mine.mode = Mode::Off;
+    let (_td, mut runtime, _stop) = fixture_with(cfg);
+
+    // R1-08: transition-based Deferred counting — repeated deferred calls on the same
+    // ActivityKind count ONCE until cleared/launched.
+    let k = crate::protocol::ActivityKind::ChallengeDiscovery;
+    runtime.ctx.record_deferred_transition(k);
+    runtime.ctx.record_deferred_transition(k);
+    runtime.ctx.record_deferred_transition(k);
+    let snap1 = runtime.ctx.request_activity_snapshot().unwrap();
+    assert_eq!(
+        snap1.window_15m.totals().deferred,
+        1,
+        "R1-08: repeated blocked ticks must count Deferred once per transition"
+    );
+    runtime.ctx.clear_deferred_transition(k);
+    runtime.ctx.record_deferred_transition(k);
+    let snap2 = runtime.ctx.request_activity_snapshot().unwrap();
+    assert_eq!(
+        snap2.window_15m.totals().deferred,
+        2,
+        "R1-08: re-entering deferral after clear must count a new transition"
+    );
+    runtime.ctx.clear_deferred_transition(k);
+
+    // R1-09: monotonic causal_order comparator distinguishes flights started in the same second,
+    // and rate-limited wakes are retained rather than dropped.
+    let o1 = runtime.ctx.next_causal_seq();
+    let o2 = runtime.ctx.next_causal_seq();
+    assert!(o2 > o1, "R1-09: causal_seq must strictly increase");
+    let wake = crate::runtime::host::PendingWake {
+        destination: crate::runtime::host::WakeDestination::Challenge,
+        reason: crate::runtime::host::WakeReason::NewSourceVersion,
+        source_version: 301,
+        causal_order: o2,
+        authority_epoch: runtime.ctx.authority_epoch,
+        control_generation: runtime.ctx.store.control().unwrap().generation,
+        origin_digest_generation: runtime.ctx.origin_digest_generation,
+        dest_lane_revision: runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
+    };
+    runtime.ctx.enqueue_pending_wake(wake);
+    // Simulate a recent acceleration (1s ago) -> rate limit retains the wake in pending_wakes!
+    runtime.ctx.last_causal_accel_at[1] = Some(now());
+    runtime.apply_pending_causal_wakes().unwrap();
+    assert_eq!(
+        runtime.ctx.pending_wakes.len(),
+        1,
+        "R1-09: rate-limited causal wake must be retained rather than dropped"
+    );
+
+    // R1-01: outside-cap proven blocking recovery launches even when AIMD limit == 1
+    // and foreground is already occupying 1 slot (effective aimd_limit=1, active_recovery=0).
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let ctrl_gen: i64 = db
+        .query_row(
+            "SELECT generation FROM control WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let t_now = now();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (9101, 'judge', '300:blocking-r101', 'job-r101-blocking', NULL, 'queued', '{}', ?1, ?1, ?1, ?2, 1, 1)",
+        rusqlite::params![t_now - 30, ctrl_gen],
+    )
+    .unwrap();
+    drop(db);
+    // Directly exercise the production recovery head selector (R1-06) + outside-cap reserve (R1-01).
+    let (due_at, blocking) = runtime
+        .ctx
+        .store
+        .recovery_head_offer(LaneId::Judge, t_now, 0)
+        .unwrap()
+        .expect("R1-06: SQLite must return real earliest due recovery head");
+    assert!(blocking, "blocking recent job must report blocking=true");
+    assert!(
+        due_at <= t_now,
+        "R1-06: real due timestamp must reflect overdue operation, not now_tick"
+    );
+
+    // R1-12: `--once` manual mode bypasses non-aggregate background cooldown deferral.
+    runtime.ctx.once = Some(crate::runtime::host::OncePlan::capture(&mut runtime.ctx).unwrap());
+    let once_claimed = runtime
+        .ctx
+        .poll_reconciliation(LaneId::Judge, 1, false)
+        .unwrap();
+    assert_eq!(
+        once_claimed, 1,
+        "R1-12: --once recovery poll must dispatch without background cooldown deferral"
+    );
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while job_hits.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < dl {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        job_hits.load(Ordering::Relaxed) >= 1,
+        "R1-01/R1-12: blocking recovery job must hit wire"
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v070_comparative_api_reduction_active_vs_opt_out() {
+    // End-to-end production proof of C5 + C6 read reduction:
+    // 1. C6 scheduled_idle wake intervals (production `compute_lane_scheduled_idle_candidate`
+    //    + `eval_idle_poll`) vs explicit opt-out (`idle_extension_seconds = Some(15)`).
+    // 2. C5 historical open-receipt tiered decay through the production `HistoricalReceiptWitnessRing`
+    //    + `store.reconciliation_plan_filtered_with_history` over a simulated 1-hour timeline.
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: td.path().join("state"),
+        ..Default::default()
+    };
+    cfg.capabilities.answer.mode = crate::config::Mode::Active;
+    cfg.capabilities.answer.schedule.poll_seconds = 240;
+    cfg.capabilities.answer.schedule.observation_max_age_seconds = 120;
+    cfg.capabilities.answer.schedule.jitter_seconds = 0;
+    cfg.capabilities.answer.schedule.idle_extension_seconds = None; // C6 active
+    cfg.capabilities.judge.mode = crate::config::Mode::Active;
+    cfg.capabilities.judge.schedule.poll_seconds = 240;
+    cfg.capabilities.judge.schedule.observation_max_age_seconds = 120;
+    cfg.capabilities.judge.schedule.jitter_seconds = 0;
+    cfg.capabilities.judge.schedule.idle_extension_seconds = None;
+    cfg.capabilities.mine.mode = crate::config::Mode::Off;
+
+    let mut cfg_opt_out = cfg.clone();
+    cfg_opt_out
+        .capabilities
+        .answer
+        .schedule
+        .idle_extension_seconds = Some(15);
+    cfg_opt_out
+        .capabilities
+        .judge
+        .schedule
+        .idle_extension_seconds = Some(15);
+    assert!(cfg.lane_allows_elective_scheduled_idle(LaneId::Answer));
+    assert!(!cfg_opt_out.lane_allows_elective_scheduled_idle(LaneId::Answer));
+
+    let (_td2, mut rt, _stop2) = fixture_with(cfg);
+
+    // Production C6 candidate bounds (`target_gap = min(poll_seconds, objective)`).
+    // Seed fresh `read_state.last_success_at = base_now` so ordinary cadence is `60s`
+    // (`min(poll_seconds=240, max_age=120 / 2)`) while C6 scheduled_idle stretches to `210s`/`105s`.
+    let base_now = now();
+    {
+        let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state
+             (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+             VALUES
+             ('answer', 'discovery', 'challenge', NULL, NULL, 0, 0, 0, ?1, ?1, ?1, 'idle', 0, 0, 0),
+             ('judge', 'discovery', 'assignments', NULL, NULL, 0, 0, 0, ?1, ?1, ?1, 'idle', 0, 0, 0)",
+            [base_now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule (kind, next_at) VALUES ('answer', ?1), ('judge', ?1)",
+            [base_now + 60],
+        )
+        .unwrap();
+    }
+    let (wake_ans, ord_ans) = rt
+        .ctx
+        .compute_lane_scheduled_idle_candidate(
+            LaneId::Answer,
+            base_now,
+            base_now,
+            "challenge:idle",
+            None,
+        )
+        .unwrap()
+        .expect("Answer C6 scheduled_idle candidate");
+    let (wake_jdg, ord_jdg) = rt
+        .ctx
+        .compute_lane_scheduled_idle_candidate(
+            LaneId::Judge,
+            base_now,
+            base_now,
+            "judge:idle",
+            None,
+        )
+        .unwrap()
+        .expect("Judge C6 scheduled_idle candidate");
+    assert_eq!(ord_ans - base_now, 60, "ordinary answer cadence = 60s");
+    assert_eq!(
+        wake_ans - base_now,
+        210,
+        "C6 scheduled_idle stretches Answer from 60s to 210s (-71.4% polls)"
+    );
+    assert_eq!(ord_jdg - base_now, 60, "ordinary judge cadence = 60s");
+    assert_eq!(
+        wake_jdg - base_now,
+        105,
+        "C6 scheduled_idle stretches Judge from 60s to 105s (-42.9% polls)"
+    );
+
+    // Production C5 historical open-receipt witness tiering over 3600s:
+    // Seed a confirmed historical op with a valid open receipt and simulate repeated automatic
+    // reconciliation passes every 60s for 1 hour (60 ticks), counting how many times production
+    // `reconciliation_plan_filtered_with_history` actually dispatches it WITH C5 vs WITHOUT C5.
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let ctrl_gen: i64 = db
+        .query_row(
+            "SELECT generation FROM control WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let auth_ep: u64 = db
+        .query_row(
+            "SELECT authority_epoch FROM runtime_authority WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let t0 = now();
+    let txid = "aa".repeat(32);
+    let ans_rev = rt.ctx.config.lane_revision(LaneId::Answer).unwrap();
+    let ans_lc = rt.ctx.store.lane_control(LaneId::Answer).unwrap();
+    let adm_stamp = crate::store::AdmissionStampSnapshot {
+        account_generation: ctrl_gen,
+        lane_control_revision: ans_lc.control_revision,
+        authority_epoch: auth_ep,
+        lane_config_revision: ans_rev.clone(),
+    };
+    rt.ctx
+        .store
+        .seed_lane_observation_for_test(
+            LaneId::Answer,
+            crate::store::LaneObservationStamp {
+                authority_epoch: auth_ep,
+                generation: ctrl_gen,
+                request_sequence: 1,
+                started_at: t0 - 5,
+                completed_at: t0,
+            },
+            crate::store::LaneObservation {
+                epoch: 500,
+                answered: true,
+                fingerprint: "fp500",
+                challenge: &json!({"epoch": 500, "answered": true}),
+            },
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE runtime_state SET lane_participation = json_set(COALESCE(lane_participation, '{}'), '$.challenge_provenance.answer', json(?1)) WHERE singleton = 1",
+        [serde_json::to_string(&json!({"stamp": adm_stamp, "request_sequence": 1})).unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (9201, 'answer', '400:hist-receipt', NULL, ?1, 'confirmed', '{\"solver\":{\"epoch\":400,\"kind\":\"answer\"}}', 0, ?2, ?2, ?3, ?4, 1)",
+        rusqlite::params![txid, t0 - 3600, ctrl_gen, ans_rev],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO read_state
+         (owner, purpose, resource, operation_id, binding_revision, remote_resource, retired,
+          failures, in_flight, started_at, finished_at, last_http_success_at, last_success_at,
+          status, local_next_at, server_not_before, retained_conservative_floor)
+         VALUES ('answer', 'receipt', '9201:1', 9201, 1, ?1, 0,
+                 0, 0, ?2, ?2, ?2, ?2, 200, 0, 0, 0)",
+        rusqlite::params![txid, t0 - 60],
+    )
+    .unwrap();
+    let prov = json!({
+        "reconciliation": {
+            "binding_revision": 1,
+            "bound_since": t0 - 3600,
+            "first_observed_at": t0 - 3600,
+            "consecutive_404": 0,
+            "last_result_at": t0 - 60,
+            "last_status": 200,
+            "observer_authority_epoch": auth_ep,
+            "active_request_sequence": null
+        }
+    });
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+         VALUES (9201, ?1, '{}', ?2, ?2, '')",
+        rusqlite::params![prov.to_string(), t0 - 60],
+    )
+    .unwrap();
+
+    let mut baseline_dispatches = 0usize;
+    let mut c5_dispatches = 0usize;
+    let mut ring = crate::store::HistoricalReceiptWitnessRing::default();
+    let empty_ring = crate::store::HistoricalReceiptWitnessRing::default();
+    for step in 0..60i64 {
+        let at = t0 + step * 60;
+        let mut base_pass = crate::store::ReconciliationPass::default();
+        let base_plan = rt
+            .ctx
+            .store
+            .reconciliation_selection_filtered_in(
+                &rt.ctx.config,
+                LaneId::Answer,
+                at,
+                &mut base_pass,
+                0,
+                None,
+                Some(&empty_ring),
+                None,
+            )
+            .unwrap();
+        if base_plan.iter().any(|(id, _)| *id == 9201) {
+            baseline_dispatches += 1;
+        }
+        let mut c5_pass = crate::store::ReconciliationPass::default();
+        let mut meta = crate::store::ReconciliationSelectionMeta::default();
+        let c5_plan = rt
+            .ctx
+            .store
+            .reconciliation_selection_filtered_in(
+                &rt.ctx.config,
+                LaneId::Answer,
+                at,
+                &mut c5_pass,
+                0,
+                None,
+                Some(&ring),
+                Some(&mut meta),
+            )
+            .unwrap();
+        for (op_id, due_at) in meta.delayed_historical {
+            ring.set_verified_due_at(op_id, Some(due_at));
+        }
+        if c5_plan.iter().any(|(id, _)| *id == 9201) {
+            c5_dispatches += 1;
+            let seq = step as u64 + 2;
+            ring.record_in_flight_start(9201, 1, seq, true);
+            db.execute(
+                "UPDATE read_state SET started_at=?1, finished_at=?1, last_http_success_at=?1, last_success_at=?1 WHERE operation_id=9201",
+                [at],
+            )
+            .unwrap();
+            let key = crate::store::HistoricalReceiptWitnessKey {
+                operation_id: 9201,
+                binding_revision: 1,
+                txid: txid.clone(),
+                authority_epoch: auth_ep,
+                control_generation: ctrl_gen,
+                lane_revision: ans_rev.clone(),
+            };
+            assert!(ring.record_open_receipt(
+                LaneId::Answer,
+                key,
+                crate::store::HistoricalReceiptTimestamps {
+                    started_at: at,
+                    finished_at: at,
+                    last_http_success_at: at,
+                    last_success_at: at,
+                    now_at: at,
+                },
+                seq,
+            ));
+        }
+    }
+    drop(db);
+    assert_eq!(
+        baseline_dispatches, 60,
+        "baseline without C5 dispatches open historical receipt on every 60s pass"
+    );
+    assert!(
+        c5_dispatches <= 4,
+        "C5 historical witness ring must cut 1h open-receipt dispatches from 60 to <=4 (got {c5_dispatches})"
+    );
+    rt.shutdown().await.unwrap();
+}

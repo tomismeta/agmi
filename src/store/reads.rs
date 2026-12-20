@@ -131,13 +131,16 @@ pub(crate) struct ReadScheduleSnapshot {
     pub lanes: Vec<ReadScheduleLane>,
 }
 
-/// Qualified public projection view for a single lane's active scheduled-idle grant (Section 8.3).
+/// Qualified public projection view for a single lane's schedule entry (Section 8.3 / R1-07).
+/// Proof-bearing grants carry `wake_at = Some(...)` (`scheduled_idle`); historical-only
+/// ordinary summaries carry `wake_at = None` (`ordinary`) for `reads` without promoting
+/// `status`/`health` to `scheduled_idle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QualifiedReadScheduleLane {
     pub lane: String,
     pub reason: String,
-    pub wake_at: i64,
-    pub evidence_until: i64,
+    pub wake_at: Option<i64>,
+    pub evidence_until: Option<i64>,
     pub evidence_expired: bool,
     pub ordinary_at: i64,
     pub next_ordinary_at: Option<i64>,
@@ -147,30 +150,45 @@ pub(crate) struct QualifiedReadScheduleLane {
 }
 
 impl QualifiedReadScheduleLane {
-    pub(crate) fn status_view(&self) -> Value {
-        json!({
+    pub(crate) fn status_view(&self) -> Option<Value> {
+        let wake_at = self.wake_at?;
+        let evidence_until = self.evidence_until?;
+        Some(json!({
             "state": "scheduled_idle",
             "reason": self.reason,
-            "wake_at": self.wake_at,
-            "evidence_until": self.evidence_until,
+            "wake_at": wake_at,
+            "evidence_until": evidence_until,
             "evidence_expired": self.evidence_expired,
             "no_dispatch_authority": true,
-        })
+        }))
     }
 
     pub(crate) fn reads_view(&self) -> Value {
-        let mut obj = json!({
-            "lane": self.lane,
-            "state": "scheduled_idle",
-            "reason": self.reason,
-            "wake_at": self.wake_at,
-            "evidence_until": self.evidence_until,
-            "evidence_expired": self.evidence_expired,
-            "ordinary_at": self.ordinary_at,
-            "paired": self.paired,
-            "historical_count": self.historical_count,
-            "no_dispatch_authority": true,
-        });
+        let mut obj =
+            if let (Some(wake_at), Some(evidence_until)) = (self.wake_at, self.evidence_until) {
+                json!({
+                    "lane": self.lane,
+                    "state": "scheduled_idle",
+                    "reason": self.reason,
+                    "wake_at": wake_at,
+                    "evidence_until": evidence_until,
+                    "evidence_expired": self.evidence_expired,
+                    "ordinary_at": self.ordinary_at,
+                    "paired": self.paired,
+                    "historical_count": self.historical_count,
+                    "no_dispatch_authority": true,
+                })
+            } else {
+                json!({
+                    "lane": self.lane,
+                    "state": "ordinary",
+                    "reason": self.reason,
+                    "ordinary_at": self.ordinary_at,
+                    "paired": false,
+                    "historical_count": self.historical_count,
+                    "no_dispatch_authority": true,
+                })
+            };
         if let Some(next) = self.next_ordinary_at {
             obj["next_ordinary_at"] = json!(next);
         }
@@ -270,7 +288,8 @@ impl ReadScheduleSnapshot {
                     && a.wake_at == m.wake_at => {}
             _ => return false,
         }
-        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_READ_SCHEDULE_BYTES)
+        crate::net::traffic::json_serialized_len(self)
+            .is_some_and(|len| len <= MAX_READ_SCHEDULE_BYTES)
     }
 }
 
@@ -348,15 +367,7 @@ impl HistoricalReceiptWitnessRing {
 
     /// Invalidate all witnesses belonging to `lane` (config/schedule/mode reload).
     pub(crate) fn invalidate_lane(&mut self, lane: LaneId) {
-        let doomed: Vec<i64> = self
-            .entries
-            .iter()
-            .filter(|(_, w)| w.lane == lane)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in doomed {
-            self.entries.remove(&id);
-        }
+        self.entries.retain(|_, w| w.lane != lane);
         self.in_flight_prior
             .retain(|(op_id, _, _), _| self.entries.contains_key(op_id));
     }
@@ -478,7 +489,6 @@ impl HistoricalReceiptWitnessRing {
 
     /// Bounded lane-level summary (`historical_count`, `earliest_historical_recheck_at`)
     /// derived strictly from active witnesses with verified future elective deadlines (Section 7.2/8).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lane_summary(&self, lane: LaneId, now_s: i64) -> (u32, Option<i64>) {
         let mut count = 0u32;
         let mut earliest: Option<i64> = None;
@@ -1384,44 +1394,49 @@ impl Store {
         if !self.fresh_lane_admission_open(config, kind, current_epoch, at, &mut totals)? {
             return Ok(false);
         }
-        let in_list = crate::store::state::OperationState::NON_TERMINAL_SQL_IN_LIST;
-        let sql = format!(
+        // Fast SQL short-circuit for local active/blocking states (A12: zero row allocation).
+        let has_blocking_local: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations
+             WHERE kind=?1 AND state IN (
+                 'generating','loop_active','retry_model','model_unknown',
+                 'generated','prepared','retry','dispatching'
+             ))",
+            [kind.as_str()],
+            |row| row.get(0),
+        )?;
+        if has_blocking_local {
+            return Ok(false);
+        }
+        // Stream only the 4 potentially-exempt non-terminal states without Vec/String allocation.
+        let mut stmt = self.db.prepare(
             "SELECT state, work_key, txid FROM operations
-             WHERE kind=?1 AND state IN ({in_list})"
-        );
-        let mut stmt = self.db.prepare(&sql)?;
-        let rows = stmt
-            .query_map([kind.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+             WHERE kind=?1 AND state IN ('queued','included_pending','unknown','confirmed')",
+        )?;
+        let mut rows = stmt.query([kind.as_str()])?;
         let parse_work_key_epoch = |wk: &str| -> Option<u64> {
             wk.split_once(':')
                 .and_then(|(ep, _)| ep.parse::<u64>().ok())
         };
         let exact_key = current_work.map(|(ep, fp)| format!("{ep}:{fp}"));
         let mut current_confirmed = 0u32;
-        for (state, work_key, txid) in rows {
-            match state.as_str() {
-                "generating" | "loop_active" | "retry_model" | "model_unknown" | "generated"
-                | "prepared" | "retry" | "dispatching" => return Ok(false),
+        while let Some(row) = rows.next()? {
+            let state = row.get_ref(0)?.as_str()?;
+            let work_key = row.get_ref(1)?.as_str()?;
+            let txid = row.get_ref(2)?.as_str_or_null()?;
+            match state {
                 "queued" | "included_pending" | "unknown" => {
                     // Only strictly historical non-current rows (already proven nonblocking by
                     // `fresh_lane_admission_open`) are exempt.
                     let strictly_historical = matches!(kind, LaneId::Answer | LaneId::Mine)
                         && current_epoch.is_some_and(|cur| {
-                            parse_work_key_epoch(&work_key).is_some_and(|ep| ep < cur)
+                            parse_work_key_epoch(work_key).is_some_and(|ep| ep < cur)
                         });
                     if !strictly_historical {
                         return Ok(false);
                     }
                 }
                 "confirmed" => {
-                    if txid.as_deref().is_none_or(|t| t.is_empty()) {
+                    if txid.is_none_or(|t| t.is_empty()) {
                         return Ok(false);
                     }
                     match kind {
@@ -1429,12 +1444,12 @@ impl Store {
                             let Some(cur_epoch) = current_epoch else {
                                 return Ok(false);
                             };
-                            if exact_key.as_deref() == Some(work_key.as_str()) {
+                            if exact_key.as_deref() == Some(work_key) {
                                 current_confirmed = current_confirmed.saturating_add(1);
                                 if current_confirmed > 1 {
                                     return Ok(false);
                                 }
-                            } else if parse_work_key_epoch(&work_key)
+                            } else if parse_work_key_epoch(work_key)
                                 .is_some_and(|ep| ep < cur_epoch)
                             {
                                 // Unrelated historical confirmed participation awaiting checkpoint finality.
@@ -1453,6 +1468,69 @@ impl Store {
             }
         }
         Ok(true)
+    }
+
+    /// Lightweight indexed query returning `(due_unix_s, is_blocking)` for `lane`'s earliest
+    /// non-blocked recovery head (R1-01 / R1-06). Returns `None` when no eligible recovery
+    /// operation exists or both job and receipt classes are blocked.
+    pub(crate) fn recovery_head_offer(
+        &self,
+        lane: LaneId,
+        at: i64,
+        blocked_mask: u8,
+    ) -> Result<Option<(i64, bool)>> {
+        let blocked_job = (blocked_mask & (1u8 << crate::runtime::read_adapter::CLASS_JOB)) != 0;
+        let blocked_receipt =
+            (blocked_mask & (1u8 << crate::runtime::read_adapter::CLASS_RECEIPT)) != 0;
+        if blocked_job && blocked_receipt {
+            return Ok(None);
+        }
+        let recent_next = self
+            .reconciliation_schedule(&format!("reconciliation:{}", lane.as_str()))?
+            .0;
+        let fair_next = self
+            .reconciliation_schedule(&format!("reconciliation:fair:{}", lane.as_str()))?
+            .0;
+        let missing_next = self
+            .reconciliation_schedule(&format!("reconciliation:missing:{}", lane.as_str()))?
+            .0;
+        let row_due: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT MIN(MAX(COALESCE(r.local_next_at, 0), o.next_at))
+                 FROM operations o INDEXED BY operations_reconciliation
+                 LEFT JOIN read_state r
+                   ON r.operation_id = o.id
+                  AND r.binding_revision = o.binding_revision
+                  AND r.retired = 0
+                 WHERE o.kind = ?1
+                   AND o.state IN ('queued','unknown','included_pending','confirmed')
+                   AND (o.job_id IS NOT NULL OR o.txid IS NOT NULL)
+                   AND (?2 = 0 OR o.txid IS NULL)
+                   AND (?3 = 0 OR o.txid IS NOT NULL)",
+                params![
+                    lane.as_str(),
+                    i64::from(blocked_receipt),
+                    i64::from(blocked_job)
+                ],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(row_due) = row_due else {
+            return Ok(None);
+        };
+        let is_blocking = recent_next <= at;
+        let sched_due = if is_blocking {
+            recent_next
+        } else {
+            fair_next.min(missing_next)
+        };
+        let due_s = row_due.max(sched_due);
+        if due_s > at {
+            return Ok(None);
+        }
+        Ok(Some((due_s, is_blocking)))
     }
 
     /// Return the latest Mine operation ID for `epoch` iff its state is completed/confirmed/final.

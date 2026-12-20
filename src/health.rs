@@ -558,13 +558,7 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
 }
 
 /// Stable diagnostic shapes when configuration or journal evidence is unavailable.
-pub fn unknown_intervention(reason: &str) -> Value {
-    intervention::unknown(reason)
-}
-
-pub fn unknown_work(reason: &str) -> Value {
-    intervention::unknown_work(reason)
-}
+pub use intervention::{unknown as unknown_intervention, unknown_work};
 
 pub fn unknown_risk() -> Value {
     json!({"status":"unknown","attention_required":null,"unresolved_effects":null,

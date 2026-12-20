@@ -8,6 +8,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Stream-count the exact serialized UTF-8 JSON byte length of `value` with zero heap allocation.
+pub(crate) fn json_serialized_len<T: Serialize + ?Sized>(value: &T) -> Option<usize> {
+    struct ByteCount(usize);
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value)
+        .ok()
+        .map(|()| count.0)
+}
+
 pub const WINDOW_BUCKETS: usize = 60;
 pub const WINDOW_15M_MINUTES: usize = 15;
 pub const KIND_COUNT: usize = 14;
@@ -188,6 +206,35 @@ pub struct RequestActivitySnapshot {
     pub pressure: PressureView,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn valid_activity_header(
+    schema: u32,
+    scope: &str,
+    expected_scope: &str,
+    sampled_at: i64,
+    started_at: i64,
+    w15_seconds: u64,
+    w1h_seconds: u64,
+    pressure: &PressureView,
+    class_names: &[&str; CLASS_COUNT],
+) -> bool {
+    schema == 1
+        && scope == expected_scope
+        && sampled_at >= 0
+        && started_at >= 0
+        && started_at <= sampled_at
+        && w15_seconds == 900
+        && w1h_seconds == 3600
+        && pressure.validate(class_names)
+}
+
+fn valid_reference_window(sampled_at: i64, reference_at: Option<i64>) -> bool {
+    const MAX_STALE_SECONDS: i64 = 300;
+    reference_at.is_none_or(|at| {
+        at.saturating_sub(sampled_at) <= MAX_STALE_SECONDS && sampled_at <= at.saturating_add(60)
+    })
+}
+
 impl RequestActivitySnapshot {
     pub fn has_activity(&self) -> bool {
         self.window_15m.has_activity() || self.window_1h.has_activity()
@@ -199,15 +246,17 @@ impl RequestActivitySnapshot {
         kind_names: &[&str; KIND_COUNT],
         class_names: &[&str; CLASS_COUNT],
     ) -> bool {
-        if self.schema != 1
-            || self.scope != expected_scope
-            || self.sampled_at < 0
-            || self.started_at < 0
-            || self.started_at > self.sampled_at
-            || self.window_15m.seconds != 900
-            || self.window_1h.seconds != 3600
-            || !self.pressure.validate(class_names)
-        {
+        if !valid_activity_header(
+            self.schema,
+            &self.scope,
+            expected_scope,
+            self.sampled_at,
+            self.started_at,
+            self.window_15m.seconds,
+            self.window_1h.seconds,
+            &self.pressure,
+            class_names,
+        ) {
             return false;
         }
         let valid_window = |window: &Window| -> bool {
@@ -225,19 +274,16 @@ impl RequestActivitySnapshot {
                 else {
                     return false;
                 };
-                if let Some(prev) = prev_code
-                    && code <= prev
-                {
+                if prev_code.is_some_and(|prev| code <= prev) {
                     return false;
                 }
                 prev_code = Some(code);
             }
             true
         };
-        if !valid_window(&self.window_15m) || !valid_window(&self.window_1h) {
-            return false;
-        }
-        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_REQUEST_ACTIVITY_BYTES)
+        valid_window(&self.window_15m)
+            && valid_window(&self.window_1h)
+            && json_serialized_len(self).is_some_and(|len| len <= MAX_REQUEST_ACTIVITY_BYTES)
     }
 
     pub fn validate_with_reference(
@@ -247,17 +293,8 @@ impl RequestActivitySnapshot {
         class_names: &[&str; CLASS_COUNT],
         reference_at: Option<i64>,
     ) -> bool {
-        const MAX_STALE_SECONDS: i64 = 300;
-        if !self.validate(expected_scope, kind_names, class_names) {
-            return false;
-        }
-        if let Some(at) = reference_at
-            && (at.saturating_sub(self.sampled_at) > MAX_STALE_SECONDS
-                || self.sampled_at > at.saturating_add(60))
-        {
-            return false;
-        }
-        true
+        self.validate(expected_scope, kind_names, class_names)
+            && valid_reference_window(self.sampled_at, reference_at)
     }
 
     pub fn compact_summary(&self) -> CompactRequestActivitySnapshot {
@@ -289,14 +326,17 @@ pub struct CompactRequestActivitySnapshot {
 
 impl CompactRequestActivitySnapshot {
     pub fn validate(&self, expected_scope: &str, class_names: &[&str; CLASS_COUNT]) -> bool {
-        self.schema == 1
-            && self.scope == expected_scope
-            && self.sampled_at >= 0
-            && self.started_at >= 0
-            && self.started_at <= self.sampled_at
-            && self.window_15m.seconds == 900
-            && self.window_1h.seconds == 3600
-            && self.pressure.validate(class_names)
+        valid_activity_header(
+            self.schema,
+            &self.scope,
+            expected_scope,
+            self.sampled_at,
+            self.started_at,
+            self.window_15m.seconds,
+            self.window_1h.seconds,
+            &self.pressure,
+            class_names,
+        )
     }
 
     pub fn validate_with_reference(
@@ -305,17 +345,8 @@ impl CompactRequestActivitySnapshot {
         class_names: &[&str; CLASS_COUNT],
         reference_at: Option<i64>,
     ) -> bool {
-        const MAX_STALE_SECONDS: i64 = 300;
-        if !self.validate(expected_scope, class_names) {
-            return false;
-        }
-        if let Some(at) = reference_at
-            && (at.saturating_sub(self.sampled_at) > MAX_STALE_SECONDS
-                || self.sampled_at > at.saturating_add(60))
-        {
-            return false;
-        }
-        true
+        self.validate(expected_scope, class_names)
+            && valid_reference_window(self.sampled_at, reference_at)
     }
 }
 

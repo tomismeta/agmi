@@ -163,7 +163,7 @@ impl EffectIntent {
             Self::Mine(_) => Endpoint::Mine,
         }
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn prepare_with_header_slot_and_cutoff(
         &self,
         protocol: &Protocol,
@@ -650,6 +650,10 @@ impl Protocol {
         self.router.reserve_read_lease(class_id)
     }
 
+    pub(crate) fn aggregate_probe_needed(&self) -> bool {
+        self.router.aggregate_probe_needed()
+    }
+
     pub(crate) fn blocked_classes_mask(&self) -> u8 {
         self.router.blocked_classes_mask()
     }
@@ -697,7 +701,7 @@ impl Protocol {
             .await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn get_with_header_slot_and_token(
         &self,
         endpoint: Endpoint,
@@ -707,29 +711,6 @@ impl Protocol {
         header_slot: HeaderRestrictionsSlot,
         fence_token: RetryFenceToken,
     ) -> Result<HostedResponse> {
-        self.get_with_header_slot_token_and_activity(
-            endpoint,
-            parameter,
-            deadline,
-            meta,
-            header_slot,
-            fence_token,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn get_with_header_slot_token_and_activity(
-        &self,
-        endpoint: Endpoint,
-        parameter: Option<&str>,
-        deadline: ReadDeadline,
-        meta: RequestMeta,
-        header_slot: HeaderRestrictionsSlot,
-        fence_token: RetryFenceToken,
-        activity: Option<FlightActivity>,
-    ) -> Result<HostedResponse> {
         self.get_with_slot(
             endpoint,
             parameter,
@@ -737,39 +718,14 @@ impl Protocol {
             meta,
             Some(header_slot),
             Some(fence_token),
-            activity,
+            None,
             None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn get_with_lease(
-        &self,
-        endpoint: Endpoint,
-        parameter: Option<&str>,
-        deadline: ReadDeadline,
-        meta: RequestMeta,
-        header_slot: HeaderRestrictionsSlot,
-        fence_token: RetryFenceToken,
-        activity: Option<FlightActivity>,
-        lease: crate::net::origins::RouteLease,
-    ) -> Result<HostedResponse> {
-        self.get_with_slot(
-            endpoint,
-            parameter,
-            deadline,
-            meta,
-            Some(header_slot),
-            Some(fence_token),
-            activity,
-            Some(lease),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn get_with_slot(
+    pub(crate) async fn get_with_slot(
         &self,
         endpoint: Endpoint,
         parameter: Option<&str>,
@@ -821,7 +777,7 @@ impl Protocol {
             .await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn assignment_page_with_header_slot_and_token(
         &self,
         offset: u64,
@@ -831,29 +787,6 @@ impl Protocol {
         header_slot: HeaderRestrictionsSlot,
         fence_token: RetryFenceToken,
     ) -> Result<HostedResponse> {
-        self.assignment_page_with_header_slot_token_and_activity(
-            offset,
-            limit,
-            deadline,
-            meta,
-            header_slot,
-            fence_token,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn assignment_page_with_header_slot_token_and_activity(
-        &self,
-        offset: u64,
-        limit: u64,
-        deadline: ReadDeadline,
-        meta: RequestMeta,
-        header_slot: HeaderRestrictionsSlot,
-        fence_token: RetryFenceToken,
-        activity: Option<FlightActivity>,
-    ) -> Result<HostedResponse> {
         self.assignment_page_with_slot(
             offset,
             limit,
@@ -861,39 +794,14 @@ impl Protocol {
             meta,
             Some(header_slot),
             Some(fence_token),
-            activity,
+            None,
             None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn assignment_page_with_lease(
-        &self,
-        offset: u64,
-        limit: u64,
-        deadline: ReadDeadline,
-        meta: RequestMeta,
-        header_slot: HeaderRestrictionsSlot,
-        fence_token: RetryFenceToken,
-        activity: Option<FlightActivity>,
-        lease: crate::net::origins::RouteLease,
-    ) -> Result<HostedResponse> {
-        self.assignment_page_with_slot(
-            offset,
-            limit,
-            deadline,
-            meta,
-            Some(header_slot),
-            Some(fence_token),
-            activity,
-            Some(lease),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn assignment_page_with_slot(
+    pub(crate) async fn assignment_page_with_slot(
         &self,
         offset: u64,
         limit: u64,
@@ -1153,6 +1061,24 @@ impl Protocol {
         }
     }
 
+    fn finish_unusable_transport(
+        router: &OriginRouter,
+        attempt_plan: &mut crate::net::origins::AttemptPlan,
+        breaker_lease: Option<&mut crate::net::origins::BreakerLease>,
+        current_origin: usize,
+        probe_primary_failure: Option<OriginFailure>,
+        obs_kind: crate::decision::circuit_breaker::ObservationKind,
+        has_header_restriction: bool,
+    ) {
+        let _ = router.settle_breaker_transport(
+            breaker_lease,
+            current_origin,
+            obs_kind,
+            has_header_restriction,
+        );
+        router.record_unusable_completion(attempt_plan, probe_primary_failure);
+    }
+
     async fn complete_request(
         client: Client,
         router: Arc<OriginRouter>,
@@ -1283,13 +1209,15 @@ impl Protocol {
                         current_origin = next;
                         continue;
                     }
-                    let _ = router.settle_breaker_transport(
+                    Self::finish_unusable_transport(
+                        &router,
+                        &mut attempt_plan,
                         breaker_lease.as_mut(),
                         current_origin,
+                        probe_primary_failure,
                         crate::decision::circuit_breaker::ObservationKind::TransportOutage,
                         false,
                     );
-                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Err(anyhow::Error::new(ReadFailure::Timeout));
                 }
                 Ok(Err(error)) => {
@@ -1343,38 +1271,38 @@ impl Protocol {
                         {
                             continue;
                         }
-                        routing_kernel::Disposition::AdvanceOrigin => {
-                            if let Some(next) = attempt_plan.take_next_origin() {
-                                if let Some(bl) = breaker_lease.as_mut() {
-                                    router.record_breaker_intermediate_outage(bl, current_origin);
-                                }
-                                last_outage_reason = outage_reason;
-                                visited_alternate = true;
-                                current_origin = next;
-                                continue;
+                        routing_kernel::Disposition::AdvanceOrigin
+                            if let Some(next) = attempt_plan.take_next_origin() =>
+                        {
+                            if let Some(bl) = breaker_lease.as_mut() {
+                                router.record_breaker_intermediate_outage(bl, current_origin);
                             }
-                            let _ = router.settle_breaker_transport(
-                                breaker_lease.as_mut(),
-                                current_origin,
-                                crate::decision::circuit_breaker::ObservationKind::TransportOutage,
-                                false,
-                            );
-                            router.record_unusable_completion(
-                                &mut attempt_plan,
-                                probe_primary_failure,
-                            );
-                            return Err(anyhow::Error::new(request_failure(&error)));
+                            last_outage_reason = outage_reason;
+                            visited_alternate = true;
+                            current_origin = next;
+                            continue;
                         }
                         _ => {
-                            let _ = router.settle_breaker_transport(
+                            // R1-02: Only genuine pre-connect/header transport outages open
+                            // circuit breakers; stale pooled sockets and post-send/body failures
+                            // stay neutral (`ObservationKind::Other`).
+                            let obs_kind = if matches!(
+                                outcome,
+                                routing_kernel::AttemptOutcome::PreConnectFailure
+                                    | routing_kernel::AttemptOutcome::ReadConnectOrHeaderTimeout
+                            ) {
+                                crate::decision::circuit_breaker::ObservationKind::TransportOutage
+                            } else {
+                                crate::decision::circuit_breaker::ObservationKind::Other
+                            };
+                            Self::finish_unusable_transport(
+                                &router,
+                                &mut attempt_plan,
                                 breaker_lease.as_mut(),
                                 current_origin,
-                                crate::decision::circuit_breaker::ObservationKind::TransportOutage,
-                                false,
-                            );
-                            router.record_unusable_completion(
-                                &mut attempt_plan,
                                 probe_primary_failure,
+                                obs_kind,
+                                false,
                             );
                             return Err(anyhow::Error::new(request_failure(&error)));
                         }
@@ -1445,17 +1373,18 @@ impl Protocol {
                         ),
                         Some(elapsed_ms),
                     );
-                    let _ = router.settle_breaker_transport(
+                    // R1-02: Body-size, body-interruption, and body-read timeout failures stay
+                    // neutral (`ObservationKind::Other`) so they cannot open origin/aggregate
+                    // breakers once response headers were already received.
+                    Self::finish_unusable_transport(
+                        &router,
+                        &mut attempt_plan,
                         breaker_lease.as_mut(),
                         current_origin,
-                        if has_header_restriction {
-                            crate::decision::circuit_breaker::ObservationKind::Other
-                        } else {
-                            crate::decision::circuit_breaker::ObservationKind::TransportOutage
-                        },
+                        probe_primary_failure,
+                        crate::decision::circuit_breaker::ObservationKind::Other,
                         has_header_restriction,
                     );
-                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Ok(unavailable(failure));
                 }
             };
@@ -1529,21 +1458,22 @@ impl Protocol {
                             Some(elapsed_ms),
                         );
                     }
-                    let obs_kind = if has_header_restriction {
-                        crate::decision::circuit_breaker::ObservationKind::Other
-                    } else if matches!(http_outcome, routing_kernel::AttemptOutcome::EdgeOutageHttp)
+                    let obs_kind = if !has_header_restriction
+                        && matches!(http_outcome, routing_kernel::AttemptOutcome::EdgeOutageHttp)
                     {
                         crate::decision::circuit_breaker::ObservationKind::TransportOutage
                     } else {
                         crate::decision::circuit_breaker::ObservationKind::Other
                     };
-                    let _ = router.settle_breaker_transport(
+                    Self::finish_unusable_transport(
+                        &router,
+                        &mut attempt_plan,
                         breaker_lease.as_mut(),
                         current_origin,
+                        probe_primary_failure,
                         obs_kind,
                         has_header_restriction,
                     );
-                    router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     if body_contains_secret(&bytes, credential) {
                         return Ok(unavailable(ReadFailure::CredentialEchoRedacted));
                     }

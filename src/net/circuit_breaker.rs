@@ -191,6 +191,48 @@ impl CircuitBreakerSet {
         None
     }
 
+    /// Single atomic probe acquirer shared across aggregate, class, isolated-primary recovery,
+    /// and all-origins-open cases (A6). Does NOT bump `pressure_generation` on pre-send probe
+    /// claim so an unsent SQLite-ineligible probe rollback (`sent == false`) cannot churn
+    /// ephemeral partial-class cursors (R1-10); `blocked_classes_mask` already reflects `HalfOpen`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_acquire_probe(
+        &mut self,
+        orig_idx: usize,
+        class_id: usize,
+        now_tick: Tick,
+        original_count: u8,
+        original_max: u8,
+        record_last_probed: bool,
+    ) -> Option<ReserveDecision> {
+        let owner = self.allocate_probe_owner();
+        let claimed = claim_scopes(
+            self.aggregate,
+            self.origins[orig_idx],
+            self.classes[class_id],
+            now_tick,
+            owner,
+        );
+        if !claimed.won {
+            return None;
+        }
+        self.aggregate = claimed.aggregate;
+        self.origins[orig_idx] = claimed.origin;
+        self.classes[class_id] = claimed.class;
+        if record_last_probed {
+            self.last_probed_origin_idx = Some(orig_idx);
+        }
+        let (breaker_generation, start_seq) = self.allocate_start_seq();
+        Some(ReserveDecision::Probe {
+            origin_index: orig_idx,
+            owner,
+            acquired_mask: claimed.acquired_mask,
+            breaker_generation,
+            start_seq,
+            budget: filtered_attempt_budget(original_count, original_max, 1, true),
+        })
+    }
+
     /// Synchronously filter routes and/or acquire atomic multi-scope probe leases.
     pub fn reserve_read_plan(
         &mut self,
@@ -236,31 +278,16 @@ impl CircuitBreakerSet {
             let Some(orig_idx) = self.next_aggregate_probe_origin(now_tick) else {
                 return ReserveDecision::Denied;
             };
-            let owner = self.allocate_probe_owner();
-            let claimed = claim_scopes(
-                self.aggregate,
-                self.origins[orig_idx],
-                self.classes[class_id],
-                now_tick,
-                owner,
-            );
-            if !claimed.won {
-                return ReserveDecision::Denied;
-            }
-            self.aggregate = claimed.aggregate;
-            self.origins[orig_idx] = claimed.origin;
-            self.classes[class_id] = claimed.class;
-            self.last_probed_origin_idx = Some(orig_idx);
-            self.pressure_generation = self.pressure_generation.saturating_add(1);
-            let (breaker_generation, start_seq) = self.allocate_start_seq();
-            return ReserveDecision::Probe {
-                origin_index: orig_idx,
-                owner,
-                acquired_mask: claimed.acquired_mask,
-                breaker_generation,
-                start_seq,
-                budget: filtered_attempt_budget(original_count, original_max, 1, true),
-            };
+            return self
+                .try_acquire_probe(
+                    orig_idx,
+                    class_id,
+                    now_tick,
+                    original_count,
+                    original_max,
+                    true,
+                )
+                .unwrap_or(ReserveDecision::Denied);
         }
 
         // Case D: Aggregate is Closed/Suspect, Class is Open.
@@ -269,46 +296,49 @@ impl CircuitBreakerSet {
                 return ReserveDecision::Denied;
             }
             // Prefer healthy/suspect origin in sticky order; fallback to elapsed unowned Open origin.
-            let healthy_orig = base_candidates.iter().copied().find(|&idx| {
-                idx < self.origin_count
-                    && matches!(self.origins[idx].state, State::Closed | State::Suspect)
-            });
-            let probe_orig = healthy_orig.or_else(|| {
-                base_candidates
-                    .iter()
-                    .copied()
-                    .find(|&idx| self.origin_eligible_for_probe(idx, now_tick))
-            });
+            let probe_orig = base_candidates
+                .iter()
+                .copied()
+                .find(|&idx| {
+                    idx < self.origin_count
+                        && matches!(self.origins[idx].state, State::Closed | State::Suspect)
+                })
+                .or_else(|| {
+                    base_candidates
+                        .iter()
+                        .copied()
+                        .find(|&idx| self.origin_eligible_for_probe(idx, now_tick))
+                });
             let Some(orig_idx) = probe_orig else {
                 return ReserveDecision::Denied;
             };
-            let owner = self.allocate_probe_owner();
-            let claimed = claim_scopes(
-                self.aggregate,
-                self.origins[orig_idx],
-                self.classes[class_id],
-                now_tick,
-                owner,
-            );
-            if !claimed.won {
-                return ReserveDecision::Denied;
-            }
-            self.aggregate = claimed.aggregate;
-            self.origins[orig_idx] = claimed.origin;
-            self.classes[class_id] = claimed.class;
-            self.pressure_generation = self.pressure_generation.saturating_add(1);
-            let (breaker_generation, start_seq) = self.allocate_start_seq();
-            return ReserveDecision::Probe {
-                origin_index: orig_idx,
-                owner,
-                acquired_mask: claimed.acquired_mask,
-                breaker_generation,
-                start_seq,
-                budget: filtered_attempt_budget(original_count, original_max, 1, true),
-            };
+            return self
+                .try_acquire_probe(
+                    orig_idx,
+                    class_id,
+                    now_tick,
+                    original_count,
+                    original_max,
+                    false,
+                )
+                .unwrap_or(ReserveDecision::Denied);
         }
 
-        // Case E: Aggregate and Class are Closed/Suspect. Filter origins under begin_at.
+        // Case E: Aggregate and Class are Closed/Suspect.
+        // R1-04: When primary (`0`) is first in sticky/preferred order and its isolated Open
+        // cooldown has elapsed (unowned), claim a single HalfOpen recovery probe on primary so
+        // an isolated primary outage can recover even while a fallback origin stays healthy.
+        if base_candidates[0] == 0
+            && self.origins[0].state == State::Open
+            && self.origins[0].owner.is_none()
+            && now_tick >= self.origins[0].until
+            && let Some(probe) =
+                self.try_acquire_probe(0, class_id, now_tick, original_count, original_max, false)
+        {
+            return probe;
+        }
+
+        // Filter remaining healthy/suspect origins under begin_at.
         let mut active = [0usize; MAX_ORIGINS];
         let mut active_count = 0usize;
         let mut first_fail: Option<Tick> = None;
@@ -320,8 +350,7 @@ impl CircuitBreakerSet {
             if matches!(ob.state, State::Open | State::HalfOpen) {
                 continue;
             }
-            let is_first = active_count == 0;
-            if is_first {
+            if active_count == 0 {
                 first_fail = ob.last_failure;
                 active[0] = idx;
                 active_count = 1;
@@ -348,33 +377,19 @@ impl CircuitBreakerSet {
         }
 
         // All origins are Open or HalfOpen while aggregate is still Closed/Suspect:
-        // try claiming an elapsed unowned Open origin probe rather than fabricating an empty route.
+        // claim an elapsed unowned Open origin probe rather than fabricating an empty route.
         for &idx in base_candidates {
-            if !self.origin_eligible_for_probe(idx, now_tick) {
-                continue;
-            }
-            let owner = self.allocate_probe_owner();
-            let claimed = claim_scopes(
-                self.aggregate,
-                self.origins[idx],
-                self.classes[class_id],
-                now_tick,
-                owner,
-            );
-            if claimed.won {
-                self.aggregate = claimed.aggregate;
-                self.origins[idx] = claimed.origin;
-                self.classes[class_id] = claimed.class;
-                self.pressure_generation = self.pressure_generation.saturating_add(1);
-                let (breaker_generation, start_seq) = self.allocate_start_seq();
-                return ReserveDecision::Probe {
-                    origin_index: idx,
-                    owner,
-                    acquired_mask: claimed.acquired_mask,
-                    breaker_generation,
-                    start_seq,
-                    budget: filtered_attempt_budget(original_count, original_max, 1, true),
-                };
+            if self.origin_eligible_for_probe(idx, now_tick)
+                && let Some(probe) = self.try_acquire_probe(
+                    idx,
+                    class_id,
+                    now_tick,
+                    original_count,
+                    original_max,
+                    false,
+                )
+            {
+                return probe;
             }
         }
 
@@ -556,16 +571,19 @@ impl CircuitBreakerSet {
         }
         let before = self.state_signature();
         let now_tick = self.tick_at(now);
-        self.classes[class_id] = apply_event(
-            self.classes[class_id],
-            Event::Success,
-            now_tick,
-            start_seq,
-            probe_owner,
-            true,
-            false,
-            0,
-        );
+        let scoped = route_observation_scope(ObservationKind::Http2xxValid, false);
+        if let Some(ev) = scoped.class_event {
+            self.classes[class_id] = apply_event(
+                self.classes[class_id],
+                ev,
+                now_tick,
+                start_seq,
+                probe_owner,
+                true,
+                false,
+                0,
+            );
+        }
         if self.state_signature() != before {
             self.pressure_generation = self.pressure_generation.saturating_add(1);
         }
@@ -599,9 +617,19 @@ impl CircuitBreakerSet {
             self.classes[class_id] =
                 release_probe(self.classes[class_id], owner, true, sent, now_tick);
         }
-        if self.state_signature() != before {
+        // R1-10: Only bump `pressure_generation` when a sent probe was rearmed (`sent == true`);
+        // rolling back an unsent SQLite-ineligible probe leaves prior open/blocked state intact.
+        if sent && self.state_signature() != before {
             self.pressure_generation = self.pressure_generation.saturating_add(1);
         }
+    }
+
+    /// True when the aggregate breaker is `Open`, unowned, and its cooldown has elapsed
+    /// so the next turn must arbitrate a single scarce recovery probe across pools.
+    pub fn aggregate_probe_needed(&self, now: Instant) -> bool {
+        self.aggregate.state == State::Open
+            && self.aggregate.owner.is_none()
+            && self.tick_at(now) >= self.aggregate.until
     }
 
     /// Pre-selection blocked-class mask for SQLite reconciliation (H1 + H3).

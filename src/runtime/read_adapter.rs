@@ -17,11 +17,8 @@ pub(crate) const CLASS_JOB: u8 = 4;
 pub(crate) const CLASS_RECEIPT: u8 = 5;
 
 /// Fixed foreground source ordinals per group (Section 4.2(6)).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SOURCE_IDENTITY: u8 = 0;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SOURCE_TARGET: u8 = 1;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SOURCE_ORDINARY: u8 = 2;
 
 /// Map concrete lanes onto the fixed 3-way fairness group ordinals (`Answer=0, Judge=1, Mine=2`).
@@ -70,26 +67,12 @@ pub(crate) struct CompatibleResourceKey {
     pub credential_reference: String,
     pub origin_policy_revision: String,
     pub origin_delivery_generation: u64,
-    pub read_semantics: ReadSemantics,
     pub endpoint: Endpoint,
     pub resource: Option<String>,
     pub page: Option<(u64, u64)>,
     pub timeout_seconds: u64,
     pub causal_barrier_epoch: Option<u64>,
     pub restriction_scope: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadSemantics {
-    Challenge,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Identity,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Inventory,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Hydration,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Recovery,
 }
 
 /// Build a `ReadDemand` for an ordinary or targeted discovery/hydration read.
@@ -158,7 +141,6 @@ pub(crate) fn build_recovery_demand(
 }
 
 /// Build a `ReadDemand` for an authority identity read.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_identity_demand(
     sample: &ClockSample,
     lane: LaneId,
@@ -216,7 +198,6 @@ mod tests {
             credential_reference: "key-a".into(),
             origin_policy_revision: "rev-1".into(),
             origin_delivery_generation: 4,
-            read_semantics: ReadSemantics::Challenge,
             endpoint: Endpoint::Challenge,
             resource: None,
             page: None,
@@ -276,16 +257,8 @@ mod tests {
     }
 
     #[test]
-    fn adapter_helpers_cover_identity_and_read_semantics_variants() {
+    fn adapter_helpers_cover_identity_demand() {
         assert_eq!([SOURCE_IDENTITY, SOURCE_TARGET, SOURCE_ORDINARY], [0, 1, 2]);
-        let variants = [
-            ReadSemantics::Challenge,
-            ReadSemantics::Identity,
-            ReadSemantics::Inventory,
-            ReadSemantics::Hydration,
-            ReadSemantics::Recovery,
-        ];
-        assert_eq!(variants.len(), 5);
         let mut clock = PlannerClock::new();
         let sample = clock.sample_raw(10_000, 1_700_000_000_000);
         let id_demand = build_identity_demand(&sample, LaneId::Answer, 1_700_000_000, true);
@@ -303,7 +276,6 @@ mod tests {
             credential_reference: "cred-1".to_owned(),
             origin_policy_revision: "rev-1".to_owned(),
             origin_delivery_generation: 2,
-            read_semantics: ReadSemantics::Challenge,
             endpoint: Endpoint::Challenge,
             resource: None,
             page: None,

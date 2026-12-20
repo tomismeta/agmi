@@ -94,6 +94,8 @@ impl HostAccess {
                 last_causal_accel_at: [None, None],
                 suppressed_challenge_wake_epoch: None,
                 last_read_schedule_json: None,
+                causal_seq: 0,
+                deferred_active: 0,
             },
             lanes: NativeLanes::default(),
         })
@@ -312,6 +314,9 @@ impl HostContext {
                         activity.as_ref(),
                         read_schedule.as_ref(),
                     )?;
+                    self.last_read_schedule_json =
+                        Some(self.read_schedule_semantic_key(read_schedule.as_ref())?);
+                    self.store.shrink_memory();
                     self.last_runtime_state = None;
                 }
             }
@@ -631,35 +636,32 @@ impl HostContext {
             .then_some(crate::decision::pacing::sat_i64(view.due)))
     }
 
+    fn lane_elective_idle_ready(&self, kind: LaneId) -> Result<bool> {
+        if !self.controller
+            || self.once.is_some()
+            || self.reload_blocked
+            || self.config.mode(kind) != Mode::Active
+            || !self.config.lane_allows_elective_scheduled_idle(kind)
+            || (matches!(kind, LaneId::Answer | LaneId::Mine) && self.challenge_auth_denied)
+            || self.store.control()?.paused
+            || self.store.lane_control(kind)?.paused
+            || self.has_preparation(kind)?
+        {
+            return Ok(false);
+        }
+        let backoff = self.store.read_backoff(&Self::discovery_key(kind))?;
+        Ok(backoff.failures == 0 && self.store.discovery_last_success_at(kind)?.is_some())
+    }
+
     pub(in crate::runtime) fn evaluate_answer_elective_idle(
         &self,
         challenge: &Challenge,
         observation: &Observation,
         model_or_loop_occupied: bool,
     ) -> Result<bool> {
-        if !self.controller
-            || self.once.is_some()
-            || self.reload_blocked
-            || self.config.mode(LaneId::Answer) != Mode::Active
-            || !self
-                .config
-                .lane_allows_elective_scheduled_idle(LaneId::Answer)
-            || self.challenge_auth_denied
-            || model_or_loop_occupied
+        if model_or_loop_occupied
             || !challenge.answered
-            || self.store.control()?.paused
-            || self.store.lane_control(LaneId::Answer)?.paused
-        {
-            return Ok(false);
-        }
-        let backoff = self
-            .store
-            .read_backoff(&Self::discovery_key(LaneId::Answer))?;
-        if backoff.failures > 0
-            || self
-                .store
-                .discovery_last_success_at(LaneId::Answer)?
-                .is_none()
+            || !self.lane_elective_idle_ready(LaneId::Answer)?
         {
             return Ok(false);
         }
@@ -668,7 +670,6 @@ impl HostContext {
                 && self
                     .store
                     .lane_participation_stamp_current(LaneId::Answer, &observation.stamp)?
-                && !self.has_preparation(LaneId::Answer)?
                 && self.store.lane_scheduled_idle_operations_clear(
                     &self.config,
                     LaneId::Answer,
@@ -684,28 +685,7 @@ impl HostContext {
         observation: &Observation,
         completed_at: i64,
     ) -> Result<(bool, Option<i64>)> {
-        if !self.controller
-            || self.once.is_some()
-            || self.reload_blocked
-            || self.config.mode(LaneId::Mine) != Mode::Active
-            || !self
-                .config
-                .lane_allows_elective_scheduled_idle(LaneId::Mine)
-            || self.challenge_auth_denied
-            || self.store.control()?.paused
-            || self.store.lane_control(LaneId::Mine)?.paused
-        {
-            return Ok((false, None));
-        }
-        let backoff = self
-            .store
-            .read_backoff(&Self::discovery_key(LaneId::Mine))?;
-        if backoff.failures > 0
-            || self
-                .store
-                .discovery_last_success_at(LaneId::Mine)?
-                .is_none()
-        {
+        if !self.lane_elective_idle_ready(LaneId::Mine)? {
             return Ok((false, None));
         }
         let limit_at = if self.config.capabilities.mine.schedule.each_epoch {
@@ -726,7 +706,6 @@ impl HostContext {
             && self
                 .store
                 .lane_participation_stamp_current(LaneId::Mine, &observation.stamp)?
-            && !self.has_preparation(LaneId::Mine)?
             && epoch_or_interval_settled
             && self.store.lane_scheduled_idle_operations_clear(
                 &self.config,
@@ -810,7 +789,30 @@ impl HostContext {
             return Ok(());
         };
         let idx = crate::runtime::registry::lane_index(kind);
-        self.scheduled_idle[idx] = Some(ScheduledIdleGrant {
+        self.scheduled_idle[idx] = Some(self.grant_from_hint(
+            wake_at,
+            ordinary_at,
+            hint,
+            false,
+            hint.participation_limit_at,
+        ));
+        Ok(())
+    }
+
+    fn revoke_scheduled_idle_pair(&mut self) {
+        self.revoke_scheduled_idle(LaneId::Answer);
+        self.revoke_scheduled_idle(LaneId::Mine);
+    }
+
+    fn grant_from_hint(
+        &self,
+        wake_at: i64,
+        ordinary_at: i64,
+        hint: &OrdinaryIdleHint,
+        paired: bool,
+        participation_limit_at: Option<i64>,
+    ) -> ScheduledIdleGrant {
+        ScheduledIdleGrant {
             wake_at,
             ordinary_at,
             evidence_until: hint.evidence_until,
@@ -823,10 +825,9 @@ impl HostContext {
             lane_control_revision: hint.observation_stamp.lane_control_revision,
             lane_revision: hint.observation_stamp.lane_config_revision.clone(),
             origin_digest_generation: self.origin_digest_generation,
-            paired: false,
-            participation_limit_at: hint.participation_limit_at,
-        });
-        Ok(())
+            paired,
+            participation_limit_at,
+        }
     }
 
     pub(in crate::runtime) fn install_scheduled_idle_pair(
@@ -836,8 +837,7 @@ impl HostContext {
     ) -> Result<()> {
         if !answer.elective_eligible || !mine.elective_eligible || !self.answer_mine_phase_locked()
         {
-            self.revoke_scheduled_idle(LaneId::Answer);
-            self.revoke_scheduled_idle(LaneId::Mine);
+            self.revoke_scheduled_idle_pair();
             return Ok(());
         }
         let Some((a_wake, a_ord)) = self.compute_lane_scheduled_idle_candidate(
@@ -848,8 +848,7 @@ impl HostContext {
             None,
         )?
         else {
-            self.revoke_scheduled_idle(LaneId::Answer);
-            self.revoke_scheduled_idle(LaneId::Mine);
+            self.revoke_scheduled_idle_pair();
             return Ok(());
         };
         let Some((m_wake, m_ord)) = self.compute_lane_scheduled_idle_candidate(
@@ -860,8 +859,7 @@ impl HostContext {
             mine.participation_limit_at,
         )?
         else {
-            self.revoke_scheduled_idle(LaneId::Answer);
-            self.revoke_scheduled_idle(LaneId::Mine);
+            self.revoke_scheduled_idle_pair();
             return Ok(());
         };
         let shared_wake = a_wake.min(m_wake);
@@ -870,44 +868,15 @@ impl HostContext {
             || shared_wake <= now_s
             || shared_wake <= answer.completed_at.max(mine.completed_at)
         {
-            self.revoke_scheduled_idle(LaneId::Answer);
-            self.revoke_scheduled_idle(LaneId::Mine);
+            self.revoke_scheduled_idle_pair();
             return Ok(());
         }
         let a_idx = crate::runtime::registry::lane_index(LaneId::Answer);
         let m_idx = crate::runtime::registry::lane_index(LaneId::Mine);
-        self.scheduled_idle[a_idx] = Some(ScheduledIdleGrant {
-            wake_at: shared_wake,
-            ordinary_at: a_ord,
-            evidence_until: answer.evidence_until,
-            source_observed_at: answer.completed_at,
-            source_sequence: Some(answer.source_sequence),
-            source_epoch: answer.source_epoch,
-            source_fingerprint: answer.source_fingerprint.clone(),
-            authority_epoch: answer.observation_stamp.authority_epoch,
-            control_generation: answer.observation_stamp.account_generation,
-            lane_control_revision: answer.observation_stamp.lane_control_revision,
-            lane_revision: answer.observation_stamp.lane_config_revision.clone(),
-            origin_digest_generation: self.origin_digest_generation,
-            paired: true,
-            participation_limit_at: None,
-        });
-        self.scheduled_idle[m_idx] = Some(ScheduledIdleGrant {
-            wake_at: shared_wake,
-            ordinary_at: m_ord,
-            evidence_until: mine.evidence_until,
-            source_observed_at: mine.completed_at,
-            source_sequence: Some(mine.source_sequence),
-            source_epoch: mine.source_epoch,
-            source_fingerprint: mine.source_fingerprint.clone(),
-            authority_epoch: mine.observation_stamp.authority_epoch,
-            control_generation: mine.observation_stamp.account_generation,
-            lane_control_revision: mine.observation_stamp.lane_control_revision,
-            lane_revision: mine.observation_stamp.lane_config_revision.clone(),
-            origin_digest_generation: self.origin_digest_generation,
-            paired: true,
-            participation_limit_at: mine.participation_limit_at,
-        });
+        self.scheduled_idle[a_idx] =
+            Some(self.grant_from_hint(shared_wake, a_ord, answer, true, None));
+        self.scheduled_idle[m_idx] =
+            Some(self.grant_from_hint(shared_wake, m_ord, mine, true, mine.participation_limit_at));
         Ok(())
     }
 
@@ -937,21 +906,21 @@ impl HostContext {
         // Challenge epoch advanced: invalidate any prior-epoch Answer/Mine scheduled idle.
         self.revoke_scheduled_idle(LaneId::Answer);
         self.revoke_scheduled_idle(LaneId::Mine);
+        let _ = (completed_at, sequence);
         // Signal 1: accepted challenge epoch advance -> request Judge inventory check.
         let Ok(dest_rev) = self.config.lane_revision(LaneId::Judge) else {
             return;
         };
+        let causal_order = self.next_causal_seq();
         self.enqueue_pending_wake(PendingWake {
             destination: WakeDestination::Judge,
             reason: WakeReason::NewSourceVersion,
             source_version: epoch,
-            observed_at: completed_at,
+            causal_order,
             authority_epoch: stamp.authority_epoch,
             control_generation: stamp.account_generation,
             origin_digest_generation: self.origin_digest_generation,
-            source_lane_revision: stamp.lane_config_revision.clone(),
             dest_lane_revision: dest_rev,
-            source_sequence: sequence,
         });
     }
 
@@ -962,6 +931,7 @@ impl HostContext {
         sequence: u64,
         stamp: &AdmissionStampSnapshot,
     ) {
+        let _ = (completed_at, sequence);
         // Section 8.1 Signal 2: validated selected assignment with bound answer epoch strictly
         // greater than last accepted challenge version requests one shared challenge observation.
         // Never set `accepted_challenge_epoch` from assignment.
@@ -987,18 +957,17 @@ impl HostContext {
         let Ok(dest_rev) = self.config.lane_revision(dest_lane) else {
             return;
         };
+        let causal_order = self.next_causal_seq();
         self.suppressed_challenge_wake_epoch = Some((assignment.epoch, now()));
         self.enqueue_pending_wake(PendingWake {
             destination: WakeDestination::Challenge,
             reason: WakeReason::NewSourceVersion,
             source_version: assignment.epoch,
-            observed_at: completed_at,
+            causal_order,
             authority_epoch: stamp.authority_epoch,
             control_generation: stamp.account_generation,
             origin_digest_generation: self.origin_digest_generation,
-            source_lane_revision: stamp.lane_config_revision.clone(),
             dest_lane_revision: dest_rev,
-            source_sequence: sequence,
         });
     }
 
@@ -1019,7 +988,7 @@ impl HostContext {
         {
             if wake.source_version > existing.source_version
                 || (wake.source_version == existing.source_version
-                    && wake.observed_at > existing.observed_at)
+                    && wake.causal_order > existing.causal_order)
             {
                 *existing = wake;
             }
@@ -1053,11 +1022,25 @@ impl HostContext {
                 }
             }
             WakeDestination::Challenge => {
+                let dest_lane = if self.config.mode(LaneId::Answer) != Mode::Off {
+                    Some(LaneId::Answer)
+                } else if self.config.mode(LaneId::Mine) != Mode::Off {
+                    Some(LaneId::Mine)
+                } else {
+                    None
+                };
                 let any_active = [LaneId::Answer, LaneId::Mine].into_iter().any(|l| {
                     self.config.mode(l) != Mode::Off
                         && self.store.lane_control(l).ok().is_some_and(|lc| !lc.paused)
                 });
-                if !any_active {
+                if !any_active
+                    || dest_lane.is_none_or(|l| {
+                        self.config
+                            .lane_revision(l)
+                            .ok()
+                            .is_none_or(|rev| rev != wake.dest_lane_revision)
+                    })
+                {
                     return Ok(false);
                 }
                 if self
@@ -1194,6 +1177,21 @@ impl HostContext {
         snap.validate().then_some(snap)
     }
 
+    pub(in crate::runtime) fn read_schedule_semantic_key(
+        &self,
+        snap: Option<&crate::store::ReadScheduleSnapshot>,
+    ) -> Result<String> {
+        let control_generation = self.store.control().map(|c| c.generation).unwrap_or(0);
+        match snap {
+            Some(s) => Ok(serde_json::to_string(&(
+                self.authority_epoch,
+                control_generation,
+                &s.lanes,
+            ))?),
+            None => Ok(String::new()),
+        }
+    }
+
     pub(in crate::runtime) fn publish_read_schedule_out_of_band(&mut self) -> Result<()> {
         if !self.controller || self.stopping() || self.reload_blocked || self.once.is_some() {
             return Ok(());
@@ -1201,12 +1199,7 @@ impl HostContext {
         let now_s = now();
         let snap = self.build_read_schedule_snapshot(now_s);
         let control_generation = self.store.control().map(|c| c.generation).unwrap_or(0);
-        let semantic_key = match snap.as_ref() {
-            Some(s) => {
-                serde_json::to_string(&(self.authority_epoch, control_generation, &s.lanes))?
-            }
-            None => String::new(),
-        };
+        let semantic_key = self.read_schedule_semantic_key(snap.as_ref())?;
         if self.last_read_schedule_json.as_deref() == Some(semantic_key.as_str()) {
             return Ok(());
         }
@@ -1235,6 +1228,15 @@ impl HostContext {
                 && ts > now_s
             {
                 earliest = Some(earliest.map_or(ts, |p| p.min(ts)));
+            }
+        }
+        for wake in &self.pending_wakes {
+            let dest_idx = wake.destination as usize;
+            if let Some(last) = self.last_causal_accel_at[dest_idx] {
+                let ready_at = last.saturating_add(30);
+                if ready_at > now_s {
+                    earliest = Some(earliest.map_or(ready_at, |p| p.min(ready_at)));
+                }
             }
         }
         earliest
@@ -1414,31 +1416,13 @@ impl HostContext {
             self.compute_ordinary_idle_extension(LaneId::Judge, base_delay, None, legacy_eligible)?;
         self.apply_ordinary_idle_extension(LaneId::Judge, ext)?;
         let elective_ok = raw_eligible
-            && self.controller
-            && self.once.is_none()
-            && !self.reload_blocked
-            && self.config.mode(LaneId::Judge) == Mode::Active
-            && self
-                .config
-                .lane_allows_elective_scheduled_idle(LaneId::Judge)
-            && !self.store.control()?.paused
-            && !self.store.lane_control(LaneId::Judge)?.paused
-            && !self.has_preparation(LaneId::Judge)?
+            && self.lane_elective_idle_ready(LaneId::Judge)?
             && self.store.lane_scheduled_idle_operations_clear(
                 &self.config,
                 LaneId::Judge,
                 None,
                 now(),
-            )?
-            && self
-                .store
-                .read_backoff(&Self::discovery_key(LaneId::Judge))?
-                .failures
-                == 0
-            && self
-                .store
-                .discovery_last_success_at(LaneId::Judge)?
-                .is_some();
+            )?;
         if elective_ok
             && let Some((started_at, completed_at, evidence_until, stamp)) = source
             && self
@@ -1842,7 +1826,7 @@ impl HostAccess {
         if self
             .lanes
             .judge
-            .ordinary_inventory_flight_started_at()
+            .ordinary_inventory_flight_launch_order()
             .is_none()
             && let Some(recheck) = self.ctx.causal_recheck[WakeDestination::Judge as usize].take()
         {
@@ -1864,8 +1848,8 @@ impl HostAccess {
         }
         let wakes = std::mem::take(&mut self.ctx.pending_wakes);
         let now_s = now();
-        let judge_flight_started = self.lanes.judge.ordinary_inventory_flight_started_at();
-        let challenge_flight_started = self
+        let judge_flight_order = self.lanes.judge.ordinary_inventory_flight_launch_order();
+        let challenge_flight_order = self
             .lanes
             .answer
             .ordinary_challenge_flight_id()
@@ -1875,30 +1859,32 @@ impl HostAccess {
                     .physical_challenges
                     .iter()
                     .find(|f| f.id == fid)
-                    .map(|f| f.started_at)
+                    .map(|f| f.launch_order)
             });
         for wake in wakes {
             if !self.ctx.wake_valid_for_current_state(&wake)? {
                 continue;
             }
             let dest_idx = wake.destination as usize;
-            let in_flight_started = match wake.destination {
-                WakeDestination::Judge => judge_flight_started,
-                WakeDestination::Challenge => challenge_flight_started,
+            let in_flight_order = match wake.destination {
+                WakeDestination::Judge => judge_flight_order,
+                WakeDestination::Challenge => challenge_flight_order,
             };
-            if let Some(started_at) = in_flight_started {
-                if started_at >= wake.observed_at {
-                    // Existing ordinary flight already satisfies the causal boundary: consume.
+            if let Some(flight_order) = in_flight_order {
+                if flight_order > wake.causal_order {
+                    // Existing ordinary flight launched strictly after causal observation: consume.
                     continue;
                 }
-                // Ordinary flight started before the causal boundary: retain one recheck.
+                // Ordinary flight started before the causal boundary: retain one recheck (R1-09).
                 self.ctx.causal_recheck[dest_idx] = Some(wake);
                 continue;
             }
-            // Rate-limit causal acceleration to at most 1 extra launch per destination per 30s.
+            // Rate-limit causal acceleration to at most 1 extra launch per destination per 30s;
+            // retain the pending wake until the cooldown expires instead of dropping it (R1-12).
             if self.ctx.last_causal_accel_at[dest_idx]
                 .is_some_and(|last| now_s.saturating_sub(last) < 30)
             {
+                self.ctx.enqueue_pending_wake(wake);
                 continue;
             }
             let accelerated = match wake.destination {
@@ -2025,26 +2011,7 @@ impl HostAccess {
                     }
                     (None, 0, false)
                 }
-                StagedChallengeKind::AnswerPrepared(op) => {
-                    if !self.ctx.can_fresh(lane, op.id, FreshTarget::Prepared) {
-                        self.ctx.record_wait_transition(
-                            lane,
-                            op.id,
-                            "prepared_awaiting_preflight_read",
-                        );
-                        continue;
-                    }
-                    if self.ctx.discovery_backed_off(lane)? {
-                        self.ctx.record_wait_transition(
-                            lane,
-                            op.id,
-                            "prepared_awaiting_preflight_backoff",
-                        );
-                        continue;
-                    }
-                    (None, 0, false)
-                }
-                StagedChallengeKind::MinePrepared(op) => {
+                StagedChallengeKind::AnswerPrepared(op) | StagedChallengeKind::MinePrepared(op) => {
                     if !self.ctx.can_fresh(lane, op.id, FreshTarget::Prepared) {
                         self.ctx.record_wait_transition(
                             lane,
@@ -2087,7 +2054,6 @@ impl HostAccess {
                 credential_reference: self.ctx.protocol.credential_reference().to_owned(),
                 origin_policy_revision: self.ctx.origin_policy_revision.clone(),
                 origin_delivery_generation: self.ctx.protocol.origin_router().delivery_generation(),
-                read_semantics: crate::runtime::read_adapter::ReadSemantics::Challenge,
                 endpoint: Endpoint::Challenge,
                 resource: None,
                 page: None,
@@ -2133,52 +2099,51 @@ impl HostAccess {
         }
         for mut group in groups {
             let group_has_targeted = group.iter().any(|c| !c.is_ordinary());
-            let pressure = self
-                .ctx
-                .protocol
-                .class_pressure_state(Endpoint::Challenge, sample.now_tick);
-            let leader_demand = crate::runtime::read_adapter::build_discovery_demand(
-                &sample,
-                group[0].lane,
-                Endpoint::Challenge,
-                launch_at,
-                launch_at,
-                group_has_targeted,
-                None,
-                group[0].resource_key.timeout_seconds,
-            );
-            let leader_admission = crate::runtime::read_adapter::build_admission(
-                &sample,
-                !self.ctx.stopping() && !self.ctx.reload_blocked,
-                false,
-                true,
-                pressure,
-                None,
-            );
-            match self
-                .ctx
-                .planner
-                .admit(sample.now_tick, leader_demand, leader_admission)
-            {
-                crate::decision::read_demand::Plan::Dispatch
-                | crate::decision::read_demand::Plan::Probe => {}
-                crate::decision::read_demand::Plan::DeferUntil(_)
-                | crate::decision::read_demand::Plan::Join => {
-                    for cand in &group {
-                        self.ctx.record_activity(
-                            cand.activity_kind(),
-                            crate::net::traffic::Counter::Deferred,
-                            1,
-                        );
-                        if let Some(op_id) = cand.prepared_op_id() {
-                            self.ctx.record_wait_transition(
-                                cand.lane,
-                                op_id,
-                                "prepared_awaiting_preflight_read",
-                            );
+            let use_breaker = self.ctx.controller && self.ctx.once.is_none();
+            if use_breaker {
+                let pressure = self
+                    .ctx
+                    .protocol
+                    .class_pressure_state(Endpoint::Challenge, sample.now_tick);
+                let leader_demand = crate::runtime::read_adapter::build_discovery_demand(
+                    &sample,
+                    group[0].lane,
+                    Endpoint::Challenge,
+                    launch_at,
+                    launch_at,
+                    group_has_targeted,
+                    None,
+                    group[0].resource_key.timeout_seconds,
+                );
+                let leader_admission = crate::runtime::read_adapter::build_admission(
+                    &sample,
+                    !self.ctx.stopping() && !self.ctx.reload_blocked,
+                    false,
+                    true,
+                    pressure,
+                    None,
+                );
+                match self
+                    .ctx
+                    .planner
+                    .admit(sample.now_tick, leader_demand, leader_admission)
+                {
+                    crate::decision::read_demand::Plan::Dispatch
+                    | crate::decision::read_demand::Plan::Probe => {}
+                    crate::decision::read_demand::Plan::DeferUntil(_)
+                    | crate::decision::read_demand::Plan::Join => {
+                        for cand in &group {
+                            self.ctx.record_deferred_transition(cand.activity_kind());
+                            if let Some(op_id) = cand.prepared_op_id() {
+                                self.ctx.record_wait_transition(
+                                    cand.lane,
+                                    op_id,
+                                    "prepared_awaiting_preflight_read",
+                                );
+                            }
                         }
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -2193,23 +2158,25 @@ impl HostAccess {
             };
             self.ctx.heartbeat()?;
 
-            // H4: Synchronously obtain generation-bound RouteLease BEFORE SQLite batch claim.
-            let Some(lease) = self.ctx.protocol.reserve_read_lease(Endpoint::Challenge) else {
-                for cand in &group {
-                    self.ctx.record_activity(
-                        cand.activity_kind(),
-                        crate::net::traffic::Counter::Deferred,
-                        1,
-                    );
-                    if let Some(op_id) = cand.prepared_op_id() {
-                        self.ctx.record_wait_transition(
-                            cand.lane,
-                            op_id,
-                            "prepared_awaiting_preflight_read",
-                        );
+            // H4: Synchronously obtain generation-bound RouteLease BEFORE SQLite batch claim;
+            // explicit `--once` runs bypass background breaker deferral (R1-12).
+            let lease = if use_breaker {
+                let Some(lease) = self.ctx.protocol.reserve_read_lease(Endpoint::Challenge) else {
+                    for cand in &group {
+                        self.ctx.record_deferred_transition(cand.activity_kind());
+                        if let Some(op_id) = cand.prepared_op_id() {
+                            self.ctx.record_wait_transition(
+                                cand.lane,
+                                op_id,
+                                "prepared_awaiting_preflight_read",
+                            );
+                        }
                     }
-                }
-                continue;
+                    continue;
+                };
+                Some(lease)
+            } else {
+                None
             };
 
             let batch_inputs: Vec<crate::store::ChallengeBatchCandidate<'_>> = group
@@ -2306,15 +2273,21 @@ impl HostAccess {
             let flight_id = self.ctx.next_physical_challenge_id;
             self.ctx.next_physical_challenge_id =
                 self.ctx.next_physical_challenge_id.saturating_add(1);
+            for cand in &group {
+                if admitted.iter().any(|a| a.lane == cand.lane) {
+                    self.ctx.clear_deferred_transition(cand.activity_kind());
+                }
+            }
+            let launch_order = self.ctx.next_causal_seq();
             let task = tokio::spawn(async move {
                 let result = protocol
-                    .get_with_lease(
+                    .get_with_slot(
                         Endpoint::Challenge,
                         None,
                         deadline,
                         physical_meta,
-                        header_slot,
-                        fence_token,
+                        Some(header_slot),
+                        Some(fence_token),
                         flight_activity,
                         lease,
                     )
@@ -2388,7 +2361,7 @@ impl HostAccess {
             self.ctx.physical_challenges.push(PhysicalChallengeFlight {
                 id: flight_id,
                 authority_epoch: self.ctx.authority_epoch,
-                started_at: launch_at,
+                launch_order,
                 subscribers,
                 task,
                 completion,
@@ -2431,24 +2404,163 @@ impl HostAccess {
                 .is_none_or(|last| last.elapsed() >= TABLE_PRUNE_INTERVAL)
         {
             self.ctx.store.prune_retained_observation_tables(now())?;
+            self.ctx.store.shrink_memory();
             self.ctx.last_table_prune_at = Some(Instant::now());
         }
-        // Sample clock drift before Pass 1 and apply any pending causal wakes so valid
-        // accelerations pull ordinary local schedule earlier before discovery eligibility checks.
+        // Sample clock drift before Pass 1 (sticky across intermediate samples, R1-05) and apply
+        // any pending causal wakes so valid accelerations pull ordinary schedule earlier.
         let pre_sample = self.ctx.planner.sample_clock();
-        if pre_sample.drift_detected {
+        if self.ctx.planner.take_clock_drift() {
             self.ctx.historical_receipts.clear();
             self.ctx.clear_runtime_schedule_overlays();
         }
         self.apply_pending_causal_wakes()?;
+
+        // Two-pool scarce-probe arbitration (R1-03 / R1-06): when the aggregate breaker is
+        // Open and ready for a single recovery probe, arbitrate foreground vs recovery pools
+        // BEFORE Pass 1 so foreground cannot unconditionally starve overdue recovery.
+        let mut probe_priority_lane: Option<LaneId> = None;
+        if self.ctx.controller
+            && self.ctx.once.is_none()
+            && !pre_sample.at_max_tick()
+            && self.ctx.protocol.aggregate_probe_needed()
+        {
+            let now_s = now();
+            let blocked_mask = self.ctx.protocol.blocked_classes_mask();
+            let mut fg_offers = [None; LaneId::COUNT];
+            let mut rec_offers = [None; LaneId::COUNT];
+            let id_needed = self.ctx.identity.is_none()
+                && !self.ctx.permit_current()?
+                && (self.ctx.challenge_auth_denied
+                    || self.ctx.store.identity_refresh_needed()?
+                    || !self.ctx.identity_nonblocking);
+            let id_due_s = if id_needed {
+                self.ctx
+                    .store
+                    .request_not_before(&self.ctx.config, Endpoint::Identity, None)?
+                    .max(self.ctx.store.read_backoff(&ReadKey::Identity)?.next_at)
+            } else {
+                i64::MAX
+            };
+            for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
+                let group = crate::runtime::read_adapter::lane_group(lane);
+                if self.ctx.config.mode(lane) != Mode::Off
+                    && !self.ctx.store.lane_control(lane)?.paused
+                {
+                    let mut mask = 0u8;
+                    let mut src_due = [i64::MAX; 3];
+                    if id_needed && id_due_s <= now_s {
+                        mask |= 1u8 << crate::runtime::read_adapter::SOURCE_IDENTITY;
+                        src_due[usize::from(crate::runtime::read_adapter::SOURCE_IDENTITY)] =
+                            id_due_s;
+                    }
+                    let has_prep = self.ctx.store.preparation(lane)?.is_some();
+                    let disc_key = HostContext::discovery_key(lane);
+                    let disc_backoff = self.ctx.store.read_backoff(&disc_key)?;
+                    let disc_due =
+                        self.ctx
+                            .store
+                            .discovery_next_at(&self.ctx.config, lane, &disc_backoff)?;
+                    if has_prep && disc_due <= now_s {
+                        mask |= 1u8 << crate::runtime::read_adapter::SOURCE_TARGET;
+                        src_due[usize::from(crate::runtime::read_adapter::SOURCE_TARGET)] =
+                            disc_due;
+                    }
+                    if disc_due <= now_s {
+                        mask |= 1u8 << crate::runtime::read_adapter::SOURCE_ORDINARY;
+                        src_due[usize::from(crate::runtime::read_adapter::SOURCE_ORDINARY)] =
+                            disc_due;
+                    }
+                    if let Some(src) = self.ctx.planner.oldest_foreground_source(group, mask) {
+                        let due_s = src_due[usize::from(src)];
+                        let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);
+                        let latest_start_ms =
+                            if src == crate::runtime::read_adapter::SOURCE_ORDINARY {
+                                pre_sample.unix_s_to_tick(due_s).saturating_add(
+                                    self.ctx
+                                        .config
+                                        .schedule(lane)
+                                        .poll_seconds
+                                        .saturating_mul(1_000),
+                                )
+                            } else {
+                                pre_sample.now_tick
+                            };
+                        fg_offers[idx] = Some(crate::runtime::read_planner::GroupOffer {
+                            due_ms,
+                            latest_start_ms,
+                            source: src,
+                        });
+                    }
+                }
+                if self.ctx.recovery[idx].reads.len() < 2
+                    && let Some((due_s, is_blocking)) =
+                        self.ctx
+                            .store
+                            .recovery_head_offer(lane, now_s, blocked_mask)?
+                {
+                    let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);
+                    let latest_start_ms = if is_blocking {
+                        pre_sample.now_tick
+                    } else {
+                        pre_sample.unix_s_to_tick(due_s).saturating_add(
+                            self.ctx
+                                .config
+                                .schedule(lane)
+                                .poll_seconds
+                                .saturating_mul(1_000),
+                        )
+                    };
+                    rec_offers[idx] = Some(crate::runtime::read_planner::GroupOffer {
+                        due_ms,
+                        latest_start_ms,
+                        source: 0,
+                    });
+                }
+            }
+            if let Some(arb) =
+                self.ctx
+                    .planner
+                    .choose_probe(pre_sample.now_tick, &fg_offers, &rec_offers)
+            {
+                let win_lane = LaneId::ALL[usize::from(arb.choice.winner)];
+                if arb.is_recovery {
+                    self.ctx.reconciliation_pass = Default::default();
+                    let claimed = self.ctx.poll_reconciliation(win_lane, 1, false)?;
+                    self.ctx.planner.commit_probe_choice(arb, claimed > 0);
+                } else {
+                    probe_priority_lane = Some(win_lane);
+                    let before_fg = usize::from(self.ctx.identity.is_some())
+                        + self.ctx.physical_challenges.len()
+                        + usize::from(self.lanes.judge.has_read());
+                    if arb.source == crate::runtime::read_adapter::SOURCE_IDENTITY {
+                        self.ctx.start_identity(win_lane)?;
+                    } else {
+                        self.ctx.staged_challenges.clear();
+                        self.lanes.advance_lane(win_lane, &mut self.ctx)?;
+                        self.flush_staged_ordinary_challenge()?;
+                    }
+                    let after_fg = usize::from(self.ctx.identity.is_some())
+                        + self.ctx.physical_challenges.len()
+                        + usize::from(self.lanes.judge.has_read());
+                    self.ctx
+                        .planner
+                        .commit_probe_choice(arb, after_fg > before_fg);
+                }
+            }
+        }
+
         // Pass 1: foreground discovery, preflight & model scheduling across all lanes
         // completes before background reconciliation opens a shared pass stamp, preventing
         // cross-lane foreground writes from invalidating historical decay/retirement checks.
         self.ctx.reconciliation_pass = Default::default();
         self.ctx.staged_challenges.clear();
-        self.lanes
-            .iter_mut()
-            .try_for_each(|mut lane| lane.advance(&mut self.ctx))?;
+        for lane in LaneId::ALL {
+            if probe_priority_lane == Some(lane) {
+                continue;
+            }
+            self.lanes.advance_lane(lane, &mut self.ctx)?;
+        }
         self.flush_staged_ordinary_challenge()?;
         self.ctx.reconciliation_pass = Default::default();
         let aimd_limit = usize::from(self.ctx.protocol.effective_aimd_limit());
@@ -2458,25 +2570,70 @@ impl HostAccess {
             || self.lanes.answer.has_read()
             || self.lanes.mine.has_read()
             || self.lanes.judge.has_read();
-        let recovery_cap = aimd_limit.saturating_sub(usize::from(foreground_needs_slot));
+        let background_cap = aimd_limit.saturating_sub(usize::from(foreground_needs_slot));
+        // Section 4.2(6) / R1-01: blocking current recovery retains 1 reserved slot outside
+        // `background_cap` when otherwise saturated (including `aimd_limit == 1`), still within
+        // each lane's existing 2-flight bound.
+        let blocking_cap = background_cap.saturating_add(1);
         let mut active_recovery: usize = self.ctx.recovery.iter().map(|r| r.reads.len()).sum();
         let sample = self.ctx.planner.sample_clock();
-        if sample.drift_detected {
+        if self.ctx.planner.take_clock_drift() {
             self.ctx.historical_receipts.clear();
             self.ctx.clear_runtime_schedule_overlays();
+        }
+        let now_s = now();
+        let blocked_mask = self.ctx.protocol.blocked_classes_mask();
+        let mut head_offers: [Option<(i64, bool)>; LaneId::COUNT] = [None; LaneId::COUNT];
+        for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
+            if self.ctx.recovery[idx].reads.len() >= 2 {
+                continue;
+            }
+            if let Some(plan) = self.ctx.once.as_ref() {
+                if !plan.lane(lane).recovery.is_empty() {
+                    head_offers[idx] = Some((now_s, true));
+                }
+            } else {
+                head_offers[idx] = self
+                    .ctx
+                    .store
+                    .recovery_head_offer(lane, now_s, blocked_mask)?;
+            }
         }
         let mut remaining = [true; LaneId::COUNT];
         let mut result: Result<()> = Ok(());
         for _ in 0..LaneId::COUNT {
-            if active_recovery >= recovery_cap {
+            let effective_cap = if self.ctx.once.is_some() {
+                usize::MAX
+            } else {
+                blocking_cap
+            };
+            if active_recovery >= effective_cap {
                 break;
             }
+            let blocking_only = self.ctx.once.is_none() && active_recovery >= background_cap;
             let mut offers = [None; LaneId::COUNT];
             for (idx, &active) in remaining.iter().enumerate() {
-                if active && self.ctx.recovery[idx].reads.len() < 2 {
+                if active
+                    && self.ctx.recovery[idx].reads.len() < 2
+                    && let Some((due_s, is_blocking)) = head_offers[idx]
+                    && (!blocking_only || is_blocking)
+                {
+                    let lane = LaneId::ALL[idx];
+                    let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);
+                    let latest_start_ms = if is_blocking {
+                        sample.now_tick
+                    } else {
+                        sample.unix_s_to_tick(due_s).saturating_add(
+                            self.ctx
+                                .config
+                                .schedule(lane)
+                                .poll_seconds
+                                .saturating_mul(1_000),
+                        )
+                    };
                     offers[idx] = Some(crate::runtime::read_planner::GroupOffer {
-                        due_ms: sample.now_tick,
-                        latest_start_ms: sample.now_tick,
+                        due_ms,
+                        latest_start_ms,
                         source: 0,
                     });
                 }
@@ -2491,8 +2648,14 @@ impl HostAccess {
             let idx = choice.winner as usize;
             remaining[idx] = false;
             let lane = LaneId::ALL[idx];
-            let budget = recovery_cap.saturating_sub(active_recovery);
-            match self.ctx.poll_reconciliation(lane, budget) {
+            let budget = if self.ctx.once.is_some() {
+                2
+            } else if blocking_only {
+                1
+            } else {
+                background_cap.saturating_sub(active_recovery)
+            };
+            match self.ctx.poll_reconciliation(lane, budget, blocking_only) {
                 Ok(claimed) => {
                     active_recovery = active_recovery.saturating_add(claimed);
                     self.ctx.planner.commit_recovery_choice(
@@ -2619,24 +2782,18 @@ impl HostAccess {
                     None
                 };
                 let hb_schedule = self.ctx.build_read_schedule_snapshot(now());
-                let had_schedule = self
-                    .ctx
-                    .last_read_schedule_json
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty());
-                let schedule_update = if hb_schedule.is_some() || had_schedule {
-                    Some(hb_schedule.as_ref())
-                } else {
-                    None
-                };
+                let hb_schedule_key = self.ctx.read_schedule_semantic_key(hb_schedule.as_ref())?;
+                let schedule_changed =
+                    self.ctx.last_read_schedule_json.as_deref() != Some(hb_schedule_key.as_str());
+                let schedule_update = schedule_changed.then_some(hb_schedule.as_ref());
                 self.ctx.store.heartbeat_with_diagnostics(
                     updated_delivery.as_ref(),
                     updated_windows.as_ref(),
                     updated_activity.as_ref(),
                     schedule_update,
                 )?;
-                if hb_schedule.is_none() && had_schedule {
-                    self.ctx.last_read_schedule_json = Some(String::new());
+                if schedule_changed {
+                    self.ctx.last_read_schedule_json = Some(hb_schedule_key);
                 }
                 if updated_delivery.is_some() {
                     self.ctx.last_delivery_telemetry_revision = Some(current_rev);
@@ -2680,6 +2837,11 @@ impl HostAccess {
                 activity.as_ref(),
                 read_schedule.as_ref(),
             )?;
+            self.ctx.last_read_schedule_json = Some(
+                self.ctx
+                    .read_schedule_semantic_key(read_schedule.as_ref())?,
+            );
+            self.ctx.store.shrink_memory();
             self.ctx.last_runtime_state = Some((key, now_instant));
             self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
             self.ctx.last_window_telemetry_revision = Some((
