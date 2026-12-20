@@ -22,6 +22,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use super::*;
 #[path = "answerloop.rs"]
 mod answerloop;
+#[path = "challenge_batch.rs"]
+mod challenge_batch;
 #[path = "coordinator.rs"]
 mod coordinator;
 #[path = "driver.rs"]
@@ -32,6 +34,8 @@ mod io;
 mod model;
 #[path = "ports.rs"]
 mod ports;
+#[path = "scheduling.rs"]
+mod scheduling;
 pub(super) use answerloop::{AnswerLoopSlot, PendingLoopKey};
 pub(super) use coordinator::ReadyEffect;
 use coordinator::{EffectInFlight, IdentityPermit, IdentityRead};

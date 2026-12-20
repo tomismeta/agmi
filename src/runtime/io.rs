@@ -2,6 +2,15 @@ use super::*;
 use crate::protocol::{BOUND_JOB_EXPIRY_CONFLICT, ReadFailure};
 use crate::store::{LaneObservation, LaneObservationStamp, ReconciliationReadCompletion};
 
+struct PreparedReadLaunch {
+    deadline: ReadDeadline,
+    control: Control,
+    lane_stamp: Option<AdmissionStampSnapshot>,
+    meta: RequestMeta,
+    sequence: u64,
+    activity_kind: crate::protocol::ActivityKind,
+}
+
 pub(in crate::runtime) struct ReadFlight {
     pub(in crate::runtime) key: ReadKey,
     pub(in crate::runtime) control: Control,
@@ -262,21 +271,7 @@ impl Recovery {
                     Some(&mut sel_meta),
                 )?
             };
-            for (op_id, due_at) in sel_meta.delayed_historical {
-                runtime
-                    .historical_receipts
-                    .set_verified_due_at(op_id, Some(due_at));
-            }
-            if !sel_meta.promoted_ops.is_empty() {
-                for op_id in sel_meta.promoted_ops {
-                    runtime.historical_receipts.invalidate_operation(op_id);
-                }
-                runtime
-                    .planner
-                    .ephemeral_traversal_mut(group, blocked_mask, pressure_gen)
-                    .reset();
-                runtime.wake.notify_one();
-            }
+            runtime.apply_reconciliation_meta(group, blocked_mask, pressure_gen, sel_meta);
             planned
                 .into_iter()
                 .map(|(op, service, is_blocking)| (op, Some((service, is_blocking))))
@@ -363,13 +358,12 @@ impl Recovery {
                         continue;
                     }
                 }
-                // H4: Synchronously reserve route/breaker lease BEFORE SQLite claim.
                 let Some(lease) = runtime.protocol.reserve_read_lease(endpoint) else {
                     runtime.record_deferred_transition(activity_kind);
                     continue;
                 };
-                let meta = runtime.meta(Some(kind), Some(&key), None, None)?;
-                let sequence = runtime.sequence;
+                let prepared = runtime.prepare_read_launch(kind, &key, activity_kind)?;
+                let sequence = prepared.sequence;
                 let mut witness_promoted = false;
                 if !runtime.store.reconciliation_read_claimed_with_history(
                     &runtime.config,
@@ -402,7 +396,6 @@ impl Recovery {
                         true,
                     );
                 }
-                // Advance ephemeral partial-class cursor past a claimed fair/missing op.
                 let blocked_mask = runtime.protocol.blocked_classes_mask();
                 let pressure_gen = runtime.protocol.pressure_generation();
                 let group = crate::runtime::read_adapter::lane_group(kind);
@@ -428,16 +421,14 @@ impl Recovery {
                     }
                     _ => {}
                 }
-                Some(runtime.launch_reserved_read(
-                    kind,
+                Some(runtime.spawn_reserved_read(
+                    prepared,
                     key.clone(),
                     endpoint,
                     Some(resource),
                     None,
-                    (meta, sequence),
-                    activity_kind,
                     Some(lease),
-                )?)
+                ))
             } else {
                 runtime.launch_read(kind, key.clone(), endpoint, Some(resource), None)?
             };
@@ -560,8 +551,6 @@ impl HostContext {
         {
             return Ok(None);
         }
-        // H4: Reserve synchronous route/breaker lease BEFORE any SQLite claim in continuous
-        // controller mode; manual CLI and explicit `--once` reads bypass background breaker deferral (R1-12).
         let lease = if self.controller && self.once.is_none() {
             let Some(lease) = self.protocol.reserve_read_lease(endpoint) else {
                 self.record_deferred_transition(activity_kind);
@@ -571,8 +560,8 @@ impl HostContext {
         } else {
             None
         };
-        let meta = self.meta(Some(kind), Some(&key), None, None)?;
-        let sequence = self.sequence;
+        let prepared = self.prepare_read_launch(kind, &key, activity_kind)?;
+        let sequence = prepared.sequence;
         let started = if !self.controller && matches!(key, ReadKey::Operation { .. }) {
             self.store.manual_recovery_read_started(
                 &self.config,
@@ -597,20 +586,11 @@ impl HostContext {
             return Ok(None);
         }
         if let ReadKey::Operation { operation_id, .. } = &key {
-            // Manual recovery and `once` batch touches clear any runtime elective witness.
             self.historical_receipts.invalidate_operation(*operation_id);
         }
-        self.launch_reserved_read(
-            kind,
-            key,
-            endpoint,
-            resource,
-            offset,
-            (meta, sequence),
-            activity_kind,
-            lease,
-        )
-        .map(Some)
+        Ok(Some(self.spawn_reserved_read(
+            prepared, key, endpoint, resource, offset, lease,
+        )))
     }
 
     fn infer_activity_kind(
@@ -641,34 +621,57 @@ impl HostContext {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn launch_reserved_read(
+    fn prepare_read_launch(
         &mut self,
         kind: LaneId,
-        key: ReadKey,
-        endpoint: Endpoint,
-        resource: Option<&str>,
-        offset: Option<u64>,
-        (meta, sequence): (RequestMeta, u64),
+        key: &ReadKey,
         activity_kind: crate::protocol::ActivityKind,
-        lease: Option<crate::net::origins::RouteLease>,
-    ) -> Result<ReadFlight> {
-        let deadline = ReadDeadline::seconds(if key == ReadKey::Identity {
+    ) -> Result<PreparedReadLaunch> {
+        let deadline = ReadDeadline::seconds(if *key == ReadKey::Identity {
             self.config.identity.read_http_seconds
         } else {
             self.config.timeouts(kind).read_http_seconds
         })?;
-        let protocol = Arc::clone(&self.protocol);
-        let resource = resource.map(str::to_owned);
-        let wake = Arc::clone(&self.wake);
-        let (sender, completion) = oneshot::channel();
         let control = self.store.control()?;
-        let lane_stamp = if key == ReadKey::Identity || matches!(key, ReadKey::Operation { .. }) {
+        let lane_stamp = if *key == ReadKey::Identity || matches!(key, ReadKey::Operation { .. }) {
             None
         } else {
             Some(self.admission_stamp(kind)?)
         };
+        let meta = self.meta(Some(kind), Some(key), None, None)?;
+        let sequence = self.sequence;
         self.heartbeat()?;
+        Ok(PreparedReadLaunch {
+            deadline,
+            control,
+            lane_stamp,
+            meta,
+            sequence,
+            activity_kind,
+        })
+    }
+
+    fn spawn_reserved_read(
+        &mut self,
+        prepared: PreparedReadLaunch,
+        key: ReadKey,
+        endpoint: Endpoint,
+        resource: Option<&str>,
+        offset: Option<u64>,
+        lease: Option<crate::net::origins::RouteLease>,
+    ) -> ReadFlight {
+        let PreparedReadLaunch {
+            deadline,
+            control,
+            lane_stamp,
+            meta,
+            sequence,
+            activity_kind,
+        } = prepared;
+        let protocol = Arc::clone(&self.protocol);
+        let resource = resource.map(str::to_owned);
+        let wake = Arc::clone(&self.wake);
+        let (sender, completion) = oneshot::channel();
         let activity_generation = self.traffic_generation();
         self.clear_deferred_transition(activity_kind);
         self.record_activity_for_gen(
@@ -678,8 +681,6 @@ impl HostContext {
             1,
         );
         let flight_activity = self.flight_activity(activity_kind);
-        // F3: Capture retry-admission token synchronously after the SQLite admission check
-        // and BEFORE handing off to the spawned async task.
         let fence_token = protocol.capture_fence_token();
         let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
         let header_slot = header_restrictions.clone();
@@ -718,7 +719,7 @@ impl HostContext {
             let _ = sender.send((Instant::now(), result));
             wake.notify_one();
         });
-        Ok(ReadFlight {
+        ReadFlight {
             key,
             control,
             authority_epoch: self.authority_epoch,
@@ -734,7 +735,7 @@ impl HostContext {
             header_restrictions,
             activity_kind,
             activity_generation,
-        })
+        }
     }
 
     /// Persist restriction evidence from a completed assembled response and clear any redundant

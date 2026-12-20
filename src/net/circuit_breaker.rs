@@ -191,6 +191,18 @@ impl CircuitBreakerSet {
         None
     }
 
+    fn min_open_origin_remaining_ms(&self, now_tick: Tick) -> u64 {
+        (0..self.origin_count)
+            .filter_map(|i| {
+                let o = self.origins[i];
+                (o.state == State::Open && o.owner.is_none())
+                    .then(|| o.until.saturating_sub(now_tick))
+            })
+            .min()
+            .unwrap_or(0)
+            .min(MAX_OPEN_SECONDS * 1_000)
+    }
+
     /// Single atomic probe acquirer shared across aggregate, class, isolated-primary recovery,
     /// and all-origins-open cases (A6). Does NOT bump `pressure_generation` on pre-send probe
     /// claim so an unsent SQLite-ineligible probe rollback (`sent == false`) cannot churn
@@ -632,6 +644,16 @@ impl CircuitBreakerSet {
             && self.tick_at(now) >= self.aggregate.until
     }
 
+    #[cfg(test)]
+    pub fn open_aggregate_probe_ready_for_test(&mut self, now: Instant) {
+        let tick = self.tick_at(now);
+        self.aggregate.state = State::Open;
+        self.aggregate.owner = None;
+        self.aggregate.strikes = 2;
+        self.aggregate.until = tick;
+        self.pressure_generation = self.pressure_generation.saturating_add(1);
+    }
+
     /// Pre-selection blocked-class mask for SQLite reconciliation (H1 + H3).
     /// Bit `7` = aggregate unavailable; bits `0..=5` = endpoint class unavailable.
     pub fn blocked_classes_mask(&self, now: Instant) -> u8 {
@@ -699,19 +721,8 @@ impl CircuitBreakerSet {
                     probe_free = false;
                     max_rem_ms = max_rem_ms.max(agg.until.saturating_sub(now_tick));
                 } else if self.next_aggregate_probe_origin(now_tick).is_none() {
-                    // Section 5: if all authorized origins have origin.until > aggregate.until,
-                    // defer to min(origin.until) (<= now + 90s).
                     probe_free = false;
-                    let min_origin_rem = (0..self.origin_count)
-                        .filter_map(|i| {
-                            let o = self.origins[i];
-                            (o.state == State::Open && o.owner.is_none())
-                                .then(|| o.until.saturating_sub(now_tick))
-                        })
-                        .min()
-                        .unwrap_or(0)
-                        .min(MAX_OPEN_SECONDS * 1_000);
-                    max_rem_ms = max_rem_ms.max(min_origin_rem);
+                    max_rem_ms = max_rem_ms.max(self.min_open_origin_remaining_ms(now_tick));
                 }
             }
             State::Closed | State::Suspect => {}
@@ -744,16 +755,7 @@ impl CircuitBreakerSet {
                     (0..self.origin_count).any(|i| self.origin_eligible_for_probe(i, now_tick));
                 if !any_probeable {
                     probe_free = false;
-                    let min_origin_rem = (0..self.origin_count)
-                        .filter_map(|i| {
-                            let o = self.origins[i];
-                            (o.state == State::Open && o.owner.is_none())
-                                .then(|| o.until.saturating_sub(now_tick))
-                        })
-                        .min()
-                        .unwrap_or(0)
-                        .min(MAX_OPEN_SECONDS * 1_000);
-                    max_rem_ms = max_rem_ms.max(min_origin_rem);
+                    max_rem_ms = max_rem_ms.max(self.min_open_origin_remaining_ms(now_tick));
                 }
             }
         }

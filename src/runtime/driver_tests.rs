@@ -3709,3 +3709,147 @@ async fn adapter_refinement_traversal_blocking_cache_and_targets() {
     rt.shutdown().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn idle_identity_does_not_preempt_scarce_aggregate_probe_before_pass0() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let me_hits = Arc::new(AtomicUsize::new(0));
+    let job_hits = Arc::new(AtomicUsize::new(0));
+    let me_srv = Arc::clone(&me_hits);
+    let job_srv = Arc::clone(&job_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let me_srv = Arc::clone(&me_srv);
+            let job_srv = Arc::clone(&job_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path.contains("/api/hosted/me") {
+                    me_srv.fetch_add(1, Ordering::Relaxed);
+                    format!(
+                        "{{\"address\":\"poa1{}\",\"registered\":true}}",
+                        "1".repeat(32)
+                    )
+                } else if path.contains("/api/job/job-probe") {
+                    job_srv.fetch_add(1, Ordering::Relaxed);
+                    "{\"state\":\"queued\"}".to_string()
+                } else {
+                    "{\"epoch\":500,\"words\":[\"alpha\"],\"min_chars\":1,\"max_chars\":100,\"answered\":true}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{addr}");
+    cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.answer.schedule.poll_seconds = 300;
+    let (_tmp, mut rt, _stop) = fixture_with(cfg);
+    let t0 = now();
+    let ctrl_gen = rt.ctx.store.control().unwrap().generation;
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor)
+         VALUES ('answer', ?1, 0), ('reconciliation:answer', ?2, 0), ('reconciliation:fair:answer', ?1, 0), ('reconciliation:missing:answer', ?1, 0)",
+        rusqlite::params![t0 + 600, t0 - 120],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (700, 'answer', '500:probe', 'job-probe', NULL, 'queued', '{\"solver\":{\"epoch\":500,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+        rusqlite::params![t0 - 120, ctrl_gen],
+    )
+    .unwrap();
+    drop(db);
+
+    rt.ctx.identity_nonblocking = true;
+    rt.ctx.challenge_auth_denied = true;
+    rt.ctx
+        .protocol
+        .origin_router()
+        .open_aggregate_probe_ready_for_test();
+    assert!(rt.ctx.protocol.aggregate_probe_needed());
+
+    rt.plan().unwrap();
+    assert!(
+        rt.ctx.identity.is_some(),
+        "first alternating aggregate probe gives foreground identity its fair turn via Pass 0"
+    );
+    let wait_id = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.ctx.identity.is_some() && tokio::time::Instant::now() < wait_id {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(me_hits.load(Ordering::Relaxed), 1);
+
+    rt.ctx.permit = None;
+    rt.ctx.challenge_auth_denied = true;
+    rt.ctx
+        .protocol
+        .origin_router()
+        .open_aggregate_probe_ready_for_test();
+    assert!(rt.ctx.protocol.aggregate_probe_needed());
+
+    rt.plan().unwrap();
+    assert!(
+        rt.ctx.identity.is_none(),
+        "idle identity must not steal the scarce aggregate HalfOpen probe ahead of Pass 0 overdue recovery"
+    );
+    assert_eq!(
+        rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
+            .reads
+            .len(),
+        1,
+        "overdue recovery must receive the alternating scarce aggregate HalfOpen probe via Pass 0 arbitration"
+    );
+    let wait_probe = tokio::time::Instant::now() + Duration::from_secs(3);
+    while job_hits.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < wait_probe {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(job_hits.load(Ordering::Relaxed) >= 1);
+    assert_eq!(me_hits.load(Ordering::Relaxed), 1);
+
+    let wait_done = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
+        .reads
+        .is_empty()
+        && tokio::time::Instant::now() < wait_done
+    {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!rt.ctx.protocol.aggregate_probe_needed());
+
+    rt.plan().unwrap();
+    assert!(
+        rt.ctx.identity.is_some(),
+        "normal idle identity refresh must still run once aggregate probe pressure clears"
+    );
+
+    rt.shutdown().await.unwrap();
+    server.abort();
+}

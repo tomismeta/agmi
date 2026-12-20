@@ -70,7 +70,7 @@ mod reads;
 mod schema;
 pub(crate) mod state;
 pub(crate) use reads::{
-    ChallengeBatchCandidate, DiscoverySource, HistoricalReceiptTimestamps,
+    AdmittedChallenge, ChallengeBatchCandidate, DiscoverySource, HistoricalReceiptTimestamps,
     HistoricalReceiptWitnessKey, HistoricalReceiptWitnessRing, LaneObservation,
     LaneObservationStamp, READ_SCHEDULE_SCHEMA, ReadKey, ReadScheduleLane, ReadScheduleSnapshot,
     ReconciliationPass, ReconciliationReadCompletion, ReconciliationSelectionMeta,

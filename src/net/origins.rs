@@ -1363,6 +1363,17 @@ impl OriginRouter {
         }
     }
 
+    #[cfg(test)]
+    pub fn open_aggregate_probe_ready_for_test(&self) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.router_token == self.router_token
+        {
+            guard
+                .breakers
+                .open_aggregate_probe_ready_for_test(Instant::now());
+        }
+    }
+
     /// Read-only mask of currently blocked (non-probe-eligible open) endpoint classes.
     /// Fails open (`0`) on poisoned mutex.
     pub fn blocked_classes_mask(&self) -> u8 {
