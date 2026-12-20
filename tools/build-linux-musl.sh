@@ -73,7 +73,8 @@ EOF
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ZIG_LIB_DIR
 export RUSTFLAGS='-C force-unwind-tables=no'
-export CFLAGS_x86_64_unknown_linux_musl='-fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections'
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+export CFLAGS_x86_64_unknown_linux_musl='-Oz -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections'
 export LIBSQLITE3_FLAGS='-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX'
 export RUSTUP_TOOLCHAIN=$rust RUSTC="$sysroot/bin/rustc"
 export PATH="$sysroot/bin:$PATH"
