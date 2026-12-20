@@ -2,6 +2,24 @@ use super::host::HostContext;
 use super::*;
 use super::{answer::AnswerLane, judge::JudgeLane, mine::MineLane};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LaneProbeBid {
+    pub(super) target: bool,
+    pub(super) ordinary_immediate: bool,
+    pub(super) ordinary_head: bool,
+}
+impl LaneProbeBid {
+    pub(super) const NONE: Self = Self {
+        target: false,
+        ordinary_immediate: false,
+        ordinary_head: false,
+    };
+    pub(super) const TARGET: Self = Self {
+        target: true,
+        ordinary_immediate: false,
+        ordinary_head: false,
+    };
+}
 #[derive(Default)]
 pub(super) struct NativeLanes {
     pub(super) answer: AnswerLane,
@@ -46,16 +64,16 @@ impl NativeLanes {
         }
     }
 
-    pub(super) fn has_launchable_target(
+    pub(super) fn probe_bid(
         &self,
         id: LaneId,
         host: &HostContext,
         blocked_mask: u8,
-    ) -> Result<bool> {
+    ) -> Result<LaneProbeBid> {
         match id {
-            LaneId::Answer => self.answer.has_launchable_target(host, blocked_mask),
-            LaneId::Judge => self.judge.has_launchable_target(host, blocked_mask),
-            LaneId::Mine => self.mine.has_launchable_target(host, blocked_mask),
+            LaneId::Answer => self.answer.probe_bid(host, blocked_mask),
+            LaneId::Judge => self.judge.probe_bid(host, blocked_mask),
+            LaneId::Mine => self.mine.probe_bid(host, blocked_mask),
         }
     }
 

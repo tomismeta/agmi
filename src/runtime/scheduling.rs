@@ -1283,10 +1283,9 @@ impl HostAccess {
         for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
             let group = crate::runtime::read_adapter::lane_group(lane);
             if self.ctx.config.mode(lane) != Mode::Off {
-                let lane_paused = self.ctx.store.lane_control(lane)?.paused;
                 let mut mask = 0u8;
                 let mut src_due = [i64::MAX; 3];
-                if !lane_paused
+                if self.ctx.active(lane)?
                     && id_needed
                     && id_due_s <= now_s
                     && self
@@ -1298,14 +1297,8 @@ impl HostAccess {
                 }
                 let disc_key = HostContext::discovery_key(lane);
                 let disc_backoff = self.ctx.store.read_backoff(&disc_key)?;
-                let disc_endpoint = match lane {
-                    LaneId::Answer | LaneId::Mine => Endpoint::Challenge,
-                    LaneId::Judge => Endpoint::Assignments,
-                };
-                if self
-                    .lanes
-                    .has_launchable_target(lane, &self.ctx, blocked_mask)?
-                {
+                let bid = self.lanes.probe_bid(lane, &self.ctx, blocked_mask)?;
+                if bid.target {
                     let target_due = self
                         .ctx
                         .store
@@ -1314,12 +1307,12 @@ impl HostAccess {
                     mask |= 1u8 << crate::runtime::read_adapter::SOURCE_TARGET;
                     src_due[usize::from(crate::runtime::read_adapter::SOURCE_TARGET)] = target_due;
                 }
-                if !lane_paused
-                    && !self.lanes.has_read(lane)
-                    && self.ctx.discovery_allowed(lane)?
-                    && self.ctx.endpoint_class_open(disc_endpoint, blocked_mask)
-                {
-                    let ord_due = self.ctx.ordinary_discovery_next_at(lane, &disc_backoff)?;
+                if bid.ordinary_immediate || bid.ordinary_head {
+                    let ord_due = if bid.ordinary_immediate {
+                        now_s
+                    } else {
+                        self.ctx.ordinary_discovery_next_at(lane, &disc_backoff)?
+                    };
                     mask |= 1u8 << crate::runtime::read_adapter::SOURCE_ORDINARY;
                     src_due[usize::from(crate::runtime::read_adapter::SOURCE_ORDINARY)] = ord_due;
                 }

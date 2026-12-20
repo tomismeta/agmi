@@ -66,29 +66,46 @@ impl AnswerLane {
             None => None,
         }
     }
-    pub(super) fn has_launchable_target(
+    pub(super) fn probe_bid(
         &self,
         host: &super::host::HostContext,
         blocked_mask: u8,
-    ) -> Result<bool> {
+    ) -> Result<super::registry::LaneProbeBid> {
         if self.read.is_some()
-            || host.discovery_backed_off(LaneId::Answer)?
-            || !host.active(LaneId::Answer)?
+            || host.stopping()
             || !host.endpoint_class_open(crate::endpoints::Endpoint::Challenge, blocked_mask)
         {
-            return Ok(false);
+            return Ok(super::registry::LaneProbeBid::NONE);
         }
-        if self.observed.is_none()
-            && let Some(pending) = self.model.pending_work()
-            && host.can_fresh(
-                LaneId::Answer,
-                pending.key.operation.operation_id,
-                super::host::FreshTarget::Pending,
-            )
+        let target = if !host.discovery_backed_off(LaneId::Answer)?
+            && host.active(LaneId::Answer)?
         {
-            return Ok(true);
-        }
-        Ok(self.ready.is_none() && host.prepared_target_ready(LaneId::Answer)?)
+            let observed_current = match self.observed.as_ref() {
+                Some(obs) => host.scoped_observation_current(LaneId::Answer, &obs.observation)?,
+                None => false,
+            };
+            let ready_current = match self.ready.as_ref() {
+                Some(ready) => host.scoped_ready_current(LaneId::Answer, ready)?,
+                None => false,
+            };
+            (!observed_current
+                && self.model.pending_work().is_some_and(|pending| {
+                    host.can_fresh(
+                        LaneId::Answer,
+                        pending.key.operation.operation_id,
+                        super::host::FreshTarget::Pending,
+                    )
+                }))
+                || (!ready_current && host.prepared_target_ready(LaneId::Answer)?)
+        } else {
+            false
+        };
+        let ordinary_head = !target && host.discovery_allowed(LaneId::Answer)?;
+        Ok(super::registry::LaneProbeBid {
+            target,
+            ordinary_immediate: false,
+            ordinary_head,
+        })
     }
     pub(super) fn ordinary_challenge_flight_id(&self) -> Option<u64> {
         match self.read.as_ref() {

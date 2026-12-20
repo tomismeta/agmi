@@ -153,6 +153,17 @@ struct TargetStep {
     terminal_paced: bool,
     action: crate::decision::reconciliation::JudgeAction,
 }
+struct PredictedTargetStep {
+    launchable: bool,
+    handled: bool,
+    drops_inventory: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrdinarySelectEffect {
+    None,
+    Select,
+    Hydrate,
+}
 
 #[derive(Default)]
 pub(super) struct JudgeLane {
@@ -260,38 +271,119 @@ impl JudgeLane {
         inv_open: bool,
         blocked_mask: u8,
         host: &super::host::HostContext,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<PredictedTargetStep> {
         use crate::decision::reconciliation::{JudgeAction, Page};
         match step.action {
             JudgeAction::Consume => {
-                if let Some(inv) = effective_inventory
+                let launchable = if let Some(inv) = effective_inventory
                     && let Some(target) = inv.target.as_ref()
-                    && Self::target_consume_would_hydrate(inv, target, host, blocked_mask)?
                 {
-                    return Ok((true, true));
-                }
-                Ok((false, true))
+                    Self::target_consume_would_hydrate(inv, target, host, blocked_mask)?
+                } else {
+                    false
+                };
+                Ok(PredictedTargetStep {
+                    launchable,
+                    handled: true,
+                    drops_inventory: !launchable,
+                })
             }
-            JudgeAction::ConfirmAbsent => Ok((false, true)),
-            JudgeAction::Pace => Ok((step.matched && step.more && step.current && inv_open, true)),
+            JudgeAction::ConfirmAbsent => Ok(PredictedTargetStep {
+                launchable: false,
+                handled: true,
+                drops_inventory: true,
+            }),
+            JudgeAction::Pace => {
+                let cont = step.matched && step.more && step.current;
+                Ok(PredictedTargetStep {
+                    launchable: cont && inv_open,
+                    handled: true,
+                    drops_inventory: !cont,
+                })
+            }
             JudgeAction::Refresh => {
                 if step.matched && step.more && step.current && step.page == Page::Partial {
-                    Ok((inv_open, true))
+                    Ok(PredictedTargetStep {
+                        launchable: inv_open,
+                        handled: true,
+                        drops_inventory: false,
+                    })
                 } else {
-                    Ok((inv_open, false))
+                    Ok(PredictedTargetStep {
+                        launchable: inv_open,
+                        handled: false,
+                        drops_inventory: false,
+                    })
                 }
             }
-            JudgeAction::Idle => Ok((false, false)),
+            JudgeAction::Idle => Ok(PredictedTargetStep {
+                launchable: false,
+                handled: false,
+                drops_inventory: step.matched && !step.current,
+            }),
         }
     }
-    pub(super) fn has_launchable_target(
+    fn predict_ordinary_select(
+        inv: &Inventory,
+        host: &super::host::HostContext,
+        blocked_mask: u8,
+    ) -> Result<OrdinarySelectEffect> {
+        let Some(rows) = inv.response.body["assignments"].as_array() else {
+            return Ok(OrdinarySelectEffect::None);
+        };
+        let mut ranked = Vec::new();
+        for (index, (id, row)) in inv.ids.iter().zip(rows).enumerate() {
+            if !host.scoped_observation_current(LaneId::Judge, &inv.source(index).observation)?
+                || inv.skipped_ungradable.contains(id)
+                || host.assignment_blocker(id)?.is_some()
+            {
+                continue;
+            }
+            ranked.push((
+                row["pending_meta"]["expires_at_epoch"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX),
+                id,
+            ));
+        }
+        ranked.sort_unstable();
+        let hydration_open =
+            host.endpoint_class_open(crate::endpoints::Endpoint::ExplorerTx, blocked_mask);
+        for (_, id) in ranked {
+            match assignment_needs_hydration(&inv.response, id) {
+                Ok(true) => {
+                    if hydration_open
+                        && host.read_preflight_open(
+                            &crate::store::ReadKey::Assignment {
+                                assignment_id: id.to_owned(),
+                            },
+                            crate::endpoints::Endpoint::ExplorerTx,
+                            Some(id),
+                        )?
+                    {
+                        return Ok(OrdinarySelectEffect::Hydrate);
+                    }
+                }
+                Ok(false) => {
+                    if parse_selected_assignment(&inv.response, id, None)
+                        .is_ok_and(|assignment| !assignment.words.is_empty())
+                    {
+                        return Ok(OrdinarySelectEffect::Select);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(OrdinarySelectEffect::None)
+    }
+    pub(super) fn probe_bid(
         &self,
         host: &super::host::HostContext,
         blocked_mask: u8,
-    ) -> Result<bool> {
-        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget};
+    ) -> Result<super::registry::LaneProbeBid> {
+        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget, judge};
         if self.read.is_some() || host.stopping() {
-            return Ok(false);
+            return Ok(super::registry::LaneProbeBid::NONE);
         }
         let effective_ready = match self.ready.as_ref() {
             Some(ready) if host.scoped_ready_current(LaneId::Judge, ready)? => Some(ready),
@@ -309,12 +401,12 @@ impl JudgeLane {
         } else {
             None
         };
-        let effective_inventory = if inv_current {
+        let mut inv_kept = if inv_current {
             self.inventory.as_ref()
         } else {
             None
         };
-        let effective_selected = if inv_current {
+        let mut effective_selected = if inv_current {
             self.selected.as_ref()
         } else {
             None
@@ -322,20 +414,25 @@ impl JudgeLane {
         let active = host.active(LaneId::Judge)?;
         let inv_open = !host.discovery_backed_off(LaneId::Judge)?
             && host.endpoint_class_open(crate::endpoints::Endpoint::Assignments, blocked_mask);
+        let mut model_occupied = self.model.occupied();
         let pending_cleared = if active
             && let Some(selected) = effective_selected
             && let Some(pending) = self.model.pending_work()
         {
-            matches!(
-                match_pending(
-                    &selected.assignment,
-                    pending,
-                    selected.observation.clone(),
-                    &host.config().lane_revision(LaneId::Judge)?,
-                    host.scoped_observation_current(LaneId::Judge, &selected.observation)?,
-                ),
-                PendingInputDecision::Unchanged(_) | PendingInputDecision::Retire(_)
-            )
+            match match_pending(
+                &selected.assignment,
+                pending,
+                selected.observation.clone(),
+                &host.config().lane_revision(LaneId::Judge)?,
+                host.scoped_observation_current(LaneId::Judge, &selected.observation)?,
+            ) {
+                PendingInputDecision::Unchanged(_) => {
+                    model_occupied = true;
+                    true
+                }
+                PendingInputDecision::Retire(_) => true,
+                PendingInputDecision::Wait(_) => false,
+            }
         } else {
             false
         };
@@ -357,23 +454,20 @@ impl JudgeLane {
                 let base_due = stale_paced_key != Some((op_id, fresh_kind))
                     && host.can_fresh(LaneId::Judge, op_id, fresh_kind);
                 let step = Self::eval_target_step(
-                    effective_inventory,
+                    inv_kept,
                     |t| matches!(t, Target::Pending(existing, _) if existing == &key),
                     KTarget::Pending,
                     base_due,
                     host,
                 )?;
-                let (launchable, handled) = Self::predict_target_step(
-                    step,
-                    effective_inventory,
-                    inv_open,
-                    blocked_mask,
-                    host,
-                )?;
-                if launchable {
-                    return Ok(true);
+                let pred = Self::predict_target_step(step, inv_kept, inv_open, blocked_mask, host)?;
+                if pred.launchable {
+                    return Ok(super::registry::LaneProbeBid::TARGET);
                 }
-                targeted_handled = handled;
+                targeted_handled = pred.handled;
+                if pred.drops_inventory {
+                    inv_kept = None;
+                }
             }
         }
         if !targeted_handled
@@ -386,40 +480,91 @@ impl JudgeLane {
                 && stale_paced_key != Some((op.id, fresh_kind))
                 && host.can_fresh(LaneId::Judge, op.id, fresh_kind);
             let step = Self::eval_target_step(
-                effective_inventory,
+                inv_kept,
                 |t| matches!(t, Target::Prepared(existing) if existing.id == op.id),
                 KTarget::Prepared,
                 base_due,
                 host,
             )?;
-            let (launchable, handled) =
-                Self::predict_target_step(step, effective_inventory, inv_open, blocked_mask, host)?;
-            if launchable {
-                return Ok(true);
+            let pred = Self::predict_target_step(step, inv_kept, inv_open, blocked_mask, host)?;
+            if pred.launchable {
+                return Ok(super::registry::LaneProbeBid::TARGET);
             }
-            targeted_handled = handled;
+            targeted_handled = pred.handled;
+            if pred.drops_inventory {
+                inv_kept = None;
+            }
         }
         if !targeted_handled
-            && host.config().capabilities.judge.mode != Mode::Off
-            && let Some(inv) = effective_inventory
+            && let Some(inv) = inv_kept
             && let Some(target) = inv.target.as_ref()
         {
-            let (page, current) = Self::classify_target_page_with(inv, target, host)?;
-            if inv.more && current && page == Page::Partial {
-                return Ok(inv_open);
-            }
-            if !active
-                && crate::decision::reconciliation::judge(
-                    target.kernel_kind(),
-                    page,
-                    current,
-                    false,
-                ) == JudgeAction::Consume
-            {
-                return Self::target_consume_would_hydrate(inv, target, host, blocked_mask);
+            if host.config().capabilities.judge.mode == Mode::Off {
+                inv_kept = None;
+            } else {
+                let (page, current) = Self::classify_target_page_with(inv, target, host)?;
+                let action = judge(target.kernel_kind(), page, current, false);
+                if inv.more && current && page == Page::Partial {
+                    if inv_open {
+                        return Ok(super::registry::LaneProbeBid::TARGET);
+                    }
+                    targeted_handled = true;
+                } else if action == JudgeAction::Pace {
+                    inv_kept = None;
+                    targeted_handled = true;
+                } else if !active
+                    && matches!(action, JudgeAction::Consume | JudgeAction::ConfirmAbsent)
+                {
+                    if action == JudgeAction::Consume
+                        && Self::target_consume_would_hydrate(inv, target, host, blocked_mask)?
+                    {
+                        return Ok(super::registry::LaneProbeBid::TARGET);
+                    }
+                    inv_kept = None;
+                    targeted_handled = true;
+                } else {
+                    inv_kept = None;
+                }
             }
         }
-        Ok(false)
+        if let Some(selected) = effective_selected
+            && (!host.scoped_observation_current(LaneId::Judge, &selected.observation)?
+                || (!model_occupied && host.assignment_blocker(&selected.assignment.id)?.is_some()))
+        {
+            effective_selected = None;
+        }
+        let mut ordinary_immediate = false;
+        let mut ordinary_selected = false;
+        if effective_selected.is_none()
+            && host.config().capabilities.judge.mode != Mode::Off
+            && !model_occupied
+            && let Some(inv) = inv_kept
+            && inv.target.is_none()
+        {
+            match Self::predict_ordinary_select(inv, host, blocked_mask)? {
+                OrdinarySelectEffect::Hydrate => ordinary_immediate = true,
+                OrdinarySelectEffect::Select => ordinary_selected = true,
+                OrdinarySelectEffect::None => {}
+            }
+        }
+        if !ordinary_immediate
+            && host.config().capabilities.judge.mode != Mode::Off
+            && inv_kept.is_some_and(|i| i.more && i.target.is_none())
+            && inv_open
+        {
+            ordinary_immediate = true;
+        }
+        let ordinary_head = !ordinary_immediate
+            && !targeted_handled
+            && inv_kept.is_none_or(|i| i.target.is_none())
+            && (!active || (effective_selected.is_none() && !ordinary_selected && !model_occupied))
+            && inv_open
+            && host.discovery_allowed(LaneId::Judge)?;
+        Ok(super::registry::LaneProbeBid {
+            target: false,
+            ordinary_immediate,
+            ordinary_head,
+        })
     }
     pub(super) fn ordinary_inventory_flight_launch_order(&self) -> Option<u64> {
         self.read.as_ref().and_then(|r| {

@@ -735,6 +735,8 @@ impl HostAccess {
 
         let probe_needed = self.ctx.controller
             && self.ctx.once.is_none()
+            && !self.ctx.stopping()
+            && !self.ctx.reload_blocked
             && !pre_sample.at_max_tick()
             && self.ctx.protocol.aggregate_probe_needed();
         let probe_priority_lane = if probe_needed {
