@@ -1331,10 +1331,30 @@ def managed_health_exit(binary, home):
         assert property_value('agmi-health.service', 'ExecMainStatus') == str(expected), output
 
     try:
+        def assert_daemon_rss_under_10mib(stage):
+            pid = property_value('agmi.service', 'MainPID')
+            assert pid.isdigit() and int(pid) > 0, f'agmi.service MainPID unavailable ({stage}): {pid}'
+            metrics = {}
+            for line in Path(f'/proc/{pid}/status').read_text(encoding='utf-8').splitlines():
+                for key in ('VmRSS', 'VmHWM', 'RssAnon', 'RssFile', 'Threads'):
+                    if line.startswith(f'{key}:'):
+                        metrics[key] = int(line.split()[1])
+            rss_kib = metrics.get('VmRSS')
+            assert isinstance(rss_kib, int) and rss_kib > 0, f'missing VmRSS ({stage}): {metrics}'
+            assert rss_kib < 10240, f'Linux musl daemon VmRSS {rss_kib} KiB >= 10240 KiB (10 MiB) at {stage}: {metrics}'
+            print(
+                f'PASS linux musl daemon memory ({stage}): '
+                f'VmRSS={rss_kib} KiB ({rss_kib/1024:.2f} MiB < 10 MiB), '
+                f'RssAnon={metrics.get("RssAnon")} KiB, RssFile={metrics.get("RssFile")} KiB, '
+                f'VmHWM={metrics.get("VmHWM")} KiB, Threads={metrics.get("Threads")}',
+                flush=True,
+            )
+
         run([str(binary), 'install', '--binary', str(binary), '--sha256', digest(binary)])
         run([str(binary), 'resume'])
         systemctl('start', 'agmi.service')
         fixture.wait(lambda: health()[0] == 0, 'managed fixture never observed healthy idle')
+        assert_daemon_rss_under_10mib('healthy_idle')
         managed_status(0, 'success')
         with fixture.lock:
             fixture.epoch += 1
@@ -1342,6 +1362,7 @@ def managed_health_exit(binary, home):
         fixture.wait(lambda: len(fixture.writes) == 1, 'refused answer did not reach the fixture')
         fixture.wait(lambda: any(row['state'] == 'retry' for row in fixture.operations('answer')),
                      'fixture refusal did not establish a retained retry')
+        assert_daemon_rss_under_10mib('active_workload')
         code, ordinary = health()
         assert code == 1 and ordinary['data']['healthy'] is False, ordinary
         code, managed = health('--managed-exit')

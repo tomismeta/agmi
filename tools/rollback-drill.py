@@ -238,6 +238,7 @@ def parse_args():
     ap.add_argument("--candidate-label", default="candidate")
     ap.add_argument("--allow-rehearsal", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
+    ap.add_argument("--group", choices=("all", "core", "extended"), default="all")
     return ap.parse_args()
 
 
@@ -265,10 +266,17 @@ def main():
     c_lbl = args.candidate_label
     run_tag = secrets.token_hex(8)
     print(
-        f"ROLLBACK_DRILL mode={info['mode']} prior={info['prior_manifest']['package_version']}@{info['prior_manifest']['commit'][:12]} "
+        f"ROLLBACK_DRILL mode={info['mode']} group={args.group} prior={info['prior_manifest']['package_version']}@{info['prior_manifest']['commit'][:12]} "
         f"candidate={info['cand_manifest']['package_version']}@{info['cand_manifest']['commit'][:12]} tag={run_tag}"
     )
 
+    if args.group in ("all", "core"):
+        _run_core_cases(cand, prior, p_lbl, c_lbl, run_tag, args)
+    if args.group in ("all", "extended"):
+        _run_extended_cases(cand, prior, p_lbl, c_lbl, run_tag, args)
+
+
+def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
     with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-{run_tag}-") as td:
         root = Path(td)
         os.chmod(root, 0o700)
@@ -2996,6 +3004,12 @@ mode = "manual"
                             maybe_empty.rmdir()
                     except OSError:
                         pass
+
+
+def _run_extended_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
+    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-ext-{run_tag}-") as td:
+        root = Path(td)
+        os.chmod(root, 0o700)
 
         # 14. Configured non-default origin-fallback companion (<config>.origins.toml) bidirectional rollback:
         # Subcase 14a: Candidate enables 2-origin trust + non-default .origins.toml, fails over answer

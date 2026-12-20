@@ -355,6 +355,14 @@ jobs:
           key: ${{ runner.os }}-registry-1.96.0-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-registry-1.96.0-
+      - name: Cache pinned musl release tools (skipped on tags)
+        if: ${{ needs.plan.outputs.is_tag != 'true' }}
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ${{ runner.temp }}/agmi-zigbuild
+            ${{ runner.temp }}/agmi-zig
+          key: ${{ runner.os }}-musl-tools-v1-zig0.17.1-zb0.24.1
       - name: Cache toolchain-bound musl dependency artifacts (skipped on tags)
         if: ${{ needs.plan.outputs.is_tag != 'true' }}
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
@@ -376,13 +384,14 @@ jobs:
           ) &
           pid_rust=$!
           zb_dir="$RUNNER_TEMP/agmi-zigbuild"
-          rm -rf "$zb_dir"
-          install -d -m 0700 "$zb_dir"
           zig_dir="$RUNNER_TEMP/agmi-zig"
-          rm -rf "$zig_dir"
-          install -d -m 0700 "$zig_dir"
           (
             set -euo pipefail
+            if [ -x "$zb_dir/cargo-zigbuild" ] && [ "$("$zb_dir/cargo-zigbuild" --version)" = "cargo-zigbuild 0.24.1" ]; then
+              exit 0
+            fi
+            rm -rf "$zb_dir"
+            install -d -m 0700 "$zb_dir"
             zb_url="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
             zb_sha="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
             curl --fail --silent --show-error --location \
@@ -392,6 +401,7 @@ jobs:
             printf '%s  %s\n' "$zb_sha" "$zb_dir/zb.tar.xz" | sha256sum --strict --check
             tar -xJf "$zb_dir/zb.tar.xz" --strip-components=1 -C "$zb_dir" \
               cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+            rm -f "$zb_dir/zb.tar.xz"
             test -f "$zb_dir/cargo-zigbuild" && test ! -L "$zb_dir/cargo-zigbuild"
             chmod 0755 "$zb_dir/cargo-zigbuild"
             test "$("$zb_dir/cargo-zigbuild" --version)" = "cargo-zigbuild 0.24.1"
@@ -399,6 +409,11 @@ jobs:
           pid_zb=$!
           (
             set -euo pipefail
+            if [ -x "$zig_dir/zig" ] && [ "$("$zig_dir/zig" version)" = "0.17.1" ]; then
+              exit 0
+            fi
+            rm -rf "$zig_dir"
+            install -d -m 0700 "$zig_dir"
             zig_url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"
             zig_sha="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
             curl --fail --silent --show-error --location \
@@ -406,6 +421,7 @@ jobs:
               "$zig_url" --output "$zig_dir/zig.tar.xz"
             printf '%s  %s\n' "$zig_sha" "$zig_dir/zig.tar.xz" | sha256sum --strict --check
             tar -xJf "$zig_dir/zig.tar.xz" --strip-components=1 -C "$zig_dir"
+            rm -f "$zig_dir/zig.tar.xz"
           ) &
           pid_zig=$!
 
@@ -1528,18 +1544,42 @@ jobs:
           sudo install -m 0755 "$cand" "$stage/cand-agmi"
           sudo install -m 0755 "$AGMI_V060_BINARY" "$stage/prior-agmi"
           sudo install -m 0644 "$PWD/tools/rollback-drill.py" "$stage/rollback-drill.py"
-          n1_user="agmi-n1-${GITHUB_RUN_ID}"
-          sudo useradd -m -s /bin/bash "$n1_user"
-          trap 'sudo userdel -r "$n1_user" >/dev/null 2>&1 || true; sudo rm -rf "$stage"' EXIT
-          sudo runuser -u "$n1_user" -- env \
-            HOME="/home/$n1_user" \
+          n1_user_a="agmi-n1a-${GITHUB_RUN_ID}"
+          n1_user_b="agmi-n1b-${GITHUB_RUN_ID}"
+          sudo useradd -m -s /bin/bash "$n1_user_a"
+          sudo useradd -m -s /bin/bash "$n1_user_b"
+          trap 'sudo userdel -r "$n1_user_a" >/dev/null 2>&1 || true; sudo userdel -r "$n1_user_b" >/dev/null 2>&1 || true; sudo rm -rf "$stage"' EXIT
+          log_a="$RUNNER_TEMP/rollback-core.log"
+          log_b="$RUNNER_TEMP/rollback-extended.log"
+          sudo runuser -u "$n1_user_a" -- env \
+            HOME="/home/$n1_user_a" \
             AGMI_ROLLBACK_ISOLATED_UID=1 \
             AGMI_PRIOR_BIN="$stage/prior-agmi" \
             python3 -B "$stage/rollback-drill.py" \
+              --group core \
               --prior v0.6.0 \
               --candidate "$stage/cand-agmi" \
               --candidate-sha256 "$CAND_SHA256" \
-              --expected-candidate-commit "$GITHUB_SHA"
+              --expected-candidate-commit "$GITHUB_SHA" >"$log_a" 2>&1 &
+          pid_a=$!
+          sudo runuser -u "$n1_user_b" -- env \
+            HOME="/home/$n1_user_b" \
+            AGMI_ROLLBACK_ISOLATED_UID=1 \
+            AGMI_PRIOR_BIN="$stage/prior-agmi" \
+            python3 -B "$stage/rollback-drill.py" \
+              --group extended \
+              --prior v0.6.0 \
+              --candidate "$stage/cand-agmi" \
+              --candidate-sha256 "$CAND_SHA256" \
+              --expected-candidate-commit "$GITHUB_SHA" >"$log_b" 2>&1 &
+          pid_b=$!
+          rc_a=0; wait "$pid_a" || rc_a=$?
+          rc_b=0; wait "$pid_b" || rc_b=$?
+          echo "=== Rollback Drill Core Group (Cases 1-13) ==="
+          cat "$log_a"
+          echo "=== Rollback Drill Extended Group (Cases 14-20) ==="
+          cat "$log_b"
+          test "$rc_a" -eq 0 && test "$rc_b" -eq 0
 
   ci-gate:
     name: CI verdict gate
