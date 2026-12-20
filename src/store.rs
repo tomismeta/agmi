@@ -70,8 +70,8 @@ mod reads;
 mod schema;
 pub(crate) mod state;
 pub(crate) use reads::{
-    DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey, ReconciliationPass,
-    ReconciliationReadCompletion, ReconciliationService,
+    ChallengeBatchCandidate, DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey,
+    ReconciliationPass, ReconciliationReadCompletion, ReconciliationService,
 };
 
 use schema::initialize_schema;
@@ -320,6 +320,7 @@ impl WaitEvidence {
 pub(crate) struct ReadBackoff {
     pub failures: u32,
     pub next_at: i64,
+    pub last_failure_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -337,13 +338,7 @@ impl AdmissionCutoff {
 }
 
 fn read_delay(failures: u32, base: u64, cap: u64, jitter: u64) -> u64 {
-    base.saturating_mul(
-        1_u64
-            .checked_shl(failures.saturating_sub(1))
-            .unwrap_or(u64::MAX),
-    )
-    .min(cap.max(base))
-    .saturating_add(jitter)
+    crate::decision::pacing::read_backoff_delay(failures, base, cap, jitter)
 }
 
 pub(crate) fn safe_supersession_reason(reason: &str) -> Option<&'static str> {

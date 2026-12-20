@@ -22,10 +22,11 @@ pub(crate) mod read_adapter;
 pub(crate) mod read_planner;
 mod registry;
 mod services;
+#[cfg(test)]
+use host::HostContext;
 use host::{
     AnswerLoopSlot, AnswerModelSlot, ChallengeClaim, ChallengeReadSlot, GradeModelSlot,
-    HostContext, OrdinaryIdleHint, PendingLoopKey, PhysicalChallengeOutcome, ReadFlight,
-    ReadyEffect, challenge_participation_assessment,
+    OrdinaryIdleHint, PendingLoopKey, PhysicalChallengeOutcome, ReadFlight, ReadyEffect,
 };
 pub use host::{
     apply_recovery_ack_batch, build_info, events, operations_list_query, pause, pause_with_drain,

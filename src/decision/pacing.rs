@@ -130,6 +130,76 @@ pub(crate) const fn optional_extension_cap(input: ExtensionCapInput) -> u64 {
     )
 }
 
+/// Effective discovery failure retry base (Section 6, C4, `P.failure_base`).
+///
+/// Ordinary discovery raises its failure retry base to at least `min(poll, max(1, max_age / 2))`
+/// without altering persisted shared `read_state` floors; targeted discovery keeps `configured`.
+pub(crate) const fn discovery_failure_base(
+    configured: u64,
+    poll: u64,
+    max_age: u64,
+    ordinary: bool,
+) -> u64 {
+    if ordinary {
+        let half = half_age_cap(max_age);
+        let nominal = min_u64(poll, half);
+        if configured >= nominal {
+            configured
+        } else {
+            nominal
+        }
+    } else {
+        configured
+    }
+}
+
+/// Canonical saturating exponential read-backoff delay (`src/store.rs:339-346`).
+pub(crate) const fn read_backoff_delay(failures: u32, base: u64, cap: u64, jitter: u64) -> u64 {
+    let shift = failures.saturating_sub(1);
+    let mult = match 1_u64.checked_shl(shift) {
+        Some(v) => v,
+        None => u64::MAX,
+    };
+    let effective_cap = if cap >= base { cap } else { base };
+    let scaled = base.saturating_mul(mult);
+    let capped = if scaled <= effective_cap {
+        scaled
+    } else {
+        effective_cap
+    };
+    capped.saturating_add(jitter)
+}
+
+/// Supplemental failure-backoff gate for an ordinary discovery request (Section 6, C4).
+///
+/// Applies only when `failures > 0` and `last_failure_at` is a valid non-negative timestamp
+/// at or before `now`. Missing, negative, or future anchors return `None` without fabricating
+/// an anchor; callers retain mandatory persisted backoff floors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn ordinary_failure_overlay_deadline(
+    last_failure_at: Option<i64>,
+    failures: u32,
+    configured_base: u64,
+    configured_cap: u64,
+    poll: u64,
+    max_age: u64,
+    jitter: u64,
+    now: i64,
+) -> Option<i64> {
+    if failures == 0 {
+        return None;
+    }
+    let Some(failed_at) = last_failure_at else {
+        return None;
+    };
+    if failed_at < 0 || failed_at > now {
+        return None;
+    }
+    let raised_base = discovery_failure_base(configured_base, poll, max_age, true);
+    let delay = read_backoff_delay(failures, raised_base, configured_cap, jitter);
+    Some(failed_at.saturating_add(sat_i64(delay)).saturating_add(1))
+}
+
 pub(crate) const fn clamp_durable_deadline(input: DurableDeadlineInput) -> i64 {
     let local = if input.backoff_failures > 0 {
         input.backoff_next_at
@@ -152,7 +222,7 @@ mod kani_proofs {
     use super::{
         DurableDeadlineInput, ExtensionCapInput, FRESHNESS_MARGIN_SECONDS,
         MAX_IDLE_EXTENSION_SECONDS, ReadPurpose, base_cadence, clamp_durable_deadline,
-        optional_extension_cap, ordinary_spread_window, sat_i64,
+        discovery_failure_base, optional_extension_cap, ordinary_spread_window, sat_i64,
     };
 
     #[kani::proof]
@@ -328,11 +398,74 @@ mod kani_proofs {
         kani::cover!(eligible && ext > 0 && ext < configured_cap.min(MAX_IDLE_EXTENSION_SECONDS));
         kani::cover!(eligible && participation_remaining.is_some() && ext > 0);
     }
+
+    #[kani::proof]
+    fn p_discovery_failure_base() {
+        let configured: u64 = kani::any();
+        let poll: u64 = kani::any();
+        let max_age: u64 = kani::any();
+        let ordinary: bool = kani::any();
+
+        let out = discovery_failure_base(configured, poll, max_age, ordinary);
+        let half = (max_age / 2).max(1);
+        let nominal = poll.min(half);
+
+        if ordinary {
+            assert_eq!(out, configured.max(nominal));
+            assert!(out >= configured);
+            assert!(out >= nominal);
+        } else {
+            assert_eq!(out, configured);
+        }
+
+        kani::cover!(ordinary && configured < nominal && out == nominal);
+        kani::cover!(ordinary && configured >= nominal && out == configured);
+        kani::cover!(!ordinary && configured < nominal && out == configured);
+        kani::cover!(ordinary && max_age == 1 && poll >= 1 && out == configured.max(1));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_failure_base_and_overlay_exact_boundaries() {
+        assert_eq!(discovery_failure_base(30, 120, 120, true), 60);
+        assert_eq!(discovery_failure_base(30, 120, 120, false), 30);
+        assert_eq!(discovery_failure_base(180, 120, 120, true), 180);
+        assert_eq!(discovery_failure_base(0, 120, 1, true), 1);
+        assert_eq!(discovery_failure_base(0, 0, 120, true), 0);
+
+        // Example from Section 6: configured 30/120, poll=age=120, jitter=0:
+        // target at +31 vs ordinary at +61.
+        assert_eq!(
+            ordinary_failure_overlay_deadline(Some(1_000), 1, 30, 120, 120, 120, 0, 1_000),
+            Some(1_061)
+        );
+        // Configured cap below raised base still uses max(cap, raised_base).
+        assert_eq!(
+            ordinary_failure_overlay_deadline(Some(1_000), 1, 10, 20, 120, 120, 0, 1_000),
+            Some(1_061)
+        );
+        // Missing, negative, or future last_failure_at never fabricates an anchor.
+        assert_eq!(
+            ordinary_failure_overlay_deadline(None, 1, 30, 120, 120, 120, 0, 1_000),
+            None
+        );
+        assert_eq!(
+            ordinary_failure_overlay_deadline(Some(-1), 1, 30, 120, 120, 120, 0, 1_000),
+            None
+        );
+        assert_eq!(
+            ordinary_failure_overlay_deadline(Some(1_001), 1, 30, 120, 120, 120, 0, 1_000),
+            None
+        );
+        assert_eq!(
+            ordinary_failure_overlay_deadline(Some(1_000), 0, 30, 120, 120, 120, 0, 1_000),
+            None
+        );
+    }
 
     #[test]
     fn defaults_restore_60_to_90_ordinary_spread_while_targeted_stays_60() {

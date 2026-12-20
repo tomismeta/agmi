@@ -39,7 +39,6 @@ pub(super) use driver::FreshTarget;
 use driver::OncePlan;
 pub(super) use io::{
     ChallengeClaim, ChallengeReadSlot, OrdinaryIdleHint, PhysicalChallengeOutcome, ReadFlight,
-    challenge_participation_assessment,
 };
 use io::{PhysicalChallengeFlight, Recovery};
 pub(super) use model::{AnswerModelSlot, GradeModelSlot};
@@ -916,9 +915,29 @@ pub(super) struct HostContext {
     last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
     spool_busy_streak: [u32; LaneId::COUNT],
     ordinary_base_deadline: [Option<i64>; LaneId::COUNT],
-    staged_ordinary_challenge: Vec<LaneId>,
+    last_discovery_failure: [Option<LastDiscoveryFailure>; LaneId::COUNT],
+    pub(in crate::runtime) staged_challenges: Vec<StagedChallenge>,
     physical_challenges: Vec<PhysicalChallengeFlight>,
     next_physical_challenge_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct LastDiscoveryFailure {
+    pub failed_at: i64,
+    pub failures: u32,
+    pub shared_retry_phase: bool,
+}
+
+pub(in crate::runtime) enum StagedChallengeKind {
+    Ordinary,
+    AnswerPending(PendingWorkKey),
+    AnswerPrepared(Box<Operation>),
+    MinePrepared(Box<Operation>),
+}
+
+pub(in crate::runtime) struct StagedChallenge {
+    pub lane: LaneId,
+    pub kind: StagedChallengeKind,
 }
 
 impl HostContext {
@@ -930,6 +949,7 @@ impl HostContext {
         self.traffic.reset(now());
         self.traffic_digests.clear();
         self.planner.reset_for_generation();
+        self.last_discovery_failure = [None; LaneId::COUNT];
         self.last_activity_telemetry_revision = None;
     }
 

@@ -1,6 +1,6 @@
 use crate::decision::pacing::{
     BaseCadence, DurableDeadlineInput, ExtensionCapInput, ReadPurpose, base_cadence,
-    clamp_durable_deadline, optional_extension_cap,
+    clamp_durable_deadline, discovery_failure_base, optional_extension_cap,
 };
 use crate::{Rng, VectorSink, encode_i64, encode_opt_u64, encode_u8, encode_u32, encode_u64};
 use serde_json::{Value, json};
@@ -12,6 +12,10 @@ pub(crate) struct Coverage {
     base_ordinary_clipped_stagger: usize,
     base_targeted_in_bounds: usize,
     base_targeted_clipped_stagger: usize,
+    failure_targeted: usize,
+    failure_ordinary_configured: usize,
+    failure_ordinary_raised: usize,
+    failure_ordinary_tiny_age: usize,
     clamp_failure_backoff: usize,
     clamp_failure_server: usize,
     clamp_healthy_none: usize,
@@ -33,6 +37,10 @@ impl Coverage {
         assert!(self.base_ordinary_clipped_stagger > 0);
         assert!(self.base_targeted_in_bounds > 0);
         assert!(self.base_targeted_clipped_stagger > 0);
+        assert!(self.failure_targeted > 0);
+        assert!(self.failure_ordinary_configured > 0);
+        assert!(self.failure_ordinary_raised > 0);
+        assert!(self.failure_ordinary_tiny_age > 0);
         assert!(self.clamp_failure_backoff > 0);
         assert!(self.clamp_failure_server > 0);
         assert!(self.clamp_healthy_none > 0);
@@ -53,6 +61,10 @@ impl Coverage {
             + self.base_ordinary_clipped_stagger
             + self.base_targeted_in_bounds
             + self.base_targeted_clipped_stagger
+            + self.failure_targeted
+            + self.failure_ordinary_configured
+            + self.failure_ordinary_raised
+            + self.failure_ordinary_tiny_age
             + self.clamp_failure_backoff
             + self.clamp_failure_server
             + self.clamp_healthy_none
@@ -365,5 +377,60 @@ pub(crate) fn push_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Cover
             participation_remaining: participation,
             eligible,
         });
+    }
+
+    let mut push_failure = |configured: u64, poll: u64, max_age: u64, ordinary: bool| {
+        let out = discovery_failure_base(configured, poll, max_age, ordinary);
+        if !ordinary {
+            cov.failure_targeted += 1;
+        } else if max_age <= 1 && poll > 0 {
+            cov.failure_ordinary_tiny_age += 1;
+        } else if out > configured {
+            cov.failure_ordinary_raised += 1;
+        } else {
+            cov.failure_ordinary_configured += 1;
+        }
+        let id = format!("P.failure.{seq}");
+        seq += 1;
+        let req = json!([
+            1,
+            id,
+            "P.failure_base",
+            [
+                encode_u64(configured),
+                encode_u64(poll),
+                encode_u64(max_age),
+                ordinary
+            ]
+        ])
+        .to_string();
+        sink.push(id, req, encode_u64(out));
+        out
+    };
+    for (configured, poll, max_age, ordinary, expected) in [
+        (30, 120, 120, true, 60),
+        (30, 120, 120, false, 30),
+        (180, 120, 120, true, 180),
+        (60, 120, 120, true, 60),
+        (0, 1, 1, true, 1),
+        (0, 1, 0, true, 1),
+        (0, 0, 1, true, 0),
+        (1, 0, 0, true, 1),
+        (0, 0, 120, true, 0),
+        (0, 1, 1, false, 0),
+        (0, 30, 121, true, 30),
+        (0, 120, 121, true, 60),
+        (0, u64::MAX, u64::MAX, true, u64::MAX / 2),
+        (u64::MAX, u64::MAX, u64::MAX, true, u64::MAX),
+    ] {
+        assert_eq!(push_failure(configured, poll, max_age, ordinary), expected);
+    }
+    for _ in 0..256 {
+        push_failure(
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_bool(),
+        );
     }
 }

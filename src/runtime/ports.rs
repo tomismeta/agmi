@@ -179,6 +179,7 @@ impl HostContext {
         self.validate_read(lane, flight)?;
         self.cancel_read_flight(flight)
     }
+    #[cfg(test)]
     pub(in crate::runtime) fn begin_challenge(
         &mut self,
         lane: LaneId,
@@ -200,6 +201,17 @@ impl HostContext {
         offset: Option<u64>,
         targeted: bool,
     ) -> Result<Option<ReadFlight>> {
+        let ordinary_first_page = !targeted && offset.unwrap_or(0) == 0;
+        if ordinary_first_page {
+            // Section 6 (C4): Reservation rechecks supplemental failure gate for ordinary
+            // first-page discovery only (never targeted inventory or page continuations).
+            let backoff = self
+                .store
+                .read_backoff(&Self::discovery_key(LaneId::Judge))?;
+            if self.ordinary_discovery_next_at(LaneId::Judge, &backoff)? > self.deadline_now() {
+                return Ok(None);
+            }
+        }
         let activity_kind = if targeted {
             crate::protocol::ActivityKind::InventoryTarget
         } else if offset.unwrap_or(0) == 0 {
@@ -518,7 +530,7 @@ impl HostContext {
         }
         Ok(None)
     }
-    pub(in crate::runtime) fn evaluate_assignment(&self, id: &str, usable: bool) -> Result<()> {
+    pub(in crate::runtime) fn evaluate_assignment(&mut self, id: &str, usable: bool) -> Result<()> {
         self.evaluate_read(
             &ReadKey::Assignment {
                 assignment_id: id.into(),
@@ -526,7 +538,7 @@ impl HostContext {
             usable,
         )
     }
-    pub(in crate::runtime) fn evaluate_inventory(&self, usable: bool) -> Result<()> {
+    pub(in crate::runtime) fn evaluate_inventory(&mut self, usable: bool) -> Result<()> {
         self.evaluate_read(&Self::discovery_key(LaneId::Judge), usable)
     }
     pub(in crate::runtime) fn record_participation(

@@ -22,10 +22,9 @@ impl MineLane {
         debug_assert!(self.read.is_none());
         self.read = Some(ChallengeReadSlot::Ordinary(claim));
     }
-    pub(super) fn prepass_targeted_challenge(&mut self, host: &mut HostContext) {
-        if let Some(slot) = self.read.as_mut() {
-            slot.prepass_targeted(host);
-        }
+    pub(super) fn install_targeted_challenge(&mut self, claim: ChallengeClaim, op: Operation) {
+        debug_assert!(self.read.is_none());
+        self.read = Some(ChallengeReadSlot::Targeted { claim, target: op });
     }
     pub(super) fn collect(&mut self, services: &mut MineServices<'_>) -> Result<()> {
         let _ = self.collect_with_idle_hint(services)?;
@@ -38,7 +37,7 @@ impl MineLane {
     ) -> Result<Option<OrdinaryIdleHint>> {
         services.collect_reconciliation()?;
         if let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.as_ref() {
-            let Some(outcome) = services.take_settled_ordinary_challenge(claim) else {
+            let Some(outcome) = services.take_settled_challenge(claim) else {
                 return Ok(None);
             };
             let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
@@ -68,33 +67,22 @@ impl MineLane {
                 extension_seconds,
             }));
         }
-        let Some((flight, op, result)) = ChallengeReadSlot::take_ready_targeted(&mut self.read)
+        let Some(ChallengeReadSlot::Targeted { claim, .. }) = self.read.as_ref() else {
+            return Ok(None);
+        };
+        let Some(outcome) = services.take_settled_challenge(claim) else {
+            return Ok(None);
+        };
+        let Some(ChallengeReadSlot::Targeted { claim, target: op }) = self.read.take() else {
+            unreachable!("targeted mine challenge slot");
+        };
+        let Some((challenge, observation)) =
+            services.finish_targeted_challenge(&claim, &outcome)?
         else {
             return Ok(None);
         };
-        let class_settlement = result
-            .as_ref()
-            .ok()
-            .and_then(|hosted| hosted.class_settlement.clone());
-        let Some(response) = services.finish_read(&flight, result)? else {
-            return Ok(None);
-        };
-        let Some(challenge) = services.observe_challenge(&flight, &response)? else {
-            return Ok(None);
-        };
-        if let Some(settlement) = class_settlement {
-            settlement.mark_valid();
-        }
         // Targeted read may withdraw active idle relaxation (never grant or rebase).
         services.withdraw_ordinary_idle_extension()?;
-        let observation = services.observation(&flight)?;
-        let assessment = challenge_participation_assessment(
-            LaneId::Mine,
-            flight.completed_at,
-            observation.admit_before_unix,
-            challenge.answered,
-        );
-        services.participation(&observation, &assessment)?;
         let binding = services.binding(&op)?;
         if !services.draft_current(&binding)? {
             return Ok(None);
@@ -144,19 +132,24 @@ impl MineLane {
             if op.next_at > services.deadline_now() {
                 services.record_wait_transition(op.id, "prepared_awaiting_operation_backoff");
             } else if self.read.is_none()
+                && !services.has_staged_challenge()
                 && services.can_fresh(op.id, crate::runtime::host::FreshTarget::Prepared)
-                && let Some(flight) = services.begin_targeted_discovery()?
+                && !services.discovery_backed_off()?
             {
-                services.consume_fresh(op.id, crate::runtime::host::FreshTarget::Prepared);
-                self.read = Some(ChallengeReadSlot::targeted(flight, op));
-                services.start_identity()?;
-            } else if self.read.is_none() && services.discovery_backed_off()? {
+                services.stage_targeted_prepared(op);
+            } else if self.read.is_none()
+                && !services.has_staged_challenge()
+                && services.discovery_backed_off()?
+            {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_backoff");
             } else {
                 services.record_wait_transition(op.id, "prepared_awaiting_preflight_read");
             }
         }
-        if self.read.is_none() && services.discovery_allowed()? {
+        if self.read.is_none()
+            && !services.has_staged_challenge()
+            && services.discovery_allowed()?
+        {
             services.stage_ordinary_discovery();
         }
         if !services.active()? || !services.effect_allowed() || services.has_preparation()? {
@@ -189,7 +182,7 @@ impl MineLane {
         };
         match self.read.take() {
             Some(ChallengeReadSlot::Ordinary(claim)) => {
-                match services.cancel_ordinary_challenge(claim, deadline).await {
+                match services.cancel_challenge(claim, deadline, true).await {
                     Ok(Some((challenge, observation))) => {
                         self.observed = Some(ObservedChallenge {
                             challenge,
@@ -200,12 +193,54 @@ impl MineLane {
                     Err(err) => record(Err(err)),
                 }
             }
-            Some(ChallengeReadSlot::Targeted(mut slot)) => {
-                slot.flight.abort(deadline).await;
-                self.read = Some(ChallengeReadSlot::Targeted(slot));
-                record(self.collect(services));
-                if let Some(ChallengeReadSlot::Targeted(slot)) = self.read.take() {
-                    record(services.cancel_read(&slot.flight));
+            Some(ChallengeReadSlot::Targeted { claim, target: op }) => {
+                match services.cancel_challenge(claim, deadline, false).await {
+                    Ok(Some((challenge, observation))) => {
+                        record(services.withdraw_ordinary_idle_extension());
+                        if let Ok(binding) = services.binding(&op)
+                            && services.draft_current(&binding).unwrap_or(false)
+                        {
+                            let expected_prefix = format!("{}:", challenge.epoch);
+                            let supersession_detail = if op.strict_epoch != Some(challenge.epoch)
+                                || !op.key.starts_with(&expected_prefix)
+                            {
+                                Some("epoch_changed")
+                            } else {
+                                match <Input as serde::Deserialize>::deserialize(&op.request) {
+                                    Ok(input)
+                                        if challenge_matches(
+                                            &challenge,
+                                            &input.solver,
+                                            input.challenge_fingerprint.as_deref(),
+                                            false,
+                                        ) =>
+                                    {
+                                        None
+                                    }
+                                    Ok(_) => Some("challenge_changed"),
+                                    Err(_) => Some("request_invalid"),
+                                }
+                            };
+                            if supersession_detail.is_none() {
+                                match services.emit_ready(
+                                    crate::protocol::MineIntent,
+                                    binding,
+                                    observation,
+                                ) {
+                                    Ok(ready) => self.ready = Some(ready),
+                                    Err(err) => record(Err(err)),
+                                }
+                            } else {
+                                record(services.retire_unsent_with_detail(
+                                    &binding,
+                                    "request_no_longer_current",
+                                    supersession_detail,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => record(Err(err)),
                 }
             }
             None => {}

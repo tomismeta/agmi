@@ -397,6 +397,12 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
     let mut config = Config::default();
     config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
     config.capabilities.answer.mode = Mode::ReadOnly;
+    config
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 20;
+    config.capabilities.answer.schedule.jitter_seconds = 0;
     config.capabilities.answer.schedule.retry_seconds = 30;
     config.capabilities.answer.schedule.discovery_retry_seconds = Some(30);
     config
@@ -499,7 +505,7 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
         rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "UPDATE read_state SET last_failure_at=?1 WHERE owner='answer' AND purpose='discovery'",
-        [now() - 3],
+        [now() - 12],
     )
     .unwrap();
     db.execute("UPDATE request_restrictions SET not_before=?1", [now() - 1])
@@ -622,7 +628,7 @@ async fn prepared_revalidation_projects_retry_and_api_floors_without_ordinary_ca
     drop(runtime);
     let store = Store::open(&config).unwrap();
     let (_stop, stop) = watch::channel(false);
-    let runtime = HostAccess::new(path, config, protocol, store, stop, true).unwrap();
+    let mut runtime = HostAccess::new(path, config, protocol, store, stop, true).unwrap();
     runtime
         .ctx
         .store

@@ -1783,3 +1783,273 @@ async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn wave4_ordinary_failure_overlay_keeps_targeted_at_configured_and_ordinary_at_raised_base() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::ReadOnly;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.answer.schedule.poll_seconds = 120;
+    config
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 120;
+    config.capabilities.answer.schedule.jitter_seconds = 0;
+    config.capabilities.answer.schedule.discovery_retry_seconds = Some(30);
+    config
+        .capabilities
+        .answer
+        .schedule
+        .discovery_backoff_max_seconds = Some(120);
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let key = HostContext::discovery_key(LaneId::Answer);
+
+    // Trigger one discovery failure: shared local_next_at uses configured 30s (+31s),
+    // while ordinary overlay raises base to min(120, 120/2) = 60s (+61s).
+    runtime.ctx.store.fail_read(&key, 30, 120, 0).unwrap();
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let failed_at = now() - 35;
+    db.execute(
+        "UPDATE read_state SET last_failure_at=?1, local_next_at=?2 WHERE owner='answer' AND purpose='discovery'",
+        [failed_at, failed_at + 31],
+    )
+    .unwrap();
+    let backoff = runtime.ctx.store.read_backoff(&key).unwrap();
+    let targeted_next = runtime
+        .ctx
+        .store
+        .discovery_next_at(&runtime.ctx.config, LaneId::Answer, &backoff)
+        .unwrap();
+    let ordinary_next = runtime
+        .ctx
+        .store
+        .ordinary_discovery_next_at(&runtime.ctx.config, LaneId::Answer, &backoff, now())
+        .unwrap();
+    assert_eq!(targeted_next, failed_at + 31);
+    assert_eq!(ordinary_next, failed_at + 61);
+    assert!(
+        targeted_next <= now(),
+        "targeted refresh must be due at +31s"
+    );
+    assert!(
+        ordinary_next > now(),
+        "ordinary discovery must remain gated until +61s"
+    );
+    assert!(!runtime.discovery_allowed(LaneId::Answer).unwrap());
+    let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    assert_eq!(status["work"]["answer"]["next_at"], ordinary_next);
+
+    // Missing/negative/future last_failure_at never manufactures an anchor.
+    for bad_anchor in [None, Some(-5), Some(now() + 300)] {
+        db.execute(
+            "UPDATE read_state SET last_failure_at=?1 WHERE owner='answer' AND purpose='discovery'",
+            rusqlite::params![bad_anchor],
+        )
+        .unwrap();
+        let bad_backoff = runtime.ctx.store.read_backoff(&key).unwrap();
+        let eff = runtime
+            .ctx
+            .store
+            .ordinary_discovery_next_at(&runtime.ctx.config, LaneId::Answer, &bad_backoff, now())
+            .unwrap();
+        assert_eq!(
+            eff, targeted_next,
+            "bad anchor {bad_anchor:?} must fall back to mandatory floor"
+        );
+    }
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave4_shared_retry_phase_converges_dual_ordinary_failure_and_excludes_asymmetry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::ReadOnly;
+    config.capabilities.mine.mode = Mode::ReadOnly;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.answer.timeouts.read_http_seconds = 60;
+    config.capabilities.mine.timeouts.read_http_seconds = 60;
+    config.capabilities.answer.schedule.jitter_seconds = 10;
+    config.capabilities.mine.schedule.jitter_seconds = 10;
+    config.capabilities.answer.schedule.discovery_retry_seconds = Some(30);
+    config.capabilities.mine.schedule.discovery_retry_seconds = Some(30);
+    config
+        .capabilities
+        .answer
+        .schedule
+        .discovery_backoff_max_seconds = Some(120);
+    config
+        .capabilities
+        .mine
+        .schedule
+        .discovery_backoff_max_seconds = Some(120);
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    assert!(runtime.ctx.answer_mine_phase_locked());
+
+    // Symmetric dual ordinary failure gets `shared_retry_phase = true` and identical deadlines.
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    assert_eq!(
+        runtime.ctx.physical_challenges[0].subscribers,
+        vec![LaneId::Answer, LaneId::Mine]
+    );
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("coalesced dual ordinary request");
+    reply(stream, 503, None, json!({"error": "unavailable"})).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ans_key = HostContext::discovery_key(LaneId::Answer);
+    let mine_key = HostContext::discovery_key(LaneId::Mine);
+    let ans_b = runtime.ctx.store.read_backoff(&ans_key).unwrap();
+    let mine_b = runtime.ctx.store.read_backoff(&mine_key).unwrap();
+    assert_eq!(ans_b.failures, 1);
+    assert_eq!(mine_b.failures, 1);
+    assert_eq!(
+        ans_b.next_at, mine_b.next_at,
+        "shared retry phase must converge dual ordinary failure deadlines"
+    );
+    let ans_ord = runtime
+        .ctx
+        .ordinary_discovery_next_at(LaneId::Answer, &ans_b)
+        .unwrap();
+    let mine_ord = runtime
+        .ctx
+        .ordinary_discovery_next_at(LaneId::Mine, &mine_b)
+        .unwrap();
+    assert_eq!(ans_ord, mine_ord);
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_with_isolated_semantics()
+ {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::ReadOnly;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.answer.timeouts.read_http_seconds = 60;
+    config.capabilities.mine.timeouts.read_http_seconds = 60;
+    config.capabilities.answer.schedule.jitter_seconds = 0;
+    config.capabilities.mine.schedule.jitter_seconds = 0;
+    config.capabilities.answer.schedule.poll_seconds = 120;
+    config.capabilities.mine.schedule.poll_seconds = 120;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+
+    // Push Answer's ordinary schedule far into the future so Answer is ONLY eligible via
+    // a targeted Prepared preflight refresh, while Mine is due for ordinary discovery now.
+    let ans_future = now() + 500;
+    runtime
+        .ctx
+        .store
+        .defer_until(LaneId::Answer, ans_future)
+        .unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+
+    // Seed a prepared Answer operation requiring a fresh `/challenge` preflight.
+    let rev = runtime.ctx.config.lane_revision(LaneId::Answer).unwrap();
+    let control = runtime.ctx.store.control().unwrap();
+    let payload = json!({
+        "epoch": 225,
+        "fingerprint": "fp-225",
+        "answer": "burn this valid answer text with enough length"
+    });
+    let _op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Answer,
+            "epoch-225:fp-225",
+            "prepared",
+            &payload,
+            control,
+            &rev,
+        )
+        .unwrap();
+
+    // Plan once: Answer stages Targeted(Prepared) and Mine stages Ordinary -> ONE physical GET!
+    runtime.plan().unwrap();
+    assert_eq!(
+        runtime.ctx.physical_challenges.len(),
+        1,
+        "targeted Answer + ordinary Mine must coalesce into one physical /challenge GET"
+    );
+    assert_eq!(
+        runtime.ctx.physical_challenges[0].subscribers,
+        vec![LaneId::Answer, LaneId::Mine]
+    );
+
+    let (stream, req) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+        .await
+        .expect("single coalesced GET /challenge");
+    assert!(req.contains("/challenge"), "{req}");
+    reply(
+        stream,
+        200,
+        None,
+        json!({
+            "epoch": 225,
+            "words": ["burn"],
+            "min_chars": 4,
+            "max_chars": 100,
+            "answered": false,
+            "fingerprint": "fp-225"
+        }),
+    )
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Answer's targeted claim MUST NOT advance or overwrite Answer's ordinary schedule,
+    // while Mine's ordinary claim DID advance Mine's ordinary schedule.
+    assert_eq!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
+        ans_future,
+        "targeted join must not advance Answer's ordinary schedule"
+    );
+    assert!(
+        runtime.ctx.store.next_at(LaneId::Mine).unwrap() > now() + 40,
+        "ordinary Mine subscriber must advance Mine's ordinary schedule"
+    );
+
+    // Verify RequestActivity counters: 1 physical dispatch, 1 joined, both logical kinds accounted.
+    let snap = runtime
+        .ctx
+        .request_activity_snapshot()
+        .expect("controller request_activity snapshot");
+    let ch_disc = snap
+        .window_15m
+        .rows
+        .iter()
+        .find(|r| r.kind == "challenge_discovery")
+        .expect("challenge_discovery row");
+    let ch_tgt = snap
+        .window_15m
+        .rows
+        .iter()
+        .find(|r| r.kind == "challenge_target")
+        .expect("challenge_target row");
+    assert_eq!(ch_disc.logical, 1);
+    assert_eq!(ch_tgt.logical, 1);
+    assert_eq!(ch_disc.dispatches + ch_tgt.dispatches, 1);
+    assert_eq!(ch_disc.joined + ch_tgt.joined, 1);
+
+    runtime.shutdown().await.unwrap();
+}

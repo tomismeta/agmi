@@ -82,7 +82,8 @@ impl HostAccess {
                 last_wait: std::array::from_fn(|_| None),
                 spool_busy_streak: [0; LaneId::COUNT],
                 ordinary_base_deadline: [None; LaneId::COUNT],
-                staged_ordinary_challenge: Vec::new(),
+                last_discovery_failure: [None; LaneId::COUNT],
+                staged_challenges: Vec::new(),
                 physical_challenges: Vec::new(),
                 next_physical_challenge_id: 1,
             },
@@ -258,8 +259,9 @@ impl HostContext {
                             // Withdraw any active idle extension back to the recorded unextended
                             // base before clearing the anchor (including Mine interval/each_epoch changes).
                             self.withdraw_ordinary_idle_extension(kind)?;
-                            self.ordinary_base_deadline
-                                [crate::runtime::registry::lane_index(kind)] = None;
+                            let idx = crate::runtime::registry::lane_index(kind);
+                            self.ordinary_base_deadline[idx] = None;
+                            self.last_discovery_failure[idx] = None;
                         }
                     }
                     if self.config.effective_answer_loop().is_some() {
@@ -277,6 +279,29 @@ impl HostContext {
                     self.store.event("config_reload_recovered", None)?;
                 }
                 self.reload_blocked = false;
+                if changed || origin_changed {
+                    let delivery = self
+                        .protocol
+                        .origin_plan()
+                        .has_fallbacks()
+                        .then(|| self.protocol.delivery_snapshot());
+                    let windows = self
+                        .protocol
+                        .origin_plan()
+                        .has_fallbacks()
+                        .then(|| self.protocol.delivery_windows_snapshot());
+                    let activity = self.request_activity_snapshot();
+                    self.store.runtime_state_for_instance_with_diagnostics(
+                        &self.config,
+                        self.reload_blocked,
+                        self.once.is_some(),
+                        Some(&self.authority_instance),
+                        delivery.as_ref(),
+                        windows.as_ref(),
+                        activity.as_ref(),
+                    )?;
+                    self.last_runtime_state = None;
+                }
             }
             Err(_) => {
                 self.fail_closed_origin_protocol()?;
@@ -336,14 +361,68 @@ impl HostContext {
         }
     }
 
+    pub(in crate::runtime) fn ordinary_discovery_failure_jitter(
+        &self,
+        kind: LaneId,
+        backoff: &crate::store::ReadBackoff,
+    ) -> u64 {
+        if backoff.failures == 0 {
+            return 0;
+        }
+        let idx = crate::runtime::registry::lane_index(kind);
+        if let Some(last) = self.last_discovery_failure[idx]
+            && backoff.last_failure_at == Some(last.failed_at)
+            && backoff.failures == last.failures
+        {
+            if last.shared_retry_phase {
+                stagger(
+                    &self.config,
+                    self.config.schedule(kind).jitter_seconds,
+                    "challenge:retry",
+                )
+            } else {
+                self.jitter(kind, "retry")
+            }
+        } else {
+            // Restart/reload or mismatched live failure anchor: conservative max jitter.
+            self.config.schedule(kind).jitter_seconds
+        }
+    }
+
+    pub(in crate::runtime) fn ordinary_discovery_next_at(
+        &self,
+        kind: LaneId,
+        backoff: &crate::store::ReadBackoff,
+    ) -> Result<i64> {
+        let jitter = self.ordinary_discovery_failure_jitter(kind, backoff);
+        self.store.ordinary_discovery_next_at_with_jitter(
+            &self.config,
+            kind,
+            backoff,
+            jitter,
+            now(),
+        )
+    }
+
+    pub(in crate::runtime) fn answer_mine_shared_retry_policy(&self) -> bool {
+        if !self.answer_mine_phase_locked() {
+            return false;
+        }
+        let a = self.config.schedule(LaneId::Answer);
+        let m = self.config.schedule(LaneId::Mine);
+        a.discovery_retry_seconds.unwrap_or(a.retry_seconds)
+            == m.discovery_retry_seconds.unwrap_or(m.retry_seconds)
+            && a.discovery_backoff_max_seconds
+                .unwrap_or(a.backoff_max_seconds)
+                == m.discovery_backoff_max_seconds
+                    .unwrap_or(m.backoff_max_seconds)
+    }
+
     pub(in crate::runtime) fn discovery_allowed(&self, kind: LaneId) -> Result<bool> {
+        let backoff = self.store.read_backoff(&Self::discovery_key(kind))?;
         Ok(!self.stopping()
             && self.config.mode(kind) != Mode::Off
-            && self.store.discovery_next_at(
-                &self.config,
-                kind,
-                &self.store.read_backoff(&Self::discovery_key(kind))?,
-            )? <= self.deadline_now()
+            && self.ordinary_discovery_next_at(kind, &backoff)? <= self.deadline_now()
             && self
                 .once
                 .as_ref()
@@ -589,11 +668,20 @@ impl HostContext {
         self.apply_ordinary_idle_extension(LaneId::Judge, ext)
     }
 
+    pub(in crate::runtime) fn has_staged_challenge(&self, kind: LaneId) -> bool {
+        self.staged_challenges.iter().any(|s| s.lane == kind)
+    }
+
     pub(in crate::runtime) fn stage_ordinary_challenge(&mut self, kind: LaneId) {
-        if matches!(kind, LaneId::Answer | LaneId::Mine)
-            && !self.staged_ordinary_challenge.contains(&kind)
-        {
-            self.staged_ordinary_challenge.push(kind);
+        self.stage_challenge(kind, StagedChallengeKind::Ordinary);
+    }
+
+    pub(in crate::runtime) fn stage_challenge(&mut self, kind: LaneId, entry: StagedChallengeKind) {
+        if matches!(kind, LaneId::Answer | LaneId::Mine) && !self.has_staged_challenge(kind) {
+            self.staged_challenges.push(StagedChallenge {
+                lane: kind,
+                kind: entry,
+            });
         }
     }
 
@@ -859,8 +947,6 @@ impl HostAccess {
     }
     fn prepass_challenge_completions(&mut self) -> Result<()> {
         self.ctx.collect_physical_challenge_flights()?;
-        self.lanes.answer.prepass_targeted_challenge(&mut self.ctx);
-        self.lanes.mine.prepass_targeted_challenge(&mut self.ctx);
         Ok(())
     }
 
@@ -919,43 +1005,148 @@ impl HostAccess {
         Ok(())
     }
 
-    /// Flush Answer/Mine ordinary `/challenge` intents staged during Pass 1 into sealed
-    /// 1-or-2 subscriber physical flights before Pass 2 reconciliation begins.
+    /// Flush Answer/Mine ordinary and targeted `/challenge` intents staged during Pass 1
+    /// into sealed 1-or-2 subscriber physical flights before Pass 2 reconciliation begins.
+    ///
+    /// Mixed (ordinary + targeted) and dual-targeted groups share one physical GET when
+    /// `CompatibleResourceKey` matches, while preserving independent admission/stamps:
+    /// targeted claims never advance ordinary schedule, grant idle, spend `once` tokens,
+    /// or receive dual-ordinary failure jitter.
     pub(in crate::runtime) fn flush_staged_ordinary_challenge(&mut self) -> Result<()> {
-        let staged = std::mem::take(&mut self.ctx.staged_ordinary_challenge);
+        let staged = std::mem::take(&mut self.ctx.staged_challenges);
         if staged.is_empty() || self.ctx.stopping() || self.ctx.reload_blocked {
             return Ok(());
         }
         let coalesce_enabled = self.ctx.config.runtime.effective_coalesce_discovery();
         let phase_locked = self.ctx.answer_mine_phase_locked();
+        let shared_retry_policy = self.ctx.answer_mine_shared_retry_policy();
 
         struct PreparedCandidate {
             lane: LaneId,
+            kind: StagedChallengeKind,
             resource_key: crate::runtime::read_adapter::CompatibleResourceKey,
             deadline: crate::protocol::ReadDeadline,
             control: Control,
             lane_stamp: AdmissionStampSnapshot,
             sequence: u64,
-            base_deadline: i64,
+            ordinary_base_deadline: Option<i64>,
+            ordinary_failure_jitter: u64,
             shared_phase_locked: bool,
+        }
+
+        impl PreparedCandidate {
+            fn is_ordinary(&self) -> bool {
+                matches!(self.kind, StagedChallengeKind::Ordinary)
+            }
+
+            fn activity_kind(&self) -> crate::protocol::ActivityKind {
+                if self.is_ordinary() {
+                    crate::protocol::ActivityKind::ChallengeDiscovery
+                } else {
+                    crate::protocol::ActivityKind::ChallengeTarget
+                }
+            }
+
+            fn prepared_op_id(&self) -> Option<i64> {
+                match &self.kind {
+                    StagedChallengeKind::AnswerPrepared(op) => Some(op.id),
+                    StagedChallengeKind::MinePrepared(op) => Some(op.id),
+                    StagedChallengeKind::Ordinary | StagedChallengeKind::AnswerPending(_) => None,
+                }
+            }
         }
 
         let launch_at = now();
         let eligibility_cutoff = self.ctx.deadline_now();
         let mut prepared: Vec<PreparedCandidate> = Vec::with_capacity(staged.len());
+        let both_staged_ordinary = staged.len() == 2
+            && staged
+                .iter()
+                .all(|s| matches!(s.kind, StagedChallengeKind::Ordinary));
 
-        for lane in staged {
+        for entry in staged {
+            let lane = entry.lane;
             let lane_has_read = match lane {
                 LaneId::Answer => self.lanes.answer.has_read(),
                 LaneId::Mine => self.lanes.mine.has_read(),
                 LaneId::Judge => true,
             };
-            if lane_has_read
-                || self.ctx.config.mode(lane) == Mode::Off
-                || !self.ctx.discovery_allowed(lane)?
-            {
+            if lane_has_read || self.ctx.config.mode(lane) == Mode::Off {
                 continue;
             }
+            let (ordinary_base_deadline, ordinary_failure_jitter, cand_phase_locked) = match &entry
+                .kind
+            {
+                StagedChallengeKind::Ordinary => {
+                    if !self.ctx.discovery_allowed(lane)? {
+                        continue;
+                    }
+                    let backoff = self
+                        .ctx
+                        .store
+                        .read_backoff(&HostContext::discovery_key(lane))?;
+                    let failure_jitter = self.ctx.ordinary_discovery_failure_jitter(lane, &backoff);
+                    let use_shared_poll = phase_locked && both_staged_ordinary;
+                    let phase = if use_shared_poll {
+                        "challenge:poll".to_owned()
+                    } else {
+                        format!("{}:poll", lane.as_str())
+                    };
+                    let delay = self.ctx.ordinary_discovery_delay(lane, &phase);
+                    let base_deadline = launch_at
+                        .saturating_add(crate::decision::pacing::sat_i64(delay))
+                        .saturating_add(1);
+                    (Some(base_deadline), failure_jitter, use_shared_poll)
+                }
+                StagedChallengeKind::AnswerPending(key) => {
+                    if !self
+                        .ctx
+                        .can_fresh(lane, key.operation.operation_id, FreshTarget::Pending)
+                        || self.ctx.discovery_backed_off(lane)?
+                    {
+                        continue;
+                    }
+                    (None, 0, false)
+                }
+                StagedChallengeKind::AnswerPrepared(op) => {
+                    if !self.ctx.can_fresh(lane, op.id, FreshTarget::Prepared) {
+                        self.ctx.record_wait_transition(
+                            lane,
+                            op.id,
+                            "prepared_awaiting_preflight_read",
+                        );
+                        continue;
+                    }
+                    if self.ctx.discovery_backed_off(lane)? {
+                        self.ctx.record_wait_transition(
+                            lane,
+                            op.id,
+                            "prepared_awaiting_preflight_backoff",
+                        );
+                        continue;
+                    }
+                    (None, 0, false)
+                }
+                StagedChallengeKind::MinePrepared(op) => {
+                    if !self.ctx.can_fresh(lane, op.id, FreshTarget::Prepared) {
+                        self.ctx.record_wait_transition(
+                            lane,
+                            op.id,
+                            "prepared_awaiting_preflight_read",
+                        );
+                        continue;
+                    }
+                    if self.ctx.discovery_backed_off(lane)? {
+                        self.ctx.record_wait_transition(
+                            lane,
+                            op.id,
+                            "prepared_awaiting_preflight_backoff",
+                        );
+                        continue;
+                    }
+                    (None, 0, false)
+                }
+            };
             let read_http_seconds = self.ctx.config.timeouts(lane).read_http_seconds;
             let deadline = crate::protocol::ReadDeadline::seconds(read_http_seconds)?;
             let control = self.ctx.store.control()?;
@@ -971,15 +1162,6 @@ impl HostAccess {
                 .checked_add(1)
                 .context("request sequence exhausted")?;
             let sequence = self.ctx.sequence;
-            let phase = if phase_locked {
-                "challenge:poll".to_owned()
-            } else {
-                format!("{}:poll", lane.as_str())
-            };
-            let delay = self.ctx.ordinary_discovery_delay(lane, &phase);
-            let base_deadline = launch_at
-                .saturating_add(crate::decision::pacing::sat_i64(delay))
-                .saturating_add(1);
             let resource_key = crate::runtime::read_adapter::CompatibleResourceKey {
                 authority_instance: self.ctx.authority_instance.clone(),
                 authority_epoch: self.ctx.authority_epoch,
@@ -988,7 +1170,7 @@ impl HostAccess {
                 credential_reference: self.ctx.protocol.credential_reference().to_owned(),
                 origin_policy_revision: self.ctx.origin_policy_revision.clone(),
                 origin_delivery_generation: self.ctx.protocol.origin_router().delivery_generation(),
-                read_semantics: crate::runtime::read_adapter::ReadSemantics::OrdinaryChallenge,
+                read_semantics: crate::runtime::read_adapter::ReadSemantics::Challenge,
                 endpoint: Endpoint::Challenge,
                 resource: None,
                 page: None,
@@ -998,13 +1180,15 @@ impl HostAccess {
             };
             prepared.push(PreparedCandidate {
                 lane,
+                kind: entry.kind,
                 resource_key,
                 deadline,
                 control,
                 lane_stamp,
                 sequence,
-                base_deadline,
-                shared_phase_locked: phase_locked,
+                ordinary_base_deadline,
+                ordinary_failure_jitter,
+                shared_phase_locked: cand_phase_locked,
             });
         }
         if prepared.is_empty() {
@@ -1030,8 +1214,8 @@ impl HostAccess {
         if sample.at_max_tick() {
             return Ok(());
         }
-        for group in groups {
-            // Pure read-demand admission gate for the physical group leader before reservation.
+        for mut group in groups {
+            let group_has_targeted = group.iter().any(|c| !c.is_ordinary());
             let pressure = self
                 .ctx
                 .protocol
@@ -1042,7 +1226,7 @@ impl HostAccess {
                 Endpoint::Challenge,
                 launch_at,
                 launch_at,
-                false,
+                group_has_targeted,
                 None,
                 group[0].resource_key.timeout_seconds,
             );
@@ -1063,11 +1247,20 @@ impl HostAccess {
                 | crate::decision::read_demand::Plan::Probe => {}
                 crate::decision::read_demand::Plan::DeferUntil(_)
                 | crate::decision::read_demand::Plan::Join => {
-                    self.ctx.record_activity(
-                        crate::protocol::ActivityKind::ChallengeDiscovery,
-                        crate::net::traffic::Counter::Deferred,
-                        group.len() as u64,
-                    );
+                    for cand in &group {
+                        self.ctx.record_activity(
+                            cand.activity_kind(),
+                            crate::net::traffic::Counter::Deferred,
+                            1,
+                        );
+                        if let Some(op_id) = cand.prepared_op_id() {
+                            self.ctx.record_wait_transition(
+                                cand.lane,
+                                op_id,
+                                "prepared_awaiting_preflight_read",
+                            );
+                        }
+                    }
                     continue;
                 }
             }
@@ -1085,19 +1278,33 @@ impl HostAccess {
 
             // H4: Synchronously obtain generation-bound RouteLease BEFORE SQLite batch claim.
             let Some(lease) = self.ctx.protocol.reserve_read_lease(Endpoint::Challenge) else {
-                self.ctx.record_activity(
-                    crate::protocol::ActivityKind::ChallengeDiscovery,
-                    crate::net::traffic::Counter::Deferred,
-                    group.len() as u64,
-                );
+                for cand in &group {
+                    self.ctx.record_activity(
+                        cand.activity_kind(),
+                        crate::net::traffic::Counter::Deferred,
+                        1,
+                    );
+                    if let Some(op_id) = cand.prepared_op_id() {
+                        self.ctx.record_wait_transition(
+                            cand.lane,
+                            op_id,
+                            "prepared_awaiting_preflight_read",
+                        );
+                    }
+                }
                 continue;
             };
 
-            let batch_inputs: Vec<(LaneId, i64, AdmissionStampSnapshot)> = group
+            let batch_inputs: Vec<crate::store::ChallengeBatchCandidate<'_>> = group
                 .iter()
-                .map(|c| (c.lane, c.base_deadline, c.lane_stamp.clone()))
+                .map(|c| crate::store::ChallengeBatchCandidate {
+                    lane: c.lane,
+                    ordinary_base_deadline: c.ordinary_base_deadline,
+                    ordinary_failure_jitter: c.ordinary_failure_jitter,
+                    expected_stamp: &c.lane_stamp,
+                })
                 .collect();
-            let admitted = self.ctx.store.reserve_ordinary_challenge_batch(
+            let admitted = self.ctx.store.reserve_challenge_batch(
                 &self.ctx.config,
                 &batch_inputs,
                 launch_at,
@@ -1105,29 +1312,72 @@ impl HostAccess {
             )?;
             if admitted.is_empty() {
                 drop(lease);
+                for cand in &group {
+                    if let Some(op_id) = cand.prepared_op_id() {
+                        let wait = if self.ctx.discovery_backed_off(cand.lane)? {
+                            "prepared_awaiting_preflight_backoff"
+                        } else {
+                            "prepared_awaiting_preflight_read"
+                        };
+                        self.ctx.record_wait_transition(cand.lane, op_id, wait);
+                    }
+                }
                 continue;
             }
 
-            // ZERO fallible operations after SQLite commit!
+            // Record wait transitions for any prepared candidate in the group that was not admitted.
+            for cand in &group {
+                if !admitted.iter().any(|a| a.lane == cand.lane)
+                    && let Some(op_id) = cand.prepared_op_id()
+                {
+                    let wait = if self.ctx.discovery_backed_off(cand.lane)? {
+                        "prepared_awaiting_preflight_backoff"
+                    } else {
+                        "prepared_awaiting_preflight_read"
+                    };
+                    self.ctx.record_wait_transition(cand.lane, op_id, wait);
+                }
+            }
+
+            // Section 6 (C4): `shared_retry_phase` requires BOTH ordinary consumers admitted,
+            // phase-lock conditions, resolved discovery base/cap + jitter agreement, AND equal
+            // pre-failure counts. Mixed groups NEVER get dual-ordinary failure jitter.
+            let both_admitted_ordinary =
+                admitted.len() == 2 && admitted.iter().all(|a| a.ordinary_base_deadline.is_some());
+            let shared_retry_phase = both_admitted_ordinary
+                && shared_retry_policy
+                && admitted[0].pre_failures == admitted[1].pre_failures;
+            let effective_shared_phase_locked = both_admitted_ordinary && phase_locked;
+
+            // ZERO fallible operations before installing claims and pushing the physical flight!
             let activity_generation = self.ctx.traffic_generation();
-            let admitted_count = admitted.len() as u64;
-            self.ctx.record_activity_for_gen(
-                activity_generation,
-                crate::protocol::ActivityKind::ChallengeDiscovery,
-                crate::net::traffic::Counter::Logical,
-                admitted_count,
-            );
-            if admitted_count > 1 {
+            let leader_activity_kind = group
+                .iter()
+                .find(|c| c.lane == admitted[0].lane)
+                .expect("admitted leader came from group")
+                .activity_kind();
+            for (idx, adm) in admitted.iter().enumerate() {
+                let kind = if adm.ordinary_base_deadline.is_some() {
+                    crate::protocol::ActivityKind::ChallengeDiscovery
+                } else {
+                    crate::protocol::ActivityKind::ChallengeTarget
+                };
                 self.ctx.record_activity_for_gen(
                     activity_generation,
-                    crate::protocol::ActivityKind::ChallengeDiscovery,
-                    crate::net::traffic::Counter::Joined,
-                    admitted_count - 1,
+                    kind,
+                    crate::net::traffic::Counter::Logical,
+                    1,
                 );
+                if idx > 0 {
+                    self.ctx.record_activity_for_gen(
+                        activity_generation,
+                        kind,
+                        crate::net::traffic::Counter::Joined,
+                        1,
+                    );
+                }
             }
-            let flight_activity = self
-                .ctx
-                .flight_activity(crate::protocol::ActivityKind::ChallengeDiscovery);
+            let flight_activity = self.ctx.flight_activity(leader_activity_kind);
             let protocol = Arc::clone(&self.ctx.protocol);
             let wake = Arc::clone(&self.ctx.wake);
             // H4 step (3): Capture fence token AFTER SQLite qualification and BEFORE async handoff.
@@ -1157,29 +1407,64 @@ impl HostAccess {
             });
 
             let mut subscribers = Vec::with_capacity(admitted.len());
-            for (lane, base_deadline) in admitted {
-                let cand = group
+            let mut targeted_identity_lanes: Vec<LaneId> = Vec::new();
+            for adm in admitted {
+                let pos = group
                     .iter()
-                    .find(|c| c.lane == lane)
+                    .position(|c| c.lane == adm.lane)
                     .expect("admitted lane came from group");
+                let cand = group.swap_remove(pos);
+                let lane = cand.lane;
                 subscribers.push(lane);
-                self.ctx.ordinary_base_deadline[crate::runtime::registry::lane_index(lane)] =
-                    Some(base_deadline);
-                self.ctx.consume_once_discovery(lane);
                 let claim = ChallengeClaim {
                     flight_id,
                     key: HostContext::discovery_key(lane),
                     control: cand.control,
                     authority_epoch: self.ctx.authority_epoch,
-                    lane_stamp: cand.lane_stamp.clone(),
+                    lane_stamp: cand.lane_stamp,
                     sequence: cand.sequence,
-                    shared_phase_locked: cand.shared_phase_locked,
+                    shared_phase_locked: effective_shared_phase_locked && cand.shared_phase_locked,
+                    shared_retry_phase,
                     activity_generation,
                 };
-                match lane {
-                    LaneId::Answer => self.lanes.answer.install_ordinary_challenge(claim),
-                    LaneId::Mine => self.lanes.mine.install_ordinary_challenge(claim),
-                    LaneId::Judge => unreachable!("judge does not stage /challenge"),
+                match cand.kind {
+                    StagedChallengeKind::Ordinary => {
+                        if let Some(base_deadline) = adm.ordinary_base_deadline {
+                            self.ctx.ordinary_base_deadline
+                                [crate::runtime::registry::lane_index(lane)] = Some(base_deadline);
+                        }
+                        self.ctx.consume_once_discovery(lane);
+                        match lane {
+                            LaneId::Answer => self.lanes.answer.install_ordinary_challenge(claim),
+                            LaneId::Mine => self.lanes.mine.install_ordinary_challenge(claim),
+                            LaneId::Judge => unreachable!("judge does not stage /challenge"),
+                        }
+                    }
+                    StagedChallengeKind::AnswerPending(key) => {
+                        self.ctx.consume_fresh(
+                            LaneId::Answer,
+                            key.operation.operation_id,
+                            FreshTarget::Pending,
+                        );
+                        self.lanes
+                            .answer
+                            .install_targeted_challenge(claim, super::answer::Target::Pending(key));
+                        targeted_identity_lanes.push(LaneId::Answer);
+                    }
+                    StagedChallengeKind::AnswerPrepared(op) => {
+                        self.ctx
+                            .consume_fresh(LaneId::Answer, op.id, FreshTarget::Prepared);
+                        self.lanes
+                            .answer
+                            .install_targeted_challenge(claim, super::answer::Target::Prepared(op));
+                        targeted_identity_lanes.push(LaneId::Answer);
+                    }
+                    StagedChallengeKind::MinePrepared(op) => {
+                        self.ctx
+                            .consume_fresh(LaneId::Mine, op.id, FreshTarget::Prepared);
+                        self.lanes.mine.install_targeted_challenge(claim, *op);
+                        targeted_identity_lanes.push(LaneId::Mine);
+                    }
                 }
             }
 
@@ -1194,6 +1479,9 @@ impl HostAccess {
                 settled: None,
                 cancelled: false,
             });
+            for lane in targeted_identity_lanes {
+                self.ctx.start_identity(lane)?;
+            }
         }
         Ok(())
     }
@@ -1231,7 +1519,7 @@ impl HostAccess {
         // completes before background reconciliation opens a shared pass stamp, preventing
         // cross-lane foreground writes from invalidating historical decay/retirement checks.
         self.ctx.reconciliation_pass = Default::default();
-        self.ctx.staged_ordinary_challenge.clear();
+        self.ctx.staged_challenges.clear();
         self.lanes
             .iter_mut()
             .try_for_each(|mut lane| lane.advance(&mut self.ctx))?;

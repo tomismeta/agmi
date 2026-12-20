@@ -122,6 +122,13 @@ def baseCadence (poll maxAge jitter : U64) (purpose : ReadPurpose) (rawStagger :
     let maxDelay := u64SatAdd base win
     { delay := delay, maxDelay := maxDelay, spreadWindow := win }
 
+def discoveryFailureBase (configured poll maxAge : U64) (ordinary : Bool) : U64 :=
+  if ordinary then
+    let nominal := u64Min poll (halfAgeCap maxAge)
+    if configured.val ≥ nominal.val then configured else nominal
+  else
+    configured
+
 def i64One : I64 := ⟨i64Bias + 1, by unfold i64Bias; decide⟩
 
 def clampDurableDeadline (input : DurableDeadlineInput) : I64 :=
@@ -433,6 +440,31 @@ theorem extension_bounded_by_policy_ceiling
     dsimp [rhsIn, partBoundNat] at hrhs
     change d.val + (optionalExtensionCap lhsIn).val ≤ m.val + (optionalExtensionCap rhsIn).val
     rw [hlhs, hrhs]
+    omega
+
+theorem discovery_failure_base_exact (configured poll maxAge : U64) :
+    let out := discoveryFailureBase configured poll maxAge true
+    out.val = max configured.val (min poll.val (max 1 (maxAge.val / 2))) ∧
+    discoveryFailureBase configured poll maxAge false = configured ∧
+    (poll.val = 0 → out = configured) ∧
+    (maxAge.val ≤ 1 → out.val = max configured.val (min poll.val 1)) ∧
+    (configured.val = u64Max → out = configured) ∧
+    (poll.val = u64Max → maxAge.val = u64Max → out.val = max configured.val (u64Max / 2)) := by
+  intro out
+  have hout : out.val = max configured.val (min poll.val (max 1 (maxAge.val / 2))) := by
+    dsimp [out, discoveryFailureBase]
+    rw [← halfAgeCap_val, ← u64Min_val]
+    split <;> omega
+  refine ⟨hout, rfl, ?_, ?_, ?_, ?_⟩
+  · intro hpoll
+    apply Fin.ext
+    omega
+  · omega
+  · intro hconfigured
+    apply Fin.ext
+    unfold u64Max at hconfigured
+    omega
+  · unfold u64Max
     omega
 
 end Agmi.Pacing

@@ -21,20 +21,9 @@ macro_rules! common_services {
             pub(super) fn new(host: &'a mut HostContext) -> Self {
                 Self { host }
             }
-            pub(super) fn observation(&self, flight: &ReadFlight) -> Result<Observation> {
-                self.host.read_observation(LaneId::$lane, flight)
-            }
             pub(super) fn observation_current(&self, observation: &Observation) -> Result<bool> {
                 self.host
                     .scoped_observation_current(LaneId::$lane, observation)
-            }
-            pub(super) fn participation(
-                &self,
-                observation: &Observation,
-                value: &Value,
-            ) -> Result<()> {
-                self.host
-                    .record_participation(LaneId::$lane, observation, value)
             }
             pub(super) fn active(&self) -> Result<bool> {
                 self.host.active(LaneId::$lane)
@@ -44,16 +33,6 @@ macro_rules! common_services {
             }
             pub(super) fn withdraw_ordinary_idle_extension(&mut self) -> Result<()> {
                 self.host.withdraw_ordinary_idle_extension(LaneId::$lane)
-            }
-            pub(super) fn finish_read(
-                &mut self,
-                flight: &ReadFlight,
-                result: Result<crate::protocol::HostedResponse>,
-            ) -> Result<Option<Response>> {
-                self.host.finish_scoped_read(LaneId::$lane, flight, result)
-            }
-            pub(super) fn cancel_read(&mut self, flight: &ReadFlight) -> Result<()> {
-                self.host.cancel_scoped_read(LaneId::$lane, flight)
             }
             pub(super) fn collect_reconciliation(&mut self) -> Result<()> {
                 self.host.collect_reconciliation(LaneId::$lane)
@@ -103,18 +82,8 @@ macro_rules! common_services {
             ) -> bool {
                 self.host.can_fresh(LaneId::$lane, id, target)
             }
-            pub(super) fn consume_fresh(
-                &mut self,
-                id: i64,
-                target: crate::runtime::host::FreshTarget,
-            ) {
-                self.host.consume_fresh(LaneId::$lane, id, target)
-            }
             pub(super) fn deadline_now(&self) -> i64 {
                 self.host.deadline_now()
-            }
-            pub(super) fn start_identity(&mut self) -> Result<()> {
-                self.host.start_identity(LaneId::$lane)
             }
         }
     };
@@ -122,13 +91,13 @@ macro_rules! common_services {
 macro_rules! challenge_services {
     ($service:ident, $lane:ident) => {
         impl $service<'_> {
-            pub(super) fn begin_targeted_discovery(&mut self) -> Result<Option<ReadFlight>> {
-                self.host.begin_challenge(LaneId::$lane)
+            pub(super) fn has_staged_challenge(&self) -> bool {
+                self.host.has_staged_challenge(LaneId::$lane)
             }
             pub(super) fn stage_ordinary_discovery(&mut self) {
                 self.host.stage_ordinary_challenge(LaneId::$lane);
             }
-            pub(super) fn take_settled_ordinary_challenge(
+            pub(super) fn take_settled_challenge(
                 &mut self,
                 claim: &ChallengeClaim,
             ) -> Option<PhysicalChallengeOutcome> {
@@ -142,21 +111,23 @@ macro_rules! challenge_services {
                 self.host
                     .finish_ordinary_challenge_claim(LaneId::$lane, claim, outcome)
             }
-            pub(super) async fn cancel_ordinary_challenge(
+            pub(super) fn finish_targeted_challenge(
+                &mut self,
+                claim: &ChallengeClaim,
+                outcome: &PhysicalChallengeOutcome,
+            ) -> Result<Option<(Challenge, Observation)>> {
+                self.host
+                    .finish_targeted_challenge_claim(LaneId::$lane, claim, outcome)
+            }
+            pub(super) async fn cancel_challenge(
                 &mut self,
                 claim: ChallengeClaim,
                 deadline: tokio::time::Instant,
+                ordinary: bool,
             ) -> Result<Option<(Challenge, Observation)>> {
                 self.host
-                    .cancel_ordinary_challenge_claim(LaneId::$lane, claim, deadline)
+                    .cancel_challenge_claim(LaneId::$lane, claim, deadline, ordinary)
                     .await
-            }
-            pub(super) fn observe_challenge(
-                &mut self,
-                flight: &ReadFlight,
-                response: &Response,
-            ) -> Result<Option<Challenge>> {
-                self.host.observe_challenge(LaneId::$lane, flight, response)
             }
         }
     };
@@ -173,6 +144,18 @@ impl AnswerServices<'_> {
     }
     pub(super) fn lane_revision(&self) -> Result<String> {
         self.host.lane_revision(LaneId::Answer)
+    }
+    pub(super) fn stage_targeted_pending(&mut self, key: PendingWorkKey) {
+        self.host.stage_challenge(
+            LaneId::Answer,
+            crate::runtime::host::StagedChallengeKind::AnswerPending(key),
+        );
+    }
+    pub(super) fn stage_targeted_prepared(&mut self, op: Operation) {
+        self.host.stage_challenge(
+            LaneId::Answer,
+            crate::runtime::host::StagedChallengeKind::AnswerPrepared(Box::new(op)),
+        );
     }
     pub(super) fn effect_busy(&self) -> bool {
         self.host.effect_busy()
@@ -339,6 +322,29 @@ impl GradeServices<'_> {
     pub(super) fn clear_fresh_pace(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
         self.host.clear_fresh_pace(LaneId::Judge, id, target)
     }
+    pub(super) fn observation(&self, flight: &ReadFlight) -> Result<Observation> {
+        self.host.read_observation(LaneId::Judge, flight)
+    }
+    pub(super) fn participation(&self, observation: &Observation, value: &Value) -> Result<()> {
+        self.host
+            .record_participation(LaneId::Judge, observation, value)
+    }
+    pub(super) fn finish_read(
+        &mut self,
+        flight: &ReadFlight,
+        result: Result<crate::protocol::HostedResponse>,
+    ) -> Result<Option<Response>> {
+        self.host.finish_scoped_read(LaneId::Judge, flight, result)
+    }
+    pub(super) fn cancel_read(&mut self, flight: &ReadFlight) -> Result<()> {
+        self.host.cancel_scoped_read(LaneId::Judge, flight)
+    }
+    pub(super) fn consume_fresh(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
+        self.host.consume_fresh(LaneId::Judge, id, target)
+    }
+    pub(super) fn start_identity(&mut self) -> Result<()> {
+        self.host.start_identity(LaneId::Judge)
+    }
     pub(super) fn config(&self) -> &JudgeConfig {
         self.host.grade_config()
     }
@@ -402,10 +408,10 @@ impl GradeServices<'_> {
     ) -> Result<Option<ReadFlight>> {
         self.host.begin_hydration(id, ordinary)
     }
-    pub(super) fn evaluate_assignment(&self, id: &str, usable: bool) -> Result<()> {
+    pub(super) fn evaluate_assignment(&mut self, id: &str, usable: bool) -> Result<()> {
         self.host.evaluate_assignment(id, usable)
     }
-    pub(super) fn evaluate_inventory(&self, usable: bool) -> Result<()> {
+    pub(super) fn evaluate_inventory(&mut self, usable: bool) -> Result<()> {
         self.host.evaluate_inventory(usable)
     }
     pub(super) fn assignment_blocker(&self, id: &str) -> Result<Option<&'static str>> {
@@ -469,6 +475,12 @@ impl GradeServices<'_> {
     }
 }
 impl MineServices<'_> {
+    pub(super) fn stage_targeted_prepared(&mut self, op: Operation) {
+        self.host.stage_challenge(
+            LaneId::Mine,
+            crate::runtime::host::StagedChallengeKind::MinePrepared(Box::new(op)),
+        );
+    }
     pub(super) fn effect_allowed(&self) -> bool {
         self.host.effect_allowed(LaneId::Mine)
     }

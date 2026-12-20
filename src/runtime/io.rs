@@ -87,75 +87,20 @@ pub(in crate::runtime) struct ChallengeClaim {
     pub lane_stamp: AdmissionStampSnapshot,
     pub sequence: u64,
     pub shared_phase_locked: bool,
+    pub shared_retry_phase: bool,
     pub activity_generation: u64,
 }
 
-pub(in crate::runtime) struct TargetedChallengeRead<T> {
-    pub flight: ReadFlight,
-    pub target: T,
-    pub buffered: Option<Result<HostedResponse>>,
-}
-
 pub(in crate::runtime) enum ChallengeReadSlot<T> {
-    Targeted(Box<TargetedChallengeRead<T>>),
+    Targeted { claim: ChallengeClaim, target: T },
     Ordinary(ChallengeClaim),
 }
 
 impl<T> ChallengeReadSlot<T> {
-    pub(in crate::runtime) fn targeted(flight: ReadFlight, target: T) -> Self {
-        Self::Targeted(Box::new(TargetedChallengeRead {
-            flight,
-            target,
-            buffered: None,
-        }))
-    }
-
-    pub(in crate::runtime) fn prepass_targeted(&mut self, host: &mut HostContext) {
-        if let Self::Targeted(slot) = self
-            && slot.buffered.is_none()
-            && let Some(result) = slot.flight.take()
-        {
-            if let Ok(hosted) = &result {
-                host.handle_challenge_auth_denial(
-                    slot.flight.authority_epoch,
-                    &hosted.context,
-                    hosted.response.status,
-                );
-            }
-            slot.buffered = Some(result);
-        }
-    }
-
-    pub(in crate::runtime) fn take_ready_targeted(
-        slot: &mut Option<Self>,
-    ) -> Option<(ReadFlight, T, Result<HostedResponse>)> {
-        if let Some(Self::Targeted(targeted)) = slot.as_mut() {
-            if targeted.buffered.is_none() {
-                let result = targeted.flight.take()?;
-                targeted.buffered = Some(result);
-            }
-            let Some(Self::Targeted(targeted)) = slot.take() else {
-                unreachable!("targeted challenge slot");
-            };
-            let TargetedChallengeRead {
-                flight,
-                target,
-                buffered,
-            } = *targeted;
-            return Some((
-                flight,
-                target,
-                buffered.expect("buffered targeted challenge"),
-            ));
-        }
-        None
-    }
-
     #[cfg(test)]
     pub(in crate::runtime) fn sequence(&self) -> u64 {
         match self {
-            Self::Targeted(slot) => slot.flight.sequence,
-            Self::Ordinary(claim) => claim.sequence,
+            Self::Targeted { claim, .. } | Self::Ordinary(claim) => claim.sequence,
         }
     }
 }
@@ -1035,9 +980,22 @@ impl HostContext {
         )
     }
 
-    pub(in crate::runtime) fn evaluate_read(&self, key: &ReadKey, usable: bool) -> Result<()> {
+    pub(in crate::runtime) fn evaluate_read(&mut self, key: &ReadKey, usable: bool) -> Result<()> {
+        self.evaluate_read_with_phase(key, usable, false)
+    }
+
+    pub(in crate::runtime) fn evaluate_read_with_phase(
+        &mut self,
+        key: &ReadKey,
+        usable: bool,
+        shared_retry_phase: bool,
+    ) -> Result<()> {
         if usable {
-            return self.store.reset_read(key);
+            self.store.reset_read(key)?;
+            if let ReadKey::Discovery { lane, .. } = key {
+                self.last_discovery_failure[crate::runtime::registry::lane_index(*lane)] = None;
+            }
+            return Ok(());
         }
         let kind = match key {
             ReadKey::Discovery { lane, .. } => *lane,
@@ -1066,11 +1024,31 @@ impl HostContext {
         } else {
             schedule.backoff_max_seconds
         };
-        self.store
-            .fail_read(key, base, cap, self.jitter(kind, "retry"))?;
-        // Failed targeted or ordinary discovery reads withdraw any known ordinary idle
-        // extension so a subsequent targeted reset cannot re-expose it.
+        let use_shared_phase = shared_retry_phase
+            && matches!(
+                key,
+                ReadKey::Discovery {
+                    lane: LaneId::Answer | LaneId::Mine,
+                    ..
+                }
+            );
+        let jitter = if use_shared_phase {
+            stagger(&self.config, schedule.jitter_seconds, "challenge:retry")
+        } else {
+            self.jitter(kind, "retry")
+        };
+        let backoff = self.store.fail_read(key, base, cap, jitter)?;
+        // Failed targeted or ordinary discovery reads record live failure anchor metadata
+        // and withdraw any known ordinary idle extension so a subsequent targeted reset
+        // cannot re-expose it.
         if let ReadKey::Discovery { lane, .. } = key {
+            self.last_discovery_failure[crate::runtime::registry::lane_index(*lane)] = backoff
+                .last_failure_at
+                .map(|failed_at| LastDiscoveryFailure {
+                    failed_at,
+                    failures: backoff.failures,
+                    shared_retry_phase: use_shared_phase,
+                });
             self.withdraw_ordinary_idle_extension(*lane)?;
         }
         Ok(())
@@ -1222,15 +1200,16 @@ impl HostContext {
     }
 
     fn observe_validated_challenge(
-        &self,
+        &mut self,
         lane: LaneId,
         key: &ReadKey,
         stamp: LaneObservationStamp,
         admission: &AdmissionStampSnapshot,
         response: &Response,
+        shared_retry_phase: bool,
     ) -> Result<Option<Challenge>> {
         let Ok(challenge) = parse_challenge(response) else {
-            self.evaluate_read(key, false)?;
+            self.evaluate_read_with_phase(key, false, shared_retry_phase)?;
             return Ok(None);
         };
         let applied = self.store.observe_lane(
@@ -1245,7 +1224,7 @@ impl HostContext {
             admission,
         )?;
         // Valid JSON with a regressed epoch is NOT usable; apply conservative read backoff.
-        self.evaluate_read(key, applied)?;
+        self.evaluate_read_with_phase(key, applied, shared_retry_phase)?;
         Ok(applied.then_some(challenge))
     }
 
@@ -1255,10 +1234,30 @@ impl HostContext {
         claim: &ChallengeClaim,
         outcome: &PhysicalChallengeOutcome,
     ) -> Result<Option<(Challenge, Observation)>> {
+        self.finish_challenge_claim(lane, claim, outcome, true)
+    }
+
+    pub(in crate::runtime) fn finish_targeted_challenge_claim(
+        &mut self,
+        lane: LaneId,
+        claim: &ChallengeClaim,
+        outcome: &PhysicalChallengeOutcome,
+    ) -> Result<Option<(Challenge, Observation)>> {
+        self.finish_challenge_claim(lane, claim, outcome, false)
+    }
+
+    fn finish_challenge_claim(
+        &mut self,
+        lane: LaneId,
+        claim: &ChallengeClaim,
+        outcome: &PhysicalChallengeOutcome,
+        ordinary: bool,
+    ) -> Result<Option<(Challenge, Observation)>> {
         if !self.claim_observation_current(lane, claim)? {
             self.store.cancel_read(&claim.key)?;
             return Ok(None);
         }
+        let shared_retry_phase = ordinary && claim.shared_retry_phase;
         match &outcome.response {
             Ok(response) => {
                 let category = crate::protocol::failure_category(response);
@@ -1276,6 +1275,7 @@ impl HostContext {
                     },
                     &claim.lane_stamp,
                     response,
+                    shared_retry_phase,
                 )?
                 else {
                     return Ok(None);
@@ -1283,9 +1283,14 @@ impl HostContext {
                 if let Some(settlement) = &outcome.class_settlement {
                     settlement.mark_valid();
                 }
+                let activity_kind = if ordinary {
+                    crate::protocol::ActivityKind::ChallengeDiscovery
+                } else {
+                    crate::protocol::ActivityKind::ChallengeTarget
+                };
                 self.record_challenge_activity(
                     claim.activity_generation,
-                    crate::protocol::ActivityKind::ChallengeDiscovery,
+                    activity_kind,
                     lane,
                     &challenge,
                 );
@@ -1302,39 +1307,44 @@ impl HostContext {
                     challenge.answered,
                 );
                 self.record_participation(lane, &observation, &assessment)?;
-                let phase = if claim.shared_phase_locked {
-                    "challenge:poll".to_owned()
-                } else {
-                    format!("{}:poll", lane.as_str())
-                };
-                self.record_ordinary_discovery_applied_with_phase(lane, now(), &phase)?;
+                if ordinary {
+                    let phase = if claim.shared_phase_locked {
+                        "challenge:poll".to_owned()
+                    } else {
+                        format!("{}:poll", lane.as_str())
+                    };
+                    self.record_ordinary_discovery_applied_with_phase(lane, now(), &phase)?;
+                    self.converge_phase_locked_challenge_deadline(lane)?;
+                }
                 Ok(Some((challenge, observation)))
             }
             Err(category) => {
                 self.store
                     .read_finished(&claim.key, None, Some(category.as_str()))?;
-                self.evaluate_read(&claim.key, false)?;
+                self.evaluate_read_with_phase(&claim.key, false, shared_retry_phase)?;
                 Ok(None)
             }
         }
     }
 
-    /// Fail-closed cancellation for a subscriber's ordinary `/challenge` claim: preserve any
-    /// already-assembled result, detach non-last subscribers without aborting siblings, abort
-    /// the last subscriber up to `deadline` (retaining the flight if not stopped or ingest fails),
-    /// settle header restrictions fail-closed, and finalize this lane's `read_state` reservation.
-    pub(in crate::runtime) async fn cancel_ordinary_challenge_claim(
+    /// Fail-closed cancellation for a subscriber's `/challenge` claim (ordinary or targeted):
+    /// preserve any already-assembled result, detach non-last subscribers without aborting
+    /// siblings, abort the last subscriber up to `deadline` (retaining the flight if not
+    /// stopped or ingest fails), settle header restrictions fail-closed, and finalize this
+    /// lane's `read_state` reservation.
+    pub(in crate::runtime) async fn cancel_challenge_claim(
         &mut self,
         lane: LaneId,
         claim: ChallengeClaim,
         deadline: tokio::time::Instant,
+        ordinary: bool,
     ) -> Result<Option<(Challenge, Observation)>> {
         let mut first_error: Option<anyhow::Error> = None;
         if let Err(err) = self.collect_physical_challenge_flights() {
             first_error = Some(err);
         }
         let result = if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
-            self.finish_ordinary_challenge_claim(lane, &claim, &outcome)
+            self.finish_challenge_claim(lane, &claim, &outcome, ordinary)
         } else if let Some(pos) = self
             .physical_challenges
             .iter()
@@ -1356,7 +1366,7 @@ impl HostContext {
                     first_error.get_or_insert(err);
                 }
                 if let Some(outcome) = self.take_settled_challenge_claim(lane, &claim) {
-                    self.finish_ordinary_challenge_claim(lane, &claim, &outcome)
+                    self.finish_challenge_claim(lane, &claim, &outcome, ordinary)
                 } else {
                     if let Some(pos) = self
                         .physical_challenges
@@ -1414,6 +1424,7 @@ impl HostContext {
                 == self.config.timeouts(LaneId::Mine).read_http_seconds
     }
 
+    #[cfg(test)]
     pub(in crate::runtime) fn observe_challenge(
         &mut self,
         kind: LaneId,
@@ -1439,6 +1450,7 @@ impl HostContext {
             },
             admission,
             response,
+            false,
         )?;
         if let Some(challenge) = &challenge {
             self.record_challenge_activity(

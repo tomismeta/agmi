@@ -384,10 +384,10 @@ async fn partial_retries_preserve_inventory_failure_and_can_continue_paging() {
             .failures,
         1
     );
-    // Move only the elapsed retry deadline; keep the failed traversal evidence.
+    // Move only the elapsed retry deadline and failure anchor; keep the failed traversal evidence.
     let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
-        "UPDATE read_state SET local_next_at=?1 WHERE owner='judge' AND purpose='discovery'",
+        "UPDATE read_state SET local_next_at=?1, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
         [now() - 1],
     )
     .unwrap();
@@ -1233,10 +1233,10 @@ async fn multi_page_discovery_recovers_read_health_without_claiming_atomic_absen
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
     tests::store(&mut runtime).fail_read(&key, 0, 0, 0).unwrap();
-    // Expire backoff timer immediately while preserving `failures > 0` so next discovery runs now.
+    // Expire backoff timer and failure anchor immediately while preserving `failures > 0` so next discovery runs now.
     let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
     db.execute(
-        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        "UPDATE read_state SET local_next_at=0, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
         [],
     )
     .unwrap();
@@ -1515,7 +1515,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
     tests::store(&mut runtime).fail_read(&key, 0, 0, 0).unwrap();
     let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
     db.execute(
-        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        "UPDATE read_state SET local_next_at=0, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
         [],
     )
     .unwrap();
@@ -1633,7 +1633,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         .unwrap();
     let db2 = rusqlite::Connection::open(_temp2.path().join("state/state.sqlite3")).unwrap();
     db2.execute(
-        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        "UPDATE read_state SET local_next_at=0, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
         [],
     )
     .unwrap();
@@ -1716,7 +1716,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         .unwrap();
     let db3 = rusqlite::Connection::open(_temp3.path().join("state/state.sqlite3")).unwrap();
     db3.execute(
-        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        "UPDATE read_state SET local_next_at=0, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
         [],
     )
     .unwrap();
@@ -1814,7 +1814,7 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         .unwrap();
     let db4 = rusqlite::Connection::open(_temp4.path().join("state/state.sqlite3")).unwrap();
     db4.execute(
-        "UPDATE read_state SET local_next_at=0 WHERE owner='judge' AND purpose='discovery'",
+        "UPDATE read_state SET local_next_at=0, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
         [],
     )
     .unwrap();

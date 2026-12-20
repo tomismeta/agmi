@@ -1569,6 +1569,15 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       Json.str (toString res.maxDelay.val),
       Json.str (toString res.spreadWindow.val)
     ])
+  | "P.failure_base" =>
+    if args.size != 4 then
+      throw "P.failure_base expects 4 arguments"
+    let configured ← parseU64 args[0]!
+    let poll ← parseU64 args[1]!
+    let maxAge ← parseU64 args[2]!
+    let ordinary ← parseBool args[3]!
+    let res := Agmi.Pacing.discoveryFailureBase configured poll maxAge ordinary
+    pure (Json.str (toString res.val))
   | "P.clamp_deadline" =>
     if args.size != 6 then
       throw "P.clamp_deadline expects 6 arguments"

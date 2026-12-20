@@ -76,6 +76,21 @@ pub(crate) enum ReconciliationService {
     Missing,
 }
 
+pub(crate) struct ChallengeBatchCandidate<'a> {
+    pub(crate) lane: LaneId,
+    /// `Some(base_deadline)` for ordinary challenge discovery; `None` for targeted preflight.
+    pub(crate) ordinary_base_deadline: Option<i64>,
+    pub(crate) ordinary_failure_jitter: u64,
+    pub(crate) expected_stamp: &'a crate::store::AdmissionStampSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedChallenge {
+    pub(crate) lane: LaneId,
+    pub(crate) ordinary_base_deadline: Option<i64>,
+    pub(crate) pre_failures: u32,
+}
+
 struct ReconciliationClaim {
     at: i64,
     service: Option<ReconciliationService>,
@@ -352,19 +367,24 @@ impl Store {
             return Ok(ReadBackoff {
                 failures: 0,
                 next_at: i64::MAX,
+                last_failure_at: None,
             });
         }
         let (owner, purpose, resource, _) = self.read_parts(key)?;
         Ok(self
             .db
             .query_row(
-                "SELECT failures,MAX(local_next_at,server_not_before,retained_conservative_floor)
+                "SELECT failures,MAX(local_next_at,server_not_before,retained_conservative_floor),last_failure_at
             FROM read_state WHERE owner=?1 AND purpose=?2 AND resource=?3 AND retired=0",
                 params![owner, purpose, resource],
                 |r| {
+                    let failures: u32 = r.get(0)?;
+                    let next_at: i64 = r.get(1)?;
+                    let last_failure_at = if failures > 0 { r.get(2)? } else { None };
                     Ok(ReadBackoff {
-                        failures: r.get(0)?,
-                        next_at: r.get(1)?,
+                        failures,
+                        next_at,
+                        last_failure_at,
                     })
                 },
             )
@@ -399,6 +419,67 @@ impl Store {
                 max_ceiling_seconds: config.ordinary_discovery_max_ceiling_seconds(lane),
             },
         ))
+    }
+
+    /// Supplemental ordinary discovery failure overlay (Section 6, C4).
+    ///
+    /// Applies ONLY to ordinary discovery demands when `backoff.failures > 0` and
+    /// `backoff.last_failure_at` is a valid non-negative timestamp at or before `now_unix`.
+    /// Targeted reads, page continuations, hydration, identity, and bound work NEVER apply this.
+    pub(crate) fn ordinary_discovery_failure_overlay(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        backoff: &ReadBackoff,
+        jitter: u64,
+        now_unix: i64,
+    ) -> Option<i64> {
+        let schedule = config.schedule(lane);
+        let configured_base = schedule
+            .discovery_retry_seconds
+            .unwrap_or(schedule.retry_seconds);
+        let configured_cap = schedule
+            .discovery_backoff_max_seconds
+            .unwrap_or(schedule.backoff_max_seconds);
+        crate::decision::pacing::ordinary_failure_overlay_deadline(
+            backoff.last_failure_at,
+            backoff.failures,
+            configured_base,
+            configured_cap,
+            schedule.poll_seconds,
+            schedule.observation_max_age_seconds,
+            jitter,
+            now_unix,
+        )
+    }
+
+    /// Effective ordinary discovery deadline combining mandatory `discovery_next_at`
+    /// with the C4 supplemental ordinary failure overlay using the caller-supplied `jitter`.
+    pub(crate) fn ordinary_discovery_next_at_with_jitter(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        backoff: &ReadBackoff,
+        jitter: u64,
+        now_unix: i64,
+    ) -> Result<i64> {
+        let mandatory = self.discovery_next_at(config, lane, backoff)?;
+        let overlay =
+            self.ordinary_discovery_failure_overlay(config, lane, backoff, jitter, now_unix);
+        Ok(overlay.map_or(mandatory, |gate| mandatory.max(gate)))
+    }
+
+    /// Conservative effective ordinary discovery deadline for projections, wake calculation,
+    /// and startup/reload (uses max configured jitter on preexisting failures).
+    pub(crate) fn ordinary_discovery_next_at(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        backoff: &ReadBackoff,
+        now_unix: i64,
+    ) -> Result<i64> {
+        let max_jitter = config.schedule(lane).jitter_seconds;
+        self.ordinary_discovery_next_at_with_jitter(config, lane, backoff, max_jitter, now_unix)
     }
 
     fn has_stamped_operation_read(&self, key: &ReadKey) -> Result<bool> {
@@ -609,16 +690,20 @@ impl Store {
         Ok(started)
     }
 
-    /// Atomically revalidate durable ordinary `/challenge` eligibility and reserve
-    /// independent `read_state` rows plus base `schedule.next_at` deadlines for a sealed
-    /// 1-or-2 lane batch inside one SQLite immediate transaction.
-    pub(crate) fn reserve_ordinary_challenge_batch(
+    /// Atomically revalidate durable `/challenge` eligibility (ordinary and/or targeted)
+    /// and reserve independent `read_state` rows inside one SQLite immediate transaction.
+    ///
+    /// Ordinary consumers enforce `ordinary_discovery_next_at_with_jitter` (mandatory floors +
+    /// C4 supplemental failure overlay) and advance `schedule.next_at` to `base_deadline`.
+    /// Targeted consumers enforce ONLY mandatory backoff & endpoint floors and NEVER touch
+    /// `schedule.next_at` or apply the ordinary failure overlay.
+    pub(crate) fn reserve_challenge_batch(
         &self,
         config: &Config,
-        candidates: &[(LaneId, i64, crate::store::AdmissionStampSnapshot)],
+        candidates: &[ChallengeBatchCandidate<'_>],
         launch_at: i64,
         eligibility_cutoff: i64,
-    ) -> Result<Vec<(LaneId, i64)>> {
+    ) -> Result<Vec<AdmittedChallenge>> {
         self.continuity()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let endpoint_floor = self.request_not_before(config, Endpoint::Challenge, None)?;
@@ -626,27 +711,44 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut admitted = Vec::with_capacity(candidates.len());
-        for (lane, base_deadline, expected_stamp) in candidates {
-            if !Self::observation_stamp_matches(&self.db, *lane, expected_stamp)? {
+        for cand in candidates {
+            if !Self::observation_stamp_matches(&self.db, cand.lane, cand.expected_stamp)? {
                 continue;
             }
             let key = ReadKey::Discovery {
-                lane: *lane,
+                lane: cand.lane,
                 source: DiscoverySource::Challenge,
             };
             let backoff = self.read_backoff(&key)?;
-            if self.discovery_next_at(config, *lane, &backoff)? > eligibility_cutoff {
+            if cand.ordinary_base_deadline.is_some() {
+                if self.ordinary_discovery_next_at_with_jitter(
+                    config,
+                    cand.lane,
+                    &backoff,
+                    cand.ordinary_failure_jitter,
+                    launch_at,
+                )? > eligibility_cutoff
+                {
+                    continue;
+                }
+            } else if backoff.next_at > eligibility_cutoff {
                 continue;
             }
             if !self.start_read_in(&key, launch_at)? {
                 continue;
             }
-            self.db.execute(
-                "INSERT INTO schedule(kind,next_at) VALUES (?1,?2)
-                 ON CONFLICT(kind) DO UPDATE SET next_at=excluded.next_at",
-                params![lane.as_str(), base_deadline],
-            )?;
-            admitted.push((*lane, *base_deadline));
+            if let Some(base_deadline) = cand.ordinary_base_deadline {
+                self.db.execute(
+                    "INSERT INTO schedule(kind,next_at) VALUES (?1,?2)
+                     ON CONFLICT(kind) DO UPDATE SET next_at=excluded.next_at",
+                    params![cand.lane.as_str(), base_deadline],
+                )?;
+            }
+            admitted.push(AdmittedChallenge {
+                lane: cand.lane,
+                ordinary_base_deadline: cand.ordinary_base_deadline,
+                pre_failures: backoff.failures,
+            });
         }
         tx.commit()?;
         Ok(admitted)
@@ -2163,7 +2265,17 @@ impl Store {
                         DiscoverySource::Challenge
                     },
                 };
-                let next = self.discovery_next_at(config, lane, &self.read_backoff(&key)?)?;
+                let backoff = self.read_backoff(&key)?;
+                let has_targeted_wait: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operations WHERE kind=?1 AND state='prepared')",
+                    [lane.as_str()],
+                    |row| row.get(0),
+                )?;
+                let next = if has_targeted_wait {
+                    self.discovery_next_at(config, lane, &backoff)?
+                } else {
+                    self.ordinary_discovery_next_at(config, lane, &backoff, current)?
+                };
                 if next > current {
                     deadline = deadline.min(next);
                 }

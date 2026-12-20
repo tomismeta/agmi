@@ -81,9 +81,7 @@ pub(crate) struct CompatibleResourceKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadSemantics {
-    OrdinaryChallenge,
-    #[cfg_attr(not(test), allow(dead_code))]
-    TargetedChallenge,
+    Challenge,
     #[cfg_attr(not(test), allow(dead_code))]
     Identity,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -218,7 +216,7 @@ mod tests {
             credential_reference: "key-a".into(),
             origin_policy_revision: "rev-1".into(),
             origin_delivery_generation: 4,
-            read_semantics: ReadSemantics::OrdinaryChallenge,
+            read_semantics: ReadSemantics::Challenge,
             endpoint: Endpoint::Challenge,
             resource: None,
             page: None,
@@ -281,14 +279,13 @@ mod tests {
     fn adapter_helpers_cover_identity_and_read_semantics_variants() {
         assert_eq!([SOURCE_IDENTITY, SOURCE_TARGET, SOURCE_ORDINARY], [0, 1, 2]);
         let variants = [
-            ReadSemantics::OrdinaryChallenge,
-            ReadSemantics::TargetedChallenge,
+            ReadSemantics::Challenge,
             ReadSemantics::Identity,
             ReadSemantics::Inventory,
             ReadSemantics::Hydration,
             ReadSemantics::Recovery,
         ];
-        assert_eq!(variants.len(), 6);
+        assert_eq!(variants.len(), 5);
         let mut clock = PlannerClock::new();
         let sample = clock.sample_raw(10_000, 1_700_000_000_000);
         let id_demand = build_identity_demand(&sample, LaneId::Answer, 1_700_000_000, true);
@@ -306,7 +303,7 @@ mod tests {
             credential_reference: "cred-1".to_owned(),
             origin_policy_revision: "rev-1".to_owned(),
             origin_delivery_generation: 2,
-            read_semantics: ReadSemantics::OrdinaryChallenge,
+            read_semantics: ReadSemantics::Challenge,
             endpoint: Endpoint::Challenge,
             resource: None,
             page: None,

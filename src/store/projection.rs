@@ -2053,8 +2053,16 @@ impl Store {
                     },
                 });
             let backoff = self.read_backoff(&key)?;
+            let targeted_discovery = op
+                .as_ref()
+                .is_some_and(|op| op.state == "prepared" || op.state == "dispatching");
             let discovery_at = match &key {
-                ReadKey::Discovery { .. } => self.discovery_next_at(config, kind, &backoff)?,
+                ReadKey::Discovery { .. } if targeted_discovery => {
+                    self.discovery_next_at(config, kind, &backoff)?
+                }
+                ReadKey::Discovery { .. } => {
+                    self.ordinary_discovery_next_at(config, kind, &backoff, at)?
+                }
                 ReadKey::Assignment { assignment_id } => backoff.next_at.max(
                     self.request_not_before(config, Endpoint::ExplorerTx, Some(assignment_id))?,
                 ),
