@@ -634,16 +634,8 @@ jobs:
           vcs_sha="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["git"]["sha1"])' "$extracted/.cargo_vcs_info.json")"
           test "$vcs_sha" = "$head_sha"
 
-          # Capture the exact extracted-crate libtest executable for updater-verify (zero 4th compile).
-          libtest_json="$package_root/libtest-artifacts.jsonl"
-          cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked --lib --no-run \
-            --target-dir "$crate_target" --message-format=json > "$libtest_json"
-          libtest_exe="$(python3 -B tools/ci-helpers.py extract-test-bin "$libtest_json" agmi --kind lib)"
-          install -m 0755 "$libtest_exe" "$package_root/updater-libtest"
-          libtest_sha="$(sha256sum "$package_root/updater-libtest" | cut -d ' ' -f 1)"
-
-          RUSTDOCFLAGS="-D warnings" cargo +1.96.0 doc --locked --lib --no-deps \
-            --manifest-path "$extracted/Cargo.toml" --target-dir "$crate_target"
+          # Build and install the extracted crate first so I/O-bound lifecycle
+          # smoke scenarios run in parallel with libtest compilation and rustdoc.
           cargo +1.96.0 install --path "$extracted" --locked \
             --target-dir "$crate_target" --root "$package_root/install"
           installed="$package_root/install/bin/agmi"
@@ -658,6 +650,17 @@ jobs:
           pid_init=$!
           python3 -B tests/lifecycle_smoke.py "$installed" --scenario prompt &
           pid_prompt=$!
+
+          # Capture the exact extracted-crate libtest executable for updater-verify (zero 4th compile).
+          libtest_json="$package_root/libtest-artifacts.jsonl"
+          cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked --lib --no-run \
+            --target-dir "$crate_target" --message-format=json > "$libtest_json"
+          libtest_exe="$(python3 -B tools/ci-helpers.py extract-test-bin "$libtest_json" agmi --kind lib)"
+          install -m 0755 "$libtest_exe" "$package_root/updater-libtest"
+          libtest_sha="$(sha256sum "$package_root/updater-libtest" | cut -d ' ' -f 1)"
+
+          RUSTDOCFLAGS="-D warnings" cargo +1.96.0 doc --locked --lib --no-deps \
+            --manifest-path "$extracted/Cargo.toml" --target-dir "$crate_target"
           wait "$pid_init"
           wait "$pid_prompt"
 
