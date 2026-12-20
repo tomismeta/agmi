@@ -3,9 +3,10 @@
 set -euo pipefail
 
 if [[ ${AGMI_MUSL_FINAL_LINK:-} = 1 ]]; then
-    unset AGMI_MUSL_FINAL_LINK
-    exec "$AGMI_MUSL_CLANG" --target=x86_64-unknown-linux-musl \
-        "-fuse-ld=$AGMI_MUSL_LLD" "$@" -Xlinker -Map -Xlinker "$AGMI_MUSL_MAP"
+  unset AGMI_MUSL_FINAL_LINK
+  exec "$AGMI_MUSL_CLANG" --target=x86_64-unknown-linux-musl \
+    "-fuse-ld=$AGMI_MUSL_LLD" "$@" -Wl,--gc-sections -Wl,--icf=safe \
+    -Xlinker -Map -Xlinker "$AGMI_MUSL_MAP"
 fi
 if [[ ${AGMI_MUSL_RUSTC_WRAPPER:-} = 1 ]]; then
     compiler=$1

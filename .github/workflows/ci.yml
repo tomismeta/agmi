@@ -369,11 +369,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/agmi-linux-musl
           key: >-
-            ${{ runner.os }}-musl-v3-rust1.96.0-zig0.17.1-zb0.24.1-llvm22.1.8-${{
-              hashFiles('Cargo.lock', 'tools/build-linux-musl.sh', 'rust-toolchain.toml')
+            ${{ runner.os }}-musl-v4-rust1.96.0-zig0.17.1-zb0.24.1-llvm22.1.8-${{
+              hashFiles('Cargo.lock', 'Cargo.toml', 'tools/build-linux-musl.sh', 'rust-toolchain.toml')
             }}
           restore-keys: |
-            ${{ runner.os }}-musl-v3-rust1.96.0-zig0.17.1-zb0.24.1-llvm22.1.8-
+            ${{ runner.os }}-musl-v4-rust1.96.0-zig0.17.1-zb0.24.1-llvm22.1.8-
       - name: Install Rust musl target and pinned Linux release tools
         run: |
           set -euo pipefail
@@ -597,9 +597,9 @@ jobs:
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ${{ runner.temp }}/agmi-crate-target
-          key: ${{ runner.os }}-crate-verify-v2-1.96.0-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-crate-verify-v3-1.96.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-crate-verify-v2-1.96.0-
+            ${{ runner.os }}-crate-verify-v3-1.96.0-
       - name: Inspect, package, document, install, and exercise extracted crate
         id: pkg
         run: |
