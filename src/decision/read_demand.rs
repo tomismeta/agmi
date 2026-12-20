@@ -1,0 +1,451 @@
+#![forbid(unsafe_code)]
+
+use crate::decision::fairness::Bid;
+
+/// Monotonic milliseconds since planner creation, saturating.
+pub(crate) type Tick = u64;
+
+pub(crate) const MAX_GROUPS: u8 = 3;
+pub(crate) const MAX_CLASSES: u8 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Urgency {
+    Blocking = 0,
+    Targeted = 1,
+    Discovery = 2,
+    Background = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadDemand {
+    /// Maximum of all mandatory/legal gates.
+    pub floor: Tick,
+    /// Revocable local due time, NOT a durable restriction.
+    pub service_at: Tick,
+    /// Scheduling target, NOT authorization.
+    pub latest_start: Tick,
+    /// Exclusive launch cutoff for a bound demand.
+    pub valid_before: Option<Tick>,
+    pub urgency: Urgency,
+    /// Adapter maps to 3-way fairness group `0..2`.
+    pub group: u8,
+    /// Dense endpoint class `0..5`, checked by adapter.
+    pub class: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub current: bool,
+    pub joinable: bool,
+    pub slot_free: bool,
+    pub pressure_until: Tick,
+    pub probe_required: bool,
+    pub probe_free: bool,
+    /// Next event/watchdog wake tick for invalid or busy resources.
+    pub reconsider_at: Tick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    Dispatch,
+    Join,
+    DeferUntil(Tick),
+    Probe,
+}
+
+/// Deterministic read-demand admission kernel (exact Section 4.2 precedence).
+pub(crate) fn admit_read(now: Tick, demand: ReadDemand, admission: Admission) -> Plan {
+    if !admission.current
+        || demand.group >= MAX_GROUPS
+        || demand.class >= MAX_CLASSES
+        || demand.valid_before.is_some_and(|cutoff| now >= cutoff)
+    {
+        return Plan::DeferUntil(admission.reconsider_at);
+    }
+
+    let due = if demand.floor >= demand.service_at {
+        demand.floor
+    } else {
+        demand.service_at
+    };
+    if due > now {
+        return Plan::DeferUntil(due);
+    }
+
+    if admission.joinable {
+        return Plan::Join;
+    }
+
+    if admission.pressure_until > now {
+        return Plan::DeferUntil(admission.pressure_until);
+    }
+
+    if !admission.slot_free || (admission.probe_required && !admission.probe_free) {
+        return Plan::DeferUntil(admission.reconsider_at);
+    }
+
+    if admission.probe_required {
+        Plan::Probe
+    } else {
+        Plan::Dispatch
+    }
+}
+
+/// Commit a 3-group fairness mask update only after a successful physical claim.
+/// Denied, stale, or out-of-range winners leave `mask` untouched.
+pub(crate) fn fair_commit_mask(
+    mask: u8,
+    winner: Option<u8>,
+    reset_mask: u8,
+    committed: bool,
+) -> u8 {
+    if !committed {
+        return mask;
+    }
+    match winner {
+        Some(w) if w < MAX_GROUPS => (mask & !(reset_mask & 0x07)) | (1u8 << w),
+        _ => mask,
+    }
+}
+
+/// Pure monotonic `Tick` -> `fairness::Bid` conversion (Section 4.2 / 10.3).
+pub(crate) fn tick_to_bid(
+    mask: u8,
+    group: u8,
+    now: Tick,
+    due_ms: Tick,
+    latest_start_ms: Tick,
+) -> Bid {
+    let served = group < MAX_GROUPS && ((mask & (1u8 << group)) != 0);
+    let slack_ms = latest_start_ms.saturating_sub(now);
+    let remaining_s = slack_ms / 1_000;
+    let subsec_ns = ((slack_ms % 1_000) as u32) * 1_000_000;
+    let due_at = i64::try_from(due_ms).unwrap_or(i64::MAX);
+    Bid {
+        served,
+        remaining_s,
+        subsec_ns,
+        due_at,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        Admission, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Tick, Urgency, admit_read,
+        fair_commit_mask,
+    };
+
+    fn any_urgency() -> Urgency {
+        match kani::any::<u8>() % 4 {
+            0 => Urgency::Blocking,
+            1 => Urgency::Targeted,
+            2 => Urgency::Discovery,
+            _ => Urgency::Background,
+        }
+    }
+
+    fn any_demand() -> ReadDemand {
+        let valid_before = if kani::any() { Some(kani::any()) } else { None };
+        ReadDemand {
+            floor: kani::any(),
+            service_at: kani::any(),
+            latest_start: kani::any(),
+            valid_before,
+            urgency: any_urgency(),
+            group: kani::any(),
+            class: kani::any(),
+        }
+    }
+
+    fn any_admission() -> Admission {
+        Admission {
+            current: kani::any(),
+            joinable: kani::any(),
+            slot_free: kani::any(),
+            pressure_until: kani::any(),
+            probe_required: kani::any(),
+            probe_free: kani::any(),
+            reconsider_at: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn d_admission() {
+        let now: Tick = kani::any();
+        let demand = any_demand();
+        let admission = any_admission();
+        let plan = admit_read(now, demand, admission);
+        let due = if demand.floor >= demand.service_at {
+            demand.floor
+        } else {
+            demand.service_at
+        };
+        let expired_cutoff = demand.valid_before.is_some_and(|c| now >= c);
+        let invalid = !admission.current
+            || demand.group >= MAX_GROUPS
+            || demand.class >= MAX_CLASSES
+            || expired_cutoff;
+
+        match plan {
+            Plan::Dispatch | Plan::Join | Plan::Probe => {
+                assert!(!invalid);
+                assert!(now >= demand.floor);
+                assert!(now >= demand.service_at);
+            }
+            Plan::DeferUntil(until) => {
+                if invalid {
+                    assert_eq!(until, admission.reconsider_at);
+                } else if due > now {
+                    assert_eq!(until, due);
+                } else if !admission.joinable && admission.pressure_until > now {
+                    assert_eq!(until, admission.pressure_until);
+                } else {
+                    assert_eq!(until, admission.reconsider_at);
+                }
+            }
+        }
+        if plan == Plan::Dispatch {
+            assert!(!admission.joinable);
+            assert!(admission.slot_free);
+            assert!(!admission.probe_required);
+            assert!(admission.pressure_until <= now);
+        }
+
+        // Required covers: dispatch, expired cutoff, future hard floor, service-only delay, stale stamp.
+        kani::cover!(plan == Plan::Dispatch);
+        kani::cover!(
+            admission.current
+                && demand.group < MAX_GROUPS
+                && demand.class < MAX_CLASSES
+                && expired_cutoff
+                && plan == Plan::DeferUntil(admission.reconsider_at)
+        );
+        kani::cover!(
+            !invalid
+                && demand.floor > now
+                && demand.floor >= demand.service_at
+                && plan == Plan::DeferUntil(demand.floor)
+        );
+        kani::cover!(
+            !invalid
+                && demand.floor <= now
+                && demand.service_at > now
+                && plan == Plan::DeferUntil(demand.service_at)
+        );
+        kani::cover!(!admission.current && plan == Plan::DeferUntil(admission.reconsider_at));
+    }
+
+    #[kani::proof]
+    fn d_join_probe() {
+        let now: Tick = kani::any();
+        let demand = any_demand();
+        let admission = any_admission();
+        let plan = admit_read(now, demand, admission);
+        let due = if demand.floor >= demand.service_at {
+            demand.floor
+        } else {
+            demand.service_at
+        };
+        let valid = admission.current
+            && demand.group < MAX_GROUPS
+            && demand.class < MAX_CLASSES
+            && !demand.valid_before.is_some_and(|c| now >= c);
+
+        assert_eq!(
+            plan == Plan::Join,
+            valid && due <= now && admission.joinable
+        );
+        assert_eq!(
+            plan == Plan::Probe,
+            valid
+                && due <= now
+                && !admission.joinable
+                && admission.pressure_until <= now
+                && admission.slot_free
+                && admission.probe_required
+                && admission.probe_free
+        );
+
+        // Required covers: eligible join with occupied slot, denied join by floor, probe grant, occupied probe deferral.
+        kani::cover!(plan == Plan::Join && !admission.slot_free);
+        kani::cover!(
+            valid && admission.joinable && demand.floor > now && plan == Plan::DeferUntil(due)
+        );
+        kani::cover!(plan == Plan::Probe);
+        kani::cover!(
+            valid
+                && due <= now
+                && !admission.joinable
+                && admission.pressure_until <= now
+                && admission.slot_free
+                && admission.probe_required
+                && !admission.probe_free
+                && plan == Plan::DeferUntil(admission.reconsider_at)
+        );
+    }
+
+    #[kani::proof]
+    fn d_fair_commit() {
+        let mask: u8 = kani::any();
+        kani::assume(mask <= 0x07);
+        let reset_mask: u8 = kani::any();
+        kani::assume(reset_mask <= 0x07);
+        let winner: Option<u8> = if kani::any() { Some(kani::any()) } else { None };
+        let committed: bool = kani::any();
+
+        let next = fair_commit_mask(mask, winner, reset_mask, committed);
+        assert!(next <= 0x07);
+
+        if !committed {
+            assert_eq!(next, mask);
+        } else if let Some(w) = winner {
+            if w < MAX_GROUPS {
+                let wbit = 1u8 << w;
+                assert_ne!(next & wbit, 0);
+                // Bits outside reset_mask and winner remain unchanged.
+                let kept = 0x07 & !reset_mask & !wbit;
+                assert_eq!(next & kept, mask & kept);
+                // Bits in reset_mask other than winner are cleared.
+                let cleared = reset_mask & !wbit;
+                assert_eq!(next & cleared, 0);
+            } else {
+                assert_eq!(next, mask);
+            }
+        } else {
+            assert_eq!(next, mask);
+        }
+
+        // Required covers: no choice, stale winner preserves bits, partial reset, reset all, slot 2 winner.
+        kani::cover!(committed && winner.is_none() && next == mask);
+        kani::cover!(!committed && winner.is_some() && next == mask && mask != 0);
+        kani::cover!(
+            committed
+                && matches!(winner, Some(0))
+                && reset_mask == 0b011
+                && mask == 0b111
+                && next == 0b101
+        );
+        kani::cover!(
+            committed
+                && matches!(winner, Some(1))
+                && reset_mask == 0b111
+                && mask == 0b111
+                && next == 0b010
+        );
+        kani::cover!(committed && matches!(winner, Some(2)) && (next & 0b100) != 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decision::fairness;
+
+    #[test]
+    fn tick_to_bid_saturates_due_and_splits_subsecond_slack() {
+        let b1 = tick_to_bid(0b010, 1, 10_000, u64::MAX, 15_345);
+        assert!(b1.served);
+        assert_eq!(b1.remaining_s, 5);
+        assert_eq!(b1.subsec_ns, 345_000_000);
+        assert_eq!(b1.due_at, i64::MAX);
+
+        let b2 = tick_to_bid(0b010, 0, 20_000, (i64::MAX as u64) + 1, 19_999);
+        assert!(!b2.served);
+        assert_eq!(b2.remaining_s, 0);
+        assert_eq!(b2.subsec_ns, 0);
+        assert_eq!(b2.due_at, i64::MAX);
+
+        let b3 = tick_to_bid(0b111, 2, 1_000, 2_500, 1_999);
+        assert!(b3.served);
+        assert_eq!(b3.remaining_s, 0);
+        assert_eq!(b3.subsec_ns, 999_000_000);
+        assert_eq!(b3.due_at, 2_500);
+
+        // Out-of-range group never panics and reports unserved.
+        let b4 = tick_to_bid(0b111, 3, 0, 10, 10);
+        assert!(!b4.served);
+    }
+
+    #[test]
+    fn fairness_round_trip_and_five_commit_bound_with_tick_to_bid() {
+        let mut mask = 0u8;
+        // Group 0 continuously eligible with large slack; groups 1 & 2 continuously urgent.
+        // Group 0 must win within 5 committed choices (Section 4.2).
+        let mut group0_wins = 0;
+        for step in 0..5u64 {
+            let now = step * 1_000;
+            let bids = [
+                Some(tick_to_bid(mask, 0, now, now, now + 60_000)),
+                Some(tick_to_bid(mask, 1, now, now, now + 100)),
+                Some(tick_to_bid(mask, 2, now, now, now + 200)),
+            ];
+            let choice = fairness::choose(&bids).unwrap();
+            if choice.winner == 0 {
+                group0_wins += 1;
+            }
+            // Denied claim leaves mask untouched.
+            assert_eq!(
+                fair_commit_mask(mask, Some(choice.winner), choice.reset_mask, false),
+                mask
+            );
+            mask = fair_commit_mask(mask, Some(choice.winner), choice.reset_mask, true);
+        }
+        assert!(group0_wins >= 1, "group 0 must win within 5 commits");
+    }
+
+    #[test]
+    fn admit_read_exact_precedence_and_bounds() {
+        let base_demand = ReadDemand {
+            floor: 100,
+            service_at: 200,
+            latest_start: 200,
+            valid_before: Some(500),
+            urgency: Urgency::Discovery,
+            group: 0,
+            class: 1,
+        };
+        let base_adm = Admission {
+            current: true,
+            joinable: false,
+            slot_free: true,
+            pressure_until: 0,
+            probe_required: false,
+            probe_free: false,
+            reconsider_at: 999,
+        };
+
+        // (a) Invalid / cutoff takes precedence even over future floor and joinable.
+        let mut d = base_demand;
+        d.floor = 1_000;
+        let mut a = base_adm;
+        a.joinable = true;
+        assert_eq!(admit_read(500, d, a), Plan::DeferUntil(999));
+
+        // (b) Floor/service due takes precedence over joinable and pressure.
+        assert_eq!(admit_read(150, base_demand, a), Plan::DeferUntil(200));
+
+        // (c) Joinable bypasses busy slot and pressure once due & valid.
+        let mut a_join = base_adm;
+        a_join.joinable = true;
+        a_join.slot_free = false;
+        a_join.pressure_until = 400;
+        assert_eq!(admit_read(200, base_demand, a_join), Plan::Join);
+
+        // (d) Pressure takes precedence over busy slot when not joinable.
+        let mut a_press = base_adm;
+        a_press.slot_free = false;
+        a_press.pressure_until = 350;
+        assert_eq!(admit_read(200, base_demand, a_press), Plan::DeferUntil(350));
+
+        // (e)-(f) Probe exclusivity and dispatch.
+        let mut a_probe = base_adm;
+        a_probe.probe_required = true;
+        a_probe.probe_free = false;
+        assert_eq!(admit_read(200, base_demand, a_probe), Plan::DeferUntil(999));
+        a_probe.probe_free = true;
+        assert_eq!(admit_read(200, base_demand, a_probe), Plan::Probe);
+        assert_eq!(admit_read(200, base_demand, base_adm), Plan::Dispatch);
+    }
+}

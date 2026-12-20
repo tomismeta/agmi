@@ -18,6 +18,8 @@ mod answer;
 mod host;
 mod judge;
 mod mine;
+pub(crate) mod read_adapter;
+pub(crate) mod read_planner;
 mod registry;
 mod services;
 use host::{

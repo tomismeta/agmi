@@ -2816,3 +2816,94 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
     let stopped_reads = crate::health::reads_projection(&cfg).unwrap();
     assert!(stopped_reads.get("request_activity").is_none());
 }
+
+#[test]
+fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
+    let (_dir, store) = fixture();
+    let cfg = Config::default();
+
+    // Seed 129 blocked receipt rows at IDs 101..=229 above an eligible Job row at ID 100.
+    // This forces >2 pages of `LIMIT 64` scanning to reach the opposite-class eligible row (H3).
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(id,kind,work_key,state,job_id,request,created_at,updated_at,generation,revision,next_at)
+             VALUES (100,'answer','200:job','queued','job-100','{\"solver\":{\"epoch\":200}}',1000,1000,1,'r',0)",
+            [],
+        )
+        .unwrap();
+    for id in 101i64..=229 {
+        let txid = format!("0x{:064x}", id);
+        store
+            .db
+            .execute(
+                "INSERT INTO operations(id,kind,work_key,state,txid,request,created_at,updated_at,generation,revision,next_at)
+                 VALUES (?1,'answer',?2,'included_pending',?3,'{\"solver\":{\"epoch\":200}}',1000,1000,1,'r',0)",
+                rusqlite::params![id, format!("200:rcpt:{id}"), txid],
+            )
+            .unwrap();
+    }
+
+    // Aggregate blocked mask (bit 7) must skip selection with ZERO persisted cursor writes (H1).
+    let mut pass = crate::store::ReconciliationPass::default();
+    let mut eph = crate::runtime::read_planner::EphemeralPartialTraversal::default();
+    let agg_mask = 1u8 << 7;
+    let empty = store
+        .reconciliation_plan_filtered(&cfg, LaneId::Answer, &mut pass, agg_mask, Some(&mut eph))
+        .unwrap();
+    assert!(empty.is_empty());
+    let head_cursor_before: Option<String> = store
+        .db
+        .query_row(
+            "SELECT cursor FROM schedule WHERE kind='reconciliation:head:answer'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(head_cursor_before.is_none());
+
+    // Partial-class block on Receipt (bit 5): Job (bit 4) stays open.
+    // Bounded LIMIT 64 pages advance ONLY ephemeral continuation cursors across calls until ID 100 is found.
+    let receipt_blocked = 1u8 << crate::runtime::read_adapter::CLASS_RECEIPT;
+    let mut found_job = None;
+    for _ in 0..4 {
+        let batch = store
+            .reconciliation_plan_filtered(
+                &cfg,
+                LaneId::Answer,
+                &mut pass,
+                receipt_blocked,
+                Some(&mut eph),
+            )
+            .unwrap();
+        if let Some((op, _)) = batch.into_iter().find(|(op, _)| op.id == 100) {
+            found_job = Some(op);
+            break;
+        }
+    }
+    let found_job = found_job.expect(
+        "ephemeral partial-class traversal must reach Job ID 100 past 129 blocked receipts",
+    );
+    assert_eq!(found_job.job_id.as_deref(), Some("job-100"));
+
+    // Persisted head_cursor / recent_cursor must remain untouched during partial-class pressure.
+    let head_cursor_during: Option<String> = store
+        .db
+        .query_row(
+            "SELECT cursor FROM schedule WHERE kind='reconciliation:head:answer'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(
+        head_cursor_during.is_none(),
+        "partial-class traversal must NOT persist head_cursor past blocked receipts"
+    );
+
+    // Reopening Receipt (`blocked_mask = 0`) resets ephemeral state and immediately selects newest receipt ID 229.
+    let reopened = store
+        .reconciliation_plan_filtered(&cfg, LaneId::Answer, &mut pass, 0, Some(&mut eph))
+        .unwrap();
+    assert_eq!(reopened.first().map(|(op, _)| op.id), Some(229));
+    assert_eq!(eph.recent_continuation_cursor, 0);
+}

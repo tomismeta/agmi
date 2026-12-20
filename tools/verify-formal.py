@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 9 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 10 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",
@@ -181,6 +181,14 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Pacing.extension_zero_when_ineligible_or_zero_cap",
     "Agmi.Pacing.extension_respects_all_caps",
     "Agmi.Pacing.extension_bounded_by_policy_ceiling",
+    # ReadDemand (7)
+    "Agmi.ReadDemand.live_requires_current",
+    "Agmi.ReadDemand.live_respects_floor",
+    "Agmi.ReadDemand.join_requires_joinable_guard",
+    "Agmi.ReadDemand.probe_requires_exclusivity",
+    "Agmi.ReadDemand.dispatch_excludes_probe",
+    "Agmi.ReadDemand.future_gate_defers",
+    "Agmi.ReadDemand.fair_commit_mask",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -254,13 +262,17 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::pacing::kani_proofs::p_ordinary_bounds_and_headroom",
         "decision::pacing::kani_proofs::p_durable_deadline_floors_and_clamp",
         "decision::pacing::kani_proofs::p_extension_caps_and_policy_ceiling",
+        # read_demand (3)
+        "decision::read_demand::kani_proofs::d_admission",
+        "decision::read_demand::kani_proofs::d_join_probe",
+        "decision::read_demand::kani_proofs::d_fair_commit",
     }
 )
 
 # Exact number of Kani harnesses containing `kani::cover!` statements (all kernels except
 # `origin_routing` and `rebind`). Kani 0.68.0 `--output-format terse` emits one
 # `** X of Y cover properties satisfied` line per harness that declares cover properties.
-EXPECTED_KANI_COVER_SUMMARIES = 47
+EXPECTED_KANI_COVER_SUMMARIES = 50
 KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 
@@ -533,7 +545,12 @@ def build_parser() -> argparse.ArgumentParser:
         "lean",
         help="Scan Lean sources for forbidden constructs and verify exact #print axioms inventory",
     )
-    p_lean.add_argument("lean_dir", help="Path to formal/lean directory")
+    p_lean.add_argument(
+        "lean_dir",
+        nargs="?",
+        default=pathlib.Path(__file__).resolve().parents[1] / "formal" / "lean",
+        help="Path to formal/lean directory (defaults to this checkout)",
+    )
     p_lean.set_defaults(func=cmd_lean)
 
     p_kani = sub.add_parser(

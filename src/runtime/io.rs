@@ -244,10 +244,11 @@ impl Recovery {
         &mut self,
         runtime: &mut HostContext,
         kind: LaneId,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if runtime.stopping() || self.reads.len() >= 2 {
-            return Ok(());
+            return Ok(0);
         }
+        let claimed_before = self.reads.len();
         // Run-once owns its entry selection. Later fresh bindings must not
         // displace that finite plan when the live priority order changes.
         let operations = if let Some(plan) = runtime.once.as_ref() {
@@ -263,13 +264,29 @@ impl Recovery {
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
+            let blocked_mask = runtime.protocol.blocked_classes_mask();
+            let pressure_gen = runtime.protocol.pressure_generation();
+            let group = crate::runtime::read_adapter::lane_group(kind);
+            let eph = runtime
+                .planner
+                .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
             runtime
                 .store
-                .reconciliation_plan(&runtime.config, kind, &mut runtime.reconciliation_pass)?
+                .reconciliation_plan_filtered(
+                    &runtime.config,
+                    kind,
+                    &mut runtime.reconciliation_pass,
+                    blocked_mask,
+                    Some(eph),
+                )?
                 .into_iter()
                 .map(|(op, service)| (op, Some(service)))
                 .collect()
         };
+        let sample = runtime.planner.sample_clock();
+        if sample.at_max_tick() {
+            return Ok(0);
+        }
         for (op, service) in operations {
             if runtime.stopping() || self.reads.len() >= 2 {
                 break;
@@ -297,18 +314,6 @@ impl Recovery {
                 continue;
             };
             let flight = if let Some(service) = service {
-                let meta = runtime.meta(Some(kind), Some(&key), None, None)?;
-                let sequence = runtime.sequence;
-                if !runtime.store.reconciliation_read_claimed(
-                    &runtime.config,
-                    kind,
-                    &key,
-                    service,
-                    (runtime.authority_epoch, sequence),
-                    &mut runtime.reconciliation_pass,
-                )? {
-                    continue;
-                }
                 let activity_kind = match (endpoint, service) {
                     (
                         Endpoint::Job,
@@ -324,6 +329,87 @@ impl Recovery {
                     (Endpoint::Receipt, _) => crate::protocol::ActivityKind::ReceiptCurrent,
                     _ => HostContext::infer_activity_kind(kind, &key, endpoint, None),
                 };
+                // Pure read-demand admission before lease & SQLite claim.
+                let demand = crate::runtime::read_adapter::build_recovery_demand(
+                    &sample,
+                    kind,
+                    endpoint,
+                    op.next_at,
+                    op.next_at,
+                    service == crate::store::ReconciliationService::Recent,
+                );
+                let pressure = runtime
+                    .protocol
+                    .class_pressure_state(endpoint, sample.now_tick);
+                let admission = crate::runtime::read_adapter::build_admission(
+                    &sample,
+                    !runtime.stopping() && !runtime.reload_blocked,
+                    false,
+                    self.reads.len() < 2,
+                    pressure,
+                    None,
+                );
+                match runtime.planner.admit(sample.now_tick, demand, admission) {
+                    crate::decision::read_demand::Plan::Dispatch
+                    | crate::decision::read_demand::Plan::Probe => {}
+                    crate::decision::read_demand::Plan::DeferUntil(_)
+                    | crate::decision::read_demand::Plan::Join => {
+                        runtime.record_activity(
+                            activity_kind,
+                            crate::net::traffic::Counter::Deferred,
+                            1,
+                        );
+                        continue;
+                    }
+                }
+                // H4: Synchronously reserve route/breaker lease BEFORE SQLite claim.
+                let Some(lease) = runtime.protocol.reserve_read_lease(endpoint) else {
+                    runtime.record_activity(
+                        activity_kind,
+                        crate::net::traffic::Counter::Deferred,
+                        1,
+                    );
+                    continue;
+                };
+                let meta = runtime.meta(Some(kind), Some(&key), None, None)?;
+                let sequence = runtime.sequence;
+                if !runtime.store.reconciliation_read_claimed(
+                    &runtime.config,
+                    kind,
+                    &key,
+                    service,
+                    (runtime.authority_epoch, sequence),
+                    &mut runtime.reconciliation_pass,
+                )? {
+                    drop(lease);
+                    continue;
+                }
+                // Advance ephemeral partial-class cursor past a claimed fair/missing op.
+                let blocked_mask = runtime.protocol.blocked_classes_mask();
+                let pressure_gen = runtime.protocol.pressure_generation();
+                let group = crate::runtime::read_adapter::lane_group(kind);
+                let eph =
+                    runtime
+                        .planner
+                        .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
+                match service {
+                    crate::store::ReconciliationService::Recent
+                        if eph.recent_continuation_cursor == op.id.saturating_add(1) =>
+                    {
+                        eph.recent_continuation_cursor = op.id;
+                    }
+                    crate::store::ReconciliationService::Fair
+                        if eph.fair_continuation_cursor == op.id.saturating_add(1) =>
+                    {
+                        eph.fair_continuation_cursor = op.id;
+                    }
+                    crate::store::ReconciliationService::Missing
+                        if eph.missing_continuation_cursor == op.id.saturating_add(1) =>
+                    {
+                        eph.missing_continuation_cursor = op.id;
+                    }
+                    _ => {}
+                }
                 Some(runtime.launch_reserved_read(
                     kind,
                     key.clone(),
@@ -332,6 +418,7 @@ impl Recovery {
                     None,
                     (meta, sequence),
                     activity_kind,
+                    Some(lease),
                 )?)
             } else {
                 runtime.launch_read(kind, key.clone(), endpoint, Some(resource), None)?
@@ -343,7 +430,7 @@ impl Recovery {
                 self.reads.push(RecoveryRead { op, flight });
             }
         }
-        Ok(())
+        Ok(self.reads.len().saturating_sub(claimed_before))
     }
 
     pub(in crate::runtime) async fn cancel(
@@ -427,51 +514,8 @@ impl HostContext {
         resource: Option<&str>,
         offset: Option<u64>,
     ) -> Result<Option<ReadFlight>> {
-        let cutoff = self.deadline_now();
-        if self.stopping()
-            || self
-                .store
-                .request_not_before(&self.config, endpoint, resource)?
-                > cutoff
-            || self.store.read_backoff(&key)?.next_at > cutoff
-        {
-            return Ok(None);
-        }
-        let meta = self.meta(Some(kind), Some(&key), None, None)?;
-        let sequence = self.sequence;
-        let started = if !self.controller && matches!(key, ReadKey::Operation { .. }) {
-            self.store.manual_recovery_read_started(
-                &self.config,
-                kind,
-                &key,
-                (self.authority_epoch, sequence),
-            )?
-        } else if matches!(key, ReadKey::Operation { .. }) {
-            self.store.reconciliation_read_started(
-                &self.config,
-                kind,
-                &key,
-                self.authority_epoch,
-                sequence,
-                &mut self.reconciliation_pass,
-            )?
-        } else {
-            self.store.read_started(&key)?
-        };
-        if !started {
-            return Ok(None);
-        }
         let activity_kind = Self::infer_activity_kind(kind, &key, endpoint, offset);
-        self.launch_reserved_read(
-            kind,
-            key,
-            endpoint,
-            resource,
-            offset,
-            (meta, sequence),
-            activity_kind,
-        )
-        .map(Some)
+        self.launch_read_with_activity(kind, key, endpoint, resource, offset, activity_kind)
     }
 
     pub(in crate::runtime) fn launch_read_with_activity(
@@ -493,6 +537,11 @@ impl HostContext {
         {
             return Ok(None);
         }
+        // H4: Reserve synchronous route/breaker lease BEFORE any SQLite claim.
+        let Some(lease) = self.protocol.reserve_read_lease(endpoint) else {
+            self.record_activity(activity_kind, crate::net::traffic::Counter::Deferred, 1);
+            return Ok(None);
+        };
         let meta = self.meta(Some(kind), Some(&key), None, None)?;
         let sequence = self.sequence;
         let started = if !self.controller && matches!(key, ReadKey::Operation { .. }) {
@@ -515,6 +564,7 @@ impl HostContext {
             self.store.read_started(&key)?
         };
         if !started {
+            drop(lease);
             return Ok(None);
         }
         self.launch_reserved_read(
@@ -525,6 +575,7 @@ impl HostContext {
             offset,
             (meta, sequence),
             activity_kind,
+            Some(lease),
         )
         .map(Some)
     }
@@ -567,6 +618,7 @@ impl HostContext {
         offset: Option<u64>,
         (meta, sequence): (RequestMeta, u64),
         activity_kind: crate::protocol::ActivityKind,
+        lease: Option<crate::net::origins::RouteLease>,
     ) -> Result<ReadFlight> {
         let deadline = ReadDeadline::seconds(if key == ReadKey::Identity {
             self.config.identity.read_http_seconds
@@ -598,30 +650,61 @@ impl HostContext {
         let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
         let header_slot = header_restrictions.clone();
         let task = tokio::spawn(async move {
-            let result = if let Some(offset) = offset {
-                protocol
-                    .assignment_page_with_header_slot_token_and_activity(
-                        offset,
-                        100,
-                        deadline,
-                        meta,
-                        header_slot,
-                        fence_token,
-                        flight_activity,
-                    )
-                    .await
-            } else {
-                protocol
-                    .get_with_header_slot_token_and_activity(
-                        endpoint,
-                        resource.as_deref(),
-                        deadline,
-                        meta,
-                        header_slot,
-                        fence_token,
-                        flight_activity,
-                    )
-                    .await
+            let result = match (offset, lease) {
+                (Some(offset), Some(lease)) => {
+                    protocol
+                        .assignment_page_with_lease(
+                            offset,
+                            100,
+                            deadline,
+                            meta,
+                            header_slot,
+                            fence_token,
+                            flight_activity,
+                            lease,
+                        )
+                        .await
+                }
+                (Some(offset), None) => {
+                    protocol
+                        .assignment_page_with_header_slot_token_and_activity(
+                            offset,
+                            100,
+                            deadline,
+                            meta,
+                            header_slot,
+                            fence_token,
+                            flight_activity,
+                        )
+                        .await
+                }
+                (None, Some(lease)) => {
+                    protocol
+                        .get_with_lease(
+                            endpoint,
+                            resource.as_deref(),
+                            deadline,
+                            meta,
+                            header_slot,
+                            fence_token,
+                            flight_activity,
+                            lease,
+                        )
+                        .await
+                }
+                (None, None) => {
+                    protocol
+                        .get_with_header_slot_token_and_activity(
+                            endpoint,
+                            resource.as_deref(),
+                            deadline,
+                            meta,
+                            header_slot,
+                            fence_token,
+                            flight_activity,
+                        )
+                        .await
+                }
             };
             let _ = sender.send((Instant::now(), result));
             wake.notify_one();

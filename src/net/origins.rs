@@ -8,8 +8,20 @@ use anyhow::{Result, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static NEXT_ROUTER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_router_token() -> u64 {
+    loop {
+        let token = NEXT_ROUTER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if token != 0 {
+            return token;
+        }
+    }
+}
 
 pub const MAX_FALLBACK_ORIGINS: usize = 3;
 pub const MAX_CANDIDATE_ORIGINS: usize = 1 + MAX_FALLBACK_ORIGINS;
@@ -677,6 +689,7 @@ struct RouterState {
     window_buckets: [[MinuteBucket; WINDOW_BUCKET_COUNT]; MAX_CANDIDATE_ORIGINS],
     generation: u64,
     router_epoch: u64,
+    router_token: u64,
     observation_generation: u64,
     telemetry_revision: u64,
     window_telemetry_revision: u64,
@@ -699,6 +712,7 @@ impl Default for RouterState {
             window_buckets: [[MinuteBucket::default(); WINDOW_BUCKET_COUNT]; MAX_CANDIDATE_ORIGINS],
             generation: 0,
             router_epoch: 0,
+            router_token: 0,
             observation_generation: 0,
             telemetry_revision: 0,
             window_telemetry_revision: 0,
@@ -841,20 +855,56 @@ impl AttemptPlan {
     }
 }
 
+/// Synchronous, non-cloneable RAII route/probe lease obtained BEFORE SQLite read
+/// reservation and transferred into async protocol execution (Section 4.2 H4).
+/// Dropping the lease releases all acquired probe/pressure scopes cleanly.
+pub struct RouteLease {
+    attempt_plan: AttemptPlan,
+    router_token: u64,
+    endpoint_class_id: u8,
+}
+
+impl RouteLease {
+    pub fn router_token(&self) -> u64 {
+        self.router_token
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn endpoint_class_id(&self) -> u8 {
+        self.endpoint_class_id
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_primary_probe(&self) -> bool {
+        self.attempt_plan.is_primary_probe()
+    }
+
+    pub fn into_attempt_plan(self) -> AttemptPlan {
+        self.attempt_plan
+    }
+}
+
 pub struct OriginRouter {
     plan: OriginPlan,
     state: Arc<Mutex<RouterState>>,
     fence: Arc<RetryAdmissionFence>,
     router_epoch: u64,
+    router_token: u64,
 }
 
 impl OriginRouter {
     pub fn new(plan: OriginPlan, fence: Arc<RetryAdmissionFence>) -> Self {
+        let router_token = next_router_token();
+        let state = RouterState {
+            router_token,
+            ..RouterState::default()
+        };
         Self {
             plan,
-            state: Arc::new(Mutex::new(RouterState::default())),
+            state: Arc::new(Mutex::new(state)),
             fence,
             router_epoch: 0,
+            router_token,
         }
     }
 
@@ -864,6 +914,59 @@ impl OriginRouter {
 
     pub fn fence(&self) -> &Arc<RetryAdmissionFence> {
         &self.fence
+    }
+
+    pub fn router_token(&self) -> u64 {
+        self.router_token
+    }
+
+    /// Synchronously obtain a generation-bound read route lease before SQLite claim.
+    /// No router mutex spans SQLite, callbacks, or I/O.
+    pub fn reserve_read_lease(&self, endpoint_class_id: u8) -> Option<RouteLease> {
+        if let Ok(guard) = self.state.lock()
+            && guard.router_token != self.router_token
+        {
+            return None;
+        }
+        let attempt_plan = self.begin_at(Instant::now(), true);
+        Some(RouteLease {
+            attempt_plan,
+            router_token: self.router_token,
+            endpoint_class_id,
+        })
+    }
+
+    /// Verify that a pre-reserved `RouteLease` still belongs to the live router generation.
+    pub fn lease_is_current(&self, lease: &RouteLease) -> bool {
+        let token = lease.router_token();
+        if token == 0 || token != self.router_token() {
+            return false;
+        }
+        match self.state.lock() {
+            Ok(guard) => guard.router_token == token,
+            // Poisoned mutex fails open for breaker/lease gating (Section 5).
+            Err(_) => true,
+        }
+    }
+
+    /// Read-only mask of currently blocked (non-probe-eligible open) endpoint classes.
+    /// Populated by Wave 3 circuit breakers; healthy (`0`) in Wave 2.
+    pub fn blocked_classes_mask(&self) -> u8 {
+        0
+    }
+
+    /// Monotonic pressure generation token used to reset ephemeral partial-class cursors.
+    pub fn pressure_generation(&self) -> u64 {
+        self.router_token
+    }
+
+    /// Planner-facing pressure state for one dense endpoint class (`0..=5`).
+    pub(crate) fn class_pressure_state(
+        &self,
+        _endpoint_class_id: u8,
+        _now_tick: u64,
+    ) -> crate::runtime::read_planner::ClassPressureState {
+        crate::runtime::read_planner::ClassPressureState::default()
     }
 
     /// Reconfigure the router across a hot reload while ALWAYS retaining the account's
@@ -880,11 +983,14 @@ impl OriginRouter {
                 || self.plan.read_attempt_seconds() != new_plan.read_attempt_seconds()
                 || self.plan.connect_timeout_seconds() != new_plan.connect_timeout_seconds();
             let mut next_epoch = self.router_epoch;
+            let mut next_token = self.router_token;
             if let Ok(mut guard) = self.state.lock() {
                 if policy_changed {
                     guard.router_epoch = guard.router_epoch.saturating_add(1);
                     guard.generation = guard.generation.saturating_add(1);
                     guard.probe_in_flight = false;
+                    next_token = next_router_token();
+                    guard.router_token = next_token;
                 }
                 next_epoch = guard.router_epoch;
                 if new_plan.sticky_seconds() == 0 {
@@ -911,12 +1017,18 @@ impl OriginRouter {
                 state: Arc::clone(&self.state),
                 fence: Arc::clone(&self.fence),
                 router_epoch: next_epoch,
+                router_token: next_token,
             }
         } else {
             self.fence.revoke_authority();
-            let mut fresh = RouterState::default();
+            let fresh_token = next_router_token();
+            let mut fresh = RouterState {
+                router_token: fresh_token,
+                ..RouterState::default()
+            };
             if let Ok(mut prev) = self.state.lock() {
                 prev.router_epoch = prev.router_epoch.saturating_add(1);
+                prev.router_token = 0;
                 prev.probe_in_flight = false;
                 fresh.observation_generation = prev.observation_generation.saturating_add(1);
                 fresh.telemetry_revision = prev.telemetry_revision.saturating_add(1);
@@ -927,6 +1039,7 @@ impl OriginRouter {
                 state: Arc::new(Mutex::new(fresh)),
                 fence: Arc::clone(&self.fence),
                 router_epoch: 0,
+                router_token: fresh_token,
             }
         }
     }

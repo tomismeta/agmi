@@ -76,6 +76,7 @@ impl HostAccess {
                 last_activity_telemetry_revision: None,
                 traffic: Arc::new(crate::net::traffic::TrafficCounter::new(now())),
                 traffic_digests: TrafficDigestTracker::default(),
+                planner: crate::runtime::read_planner::ReadPlanner::new(),
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
                 last_wait: std::array::from_fn(|_| None),
@@ -930,7 +931,7 @@ impl HostAccess {
 
         struct PreparedCandidate {
             lane: LaneId,
-            read_http_seconds: u64,
+            resource_key: crate::runtime::read_adapter::CompatibleResourceKey,
             deadline: crate::protocol::ReadDeadline,
             control: Control,
             lane_stamp: AdmissionStampSnapshot,
@@ -979,9 +980,25 @@ impl HostAccess {
             let base_deadline = launch_at
                 .saturating_add(crate::decision::pacing::sat_i64(delay))
                 .saturating_add(1);
+            let resource_key = crate::runtime::read_adapter::CompatibleResourceKey {
+                authority_instance: self.ctx.authority_instance.clone(),
+                authority_epoch: self.ctx.authority_epoch,
+                account_generation: control.generation,
+                credential_instance: self.ctx.protocol.credential_instance(),
+                credential_reference: self.ctx.protocol.credential_reference().to_owned(),
+                origin_policy_revision: self.ctx.origin_policy_revision.clone(),
+                origin_delivery_generation: self.ctx.protocol.origin_router().delivery_generation(),
+                read_semantics: crate::runtime::read_adapter::ReadSemantics::OrdinaryChallenge,
+                endpoint: Endpoint::Challenge,
+                resource: None,
+                page: None,
+                timeout_seconds: read_http_seconds,
+                causal_barrier_epoch: None,
+                restriction_scope: "challenge",
+            };
             prepared.push(PreparedCandidate {
                 lane,
-                read_http_seconds,
+                resource_key,
                 deadline,
                 control,
                 lane_stamp,
@@ -994,15 +1011,14 @@ impl HostAccess {
             return Ok(());
         }
 
-        // Partition prepared candidates into sealed physical groups (size 1 or 2).
-        // Within one synchronous flush, network, account, credential, authority epoch,
-        // and origin policy are identical across candidates; only read_http_seconds can differ.
+        // Partition prepared candidates into sealed physical groups (size 1 or 2)
+        // certified by exact adapter-owned CompatibleResourceKey equality.
         let mut groups: Vec<Vec<PreparedCandidate>> = Vec::new();
         for cand in prepared {
             if coalesce_enabled
                 && let Some(group) = groups
                     .iter_mut()
-                    .find(|g| g[0].read_http_seconds == cand.read_http_seconds)
+                    .find(|g| g[0].resource_key == cand.resource_key)
             {
                 group.push(cand);
             } else {
@@ -1010,8 +1026,53 @@ impl HostAccess {
             }
         }
 
+        let sample = self.ctx.planner.sample_clock();
+        if sample.at_max_tick() {
+            return Ok(());
+        }
         for group in groups {
-            // Prepare all fallible metadata and heartbeat BEFORE committing SQLite reservation.
+            // Pure read-demand admission gate for the physical group leader before reservation.
+            let pressure = self
+                .ctx
+                .protocol
+                .class_pressure_state(Endpoint::Challenge, sample.now_tick);
+            let leader_demand = crate::runtime::read_adapter::build_discovery_demand(
+                &sample,
+                group[0].lane,
+                Endpoint::Challenge,
+                launch_at,
+                launch_at,
+                false,
+                None,
+                group[0].resource_key.timeout_seconds,
+            );
+            let leader_admission = crate::runtime::read_adapter::build_admission(
+                &sample,
+                !self.ctx.stopping() && !self.ctx.reload_blocked,
+                false,
+                true,
+                pressure,
+                None,
+            );
+            match self
+                .ctx
+                .planner
+                .admit(sample.now_tick, leader_demand, leader_admission)
+            {
+                crate::decision::read_demand::Plan::Dispatch
+                | crate::decision::read_demand::Plan::Probe => {}
+                crate::decision::read_demand::Plan::DeferUntil(_)
+                | crate::decision::read_demand::Plan::Join => {
+                    self.ctx.record_activity(
+                        crate::protocol::ActivityKind::ChallengeDiscovery,
+                        crate::net::traffic::Counter::Deferred,
+                        group.len() as u64,
+                    );
+                    continue;
+                }
+            }
+
+            // Prepare all fallible metadata and heartbeat BEFORE acquiring lease & SQLite reservation.
             let physical_meta = if group.len() == 1 {
                 let single_lane = group[0].lane;
                 let single_key = HostContext::discovery_key(single_lane);
@@ -1021,6 +1082,16 @@ impl HostAccess {
                 self.ctx.meta(None, None, None, None)?
             };
             self.ctx.heartbeat()?;
+
+            // H4: Synchronously obtain generation-bound RouteLease BEFORE SQLite batch claim.
+            let Some(lease) = self.ctx.protocol.reserve_read_lease(Endpoint::Challenge) else {
+                self.ctx.record_activity(
+                    crate::protocol::ActivityKind::ChallengeDiscovery,
+                    crate::net::traffic::Counter::Deferred,
+                    group.len() as u64,
+                );
+                continue;
+            };
 
             let batch_inputs: Vec<(LaneId, i64, AdmissionStampSnapshot)> = group
                 .iter()
@@ -1033,6 +1104,7 @@ impl HostAccess {
                 eligibility_cutoff,
             )?;
             if admitted.is_empty() {
+                drop(lease);
                 continue;
             }
 
@@ -1058,6 +1130,7 @@ impl HostAccess {
                 .flight_activity(crate::protocol::ActivityKind::ChallengeDiscovery);
             let protocol = Arc::clone(&self.ctx.protocol);
             let wake = Arc::clone(&self.ctx.wake);
+            // H4 step (3): Capture fence token AFTER SQLite qualification and BEFORE async handoff.
             let fence_token = protocol.capture_fence_token();
             let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
             let header_slot = header_restrictions.clone();
@@ -1068,7 +1141,7 @@ impl HostAccess {
                 self.ctx.next_physical_challenge_id.saturating_add(1);
             let task = tokio::spawn(async move {
                 let result = protocol
-                    .get_with_header_slot_token_and_activity(
+                    .get_with_lease(
                         Endpoint::Challenge,
                         None,
                         deadline,
@@ -1076,6 +1149,7 @@ impl HostAccess {
                         header_slot,
                         fence_token,
                         flight_activity,
+                        lease,
                     )
                     .await;
                 let _ = sender.send((Instant::now(), result));
@@ -1163,9 +1237,44 @@ impl HostAccess {
             .try_for_each(|mut lane| lane.advance(&mut self.ctx))?;
         self.flush_staged_ordinary_challenge()?;
         self.ctx.reconciliation_pass = Default::default();
-        let result = LaneId::ALL
-            .into_iter()
-            .try_for_each(|lane| self.ctx.poll_reconciliation(lane));
+        let sample = self.ctx.planner.sample_clock();
+        let mut remaining = [true; LaneId::COUNT];
+        let mut result: Result<()> = Ok(());
+        for _ in 0..LaneId::COUNT {
+            let mut offers = [None; LaneId::COUNT];
+            for (idx, &active) in remaining.iter().enumerate() {
+                if active && self.ctx.recovery[idx].reads.len() < 2 {
+                    offers[idx] = Some(crate::runtime::read_planner::GroupOffer {
+                        due_ms: sample.now_tick,
+                        latest_start_ms: sample.now_tick,
+                        source: 0,
+                    });
+                }
+            }
+            let Some(choice) = self
+                .ctx
+                .planner
+                .choose_recovery_group(sample.now_tick, &offers)
+            else {
+                break;
+            };
+            let idx = choice.winner as usize;
+            remaining[idx] = false;
+            let lane = LaneId::ALL[idx];
+            match self.ctx.poll_reconciliation(lane) {
+                Ok(claimed) => {
+                    self.ctx.planner.commit_recovery_choice(
+                        Some(choice.winner),
+                        choice.reset_mask,
+                        claimed > 0,
+                    );
+                }
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
         self.ctx.reconciliation_pass = Default::default();
         result?;
         self.ctx.record_admission_observations(&self.lanes)?;

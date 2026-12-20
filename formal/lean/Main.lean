@@ -1161,6 +1161,50 @@ private def encodeRBProtocolOutcome (o : Agmi.Rebind.ProtocolOutcome) : Json :=
   | .refused r => Json.arr #[Json.num 1, encodeRBRefuse r]
   | .outcomeUncertain => Json.arr #[Json.num 2]
 
+private def parseReadDemand (j : Json) : Except String Agmi.ReadDemand.ReadDemand := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 7 then
+      throw "D.ReadDemand expects 7 elements"
+    let floor ← parseU64 elems[0]!
+    let serviceAt ← parseU64 elems[1]!
+    let latestStart ← parseU64 elems[2]!
+    let validBefore ← parseOption parseU64 elems[3]!
+    let ordinal ← parseU8 elems[4]!
+    let urgency ← match ordinal.val with
+      | 0 => pure Agmi.ReadDemand.Urgency.blocking
+      | 1 => pure Agmi.ReadDemand.Urgency.targeted
+      | 2 => pure Agmi.ReadDemand.Urgency.discovery
+      | 3 => pure Agmi.ReadDemand.Urgency.background
+      | _ => throw "invalid D.Urgency"
+    let group ← parseU8 elems[5]!
+    let «class» ← parseU8 elems[6]!
+    pure { floor, serviceAt, latestStart, validBefore, urgency, group, «class» }
+  | _ => throw "expected array for D.ReadDemand"
+
+private def parseAdmission (j : Json) : Except String Agmi.ReadDemand.Admission := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 7 then
+      throw "D.Admission expects 7 elements"
+    let current ← parseBool elems[0]!
+    let joinable ← parseBool elems[1]!
+    let slotFree ← parseBool elems[2]!
+    let pressureUntil ← parseU64 elems[3]!
+    let probeRequired ← parseBool elems[4]!
+    let probeFree ← parseBool elems[5]!
+    let reconsiderAt ← parseU64 elems[6]!
+    pure { current, joinable, slotFree, pressureUntil, probeRequired, probeFree, reconsiderAt }
+  | _ => throw "expected array for D.Admission"
+
+private def encodeReadPlan (plan : Agmi.ReadDemand.Plan) : Json :=
+  let (code, tick) : Fin 256 × Option U64 := match plan with
+    | .dispatch => (0, none)
+    | .join => (1, none)
+    | .deferUntil t => (2, some t)
+    | .probe => (3, none)
+  Json.arr #[encodeU8 code, encodeOption encodeU64 tick]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -1497,6 +1541,21 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       eligible := eligible
     }
     pure (Json.str (toString res.val))
+  | "D.plan" =>
+    if args.size != 3 then
+      throw "D.plan expects 3 arguments"
+    let now ← parseU64 args[0]!
+    let demand ← parseReadDemand args[1]!
+    let admission ← parseAdmission args[2]!
+    pure (encodeReadPlan (Agmi.ReadDemand.admitRead now demand admission))
+  | "D.mask" =>
+    if args.size != 4 then
+      throw "D.mask expects 4 arguments"
+    let mask ← parseU8 args[0]!
+    let winner ← parseOption parseU8 args[1]!
+    let resetMask ← parseU8 args[2]!
+    let committed ← parseBool args[3]!
+    pure (encodeU8 (Agmi.ReadDemand.fairCommitMask mask winner resetMask committed))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

@@ -477,6 +477,7 @@ struct QueryRequest<'a> {
     effect_cutoff: Option<EffectDispatchCutoff>,
     fence_token: Option<RetryFenceToken>,
     activity: Option<FlightActivity>,
+    pre_reserved_lease: Option<crate::net::origins::RouteLease>,
 }
 
 struct RequestExecutionPlan {
@@ -490,6 +491,7 @@ struct RequestExecutionPlan {
     fence_token: RetryFenceToken,
     effect_cutoff: Option<EffectDispatchCutoff>,
     activity: Option<FlightActivity>,
+    pre_reserved_lease: Option<crate::net::origins::RouteLease>,
 }
 
 impl Protocol {
@@ -640,6 +642,33 @@ impl Protocol {
         self.router.fence().capture_token()
     }
 
+    pub(crate) fn reserve_read_lease(
+        &self,
+        endpoint: Endpoint,
+    ) -> Option<crate::net::origins::RouteLease> {
+        let class_id = crate::runtime::read_adapter::endpoint_class(endpoint)?;
+        self.router.reserve_read_lease(class_id)
+    }
+
+    pub(crate) fn blocked_classes_mask(&self) -> u8 {
+        self.router.blocked_classes_mask()
+    }
+
+    pub(crate) fn pressure_generation(&self) -> u64 {
+        self.router.pressure_generation()
+    }
+
+    pub(crate) fn class_pressure_state(
+        &self,
+        endpoint: Endpoint,
+        now_tick: u64,
+    ) -> crate::runtime::read_planner::ClassPressureState {
+        let Some(class_id) = crate::runtime::read_adapter::endpoint_class(endpoint) else {
+            return crate::runtime::read_planner::ClassPressureState::default();
+        };
+        self.router.class_pressure_state(class_id, now_tick)
+    }
+
     pub(crate) fn origin_router(&self) -> &OriginRouter {
         &self.router
     }
@@ -651,7 +680,7 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
-        self.get_with_slot(endpoint, parameter, deadline, meta, None, None, None)
+        self.get_with_slot(endpoint, parameter, deadline, meta, None, None, None, None)
             .await
     }
 
@@ -696,6 +725,32 @@ impl Protocol {
             Some(header_slot),
             Some(fence_token),
             activity,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn get_with_lease(
+        &self,
+        endpoint: Endpoint,
+        parameter: Option<&str>,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+        fence_token: RetryFenceToken,
+        activity: Option<FlightActivity>,
+        lease: crate::net::origins::RouteLease,
+    ) -> Result<HostedResponse> {
+        self.get_with_slot(
+            endpoint,
+            parameter,
+            deadline,
+            meta,
+            Some(header_slot),
+            Some(fence_token),
+            activity,
+            Some(lease),
         )
         .await
     }
@@ -710,6 +765,7 @@ impl Protocol {
         header_slot: Option<HeaderRestrictionsSlot>,
         fence_token: Option<RetryFenceToken>,
         activity: Option<FlightActivity>,
+        pre_reserved_lease: Option<crate::net::origins::RouteLease>,
     ) -> Result<HostedResponse> {
         ensure!(
             !endpoint.is_effect(),
@@ -735,6 +791,7 @@ impl Protocol {
             effect_cutoff: None,
             fence_token,
             activity,
+            pre_reserved_lease,
         })?
         .await
     }
@@ -747,7 +804,7 @@ impl Protocol {
         deadline: ReadDeadline,
         meta: RequestMeta,
     ) -> Result<HostedResponse> {
-        self.assignment_page_with_slot(offset, limit, deadline, meta, None, None, None)
+        self.assignment_page_with_slot(offset, limit, deadline, meta, None, None, None, None)
             .await
     }
 
@@ -792,6 +849,32 @@ impl Protocol {
             Some(header_slot),
             Some(fence_token),
             activity,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assignment_page_with_lease(
+        &self,
+        offset: u64,
+        limit: u64,
+        deadline: ReadDeadline,
+        meta: RequestMeta,
+        header_slot: HeaderRestrictionsSlot,
+        fence_token: RetryFenceToken,
+        activity: Option<FlightActivity>,
+        lease: crate::net::origins::RouteLease,
+    ) -> Result<HostedResponse> {
+        self.assignment_page_with_slot(
+            offset,
+            limit,
+            deadline,
+            meta,
+            Some(header_slot),
+            Some(fence_token),
+            activity,
+            Some(lease),
         )
         .await
     }
@@ -806,6 +889,7 @@ impl Protocol {
         header_slot: Option<HeaderRestrictionsSlot>,
         fence_token: Option<RetryFenceToken>,
         activity: Option<FlightActivity>,
+        pre_reserved_lease: Option<crate::net::origins::RouteLease>,
     ) -> Result<HostedResponse> {
         ensure!((1..=100).contains(&limit), "invalid inventory page bounds");
         self.request_query(QueryRequest {
@@ -819,6 +903,7 @@ impl Protocol {
             effect_cutoff: None,
             fence_token,
             activity,
+            pre_reserved_lease,
         })?
         .await
     }
@@ -875,6 +960,7 @@ impl Protocol {
             effect_cutoff,
             fence_token: None,
             activity,
+            pre_reserved_lease: None,
         })
     }
 
@@ -947,6 +1033,7 @@ impl Protocol {
             effect_cutoff,
             fence_token,
             activity,
+            pre_reserved_lease,
         } = req;
         let urls = self.build_candidate_urls(endpoint, parameter, page)?;
         if endpoint.authenticated() && self.key.is_none() {
@@ -970,6 +1057,7 @@ impl Protocol {
             fence_token: fence_token.unwrap_or_else(|| self.router.fence().capture_token()),
             effect_cutoff,
             activity,
+            pre_reserved_lease,
         };
         // Validate request construction synchronously before returning (preserves dispatch preflight).
         let _ = Self::build_attempt_request(&self.client, &plan, self.key.as_ref(), 0, deadline)?;
@@ -1055,7 +1143,7 @@ impl Protocol {
     async fn complete_request(
         client: Client,
         router: Arc<OriginRouter>,
-        plan: RequestExecutionPlan,
+        mut plan: RequestExecutionPlan,
         key: Option<HeaderValue>,
         context: RequestContext,
         header_slot: Option<HeaderRestrictionsSlot>,
@@ -1067,7 +1155,15 @@ impl Protocol {
             .map(HeaderValue::to_str)
             .transpose()
             .map_err(|_| anyhow::anyhow!("invalid internal credential encoding"))?;
-        let mut attempt_plan = router.begin(!plan.is_effect);
+        let mut attempt_plan = if let Some(lease) = plan.pre_reserved_lease.take() {
+            if !router.lease_is_current(&lease) {
+                drop(lease);
+                return Err(anyhow::Error::new(ReadFailure::Request));
+            }
+            lease.into_attempt_plan()
+        } else {
+            router.begin(!plan.is_effect)
+        };
         let endpoint_class = attempt_plan.endpoint_class();
         let Some(mut current_origin) = attempt_plan.take_next_origin() else {
             return Err(anyhow::anyhow!(ReadFailure::Request));

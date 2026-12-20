@@ -1133,3 +1133,29 @@ fn wave3_rolling_15m_1h_windows_primary_only_aging_latency_and_preference_explan
     let rt: OriginDeliveryWindowsSnapshot = serde_json::from_value(val.clone()).unwrap();
     assert_eq!(rt, sticky_snap);
 }
+
+#[test]
+fn wave2_route_lease_monotonic_token_invalidates_single_origin_reconfigure() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan1 = OriginPlan::primary_only(url("https://primary.example"));
+    let router1 = OriginRouter::new(plan1.clone(), Arc::clone(&fence));
+    assert_ne!(router1.router_token(), 0);
+
+    let lease1 = router1.reserve_read_lease(1).expect("lease reserved");
+    assert_eq!(lease1.router_token(), router1.router_token());
+    assert_eq!(lease1.endpoint_class_id(), 1);
+    assert!(!lease1.is_primary_probe());
+    assert!(router1.lease_is_current(&lease1));
+
+    // Single-origin reconfigure must allocate a fresh monotonic router token (N-M4),
+    // invalidating any pre-reconfigure lease on BOTH the new and old router instances.
+    let router2 = router1.reconfigure(plan1, false);
+    assert_ne!(router2.router_token(), 0);
+    assert_ne!(router2.router_token(), router1.router_token());
+    assert!(!router2.lease_is_current(&lease1));
+    assert!(!router1.lease_is_current(&lease1));
+
+    let lease2 = router2.reserve_read_lease(1).expect("new lease reserved");
+    assert!(router2.lease_is_current(&lease2));
+    assert!(!router1.lease_is_current(&lease2));
+}

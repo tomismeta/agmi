@@ -1240,7 +1240,7 @@ impl Store {
         lane: LaneId,
         pass: &mut ReconciliationPass,
     ) -> Result<Vec<Operation>> {
-        self.reconciliation_selection_in(config, lane, now(), pass)?
+        self.reconciliation_selection_filtered_in(config, lane, now(), pass, 0, None)?
             .into_iter()
             .map(|(id, _)| {
                 self.operation(id)?
@@ -1249,22 +1249,34 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn reconciliation_plan(
+    /// Reconciliation selection with pre-selection pressure gate (H1) and partial-class
+    /// ephemeral traversal (H3). `blocked_classes_mask` uses bit `1 << class` (`4=job`,
+    /// `5=receipt`, bit `7=aggregate`).
+    pub(crate) fn reconciliation_plan_filtered(
         &self,
         config: &Config,
         lane: LaneId,
         pass: &mut ReconciliationPass,
+        blocked_classes_mask: u8,
+        ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
     ) -> Result<Vec<(Operation, ReconciliationService)>> {
-        self.reconciliation_selection_in(config, lane, now(), pass)?
-            .into_iter()
-            .map(|(id, service)| {
-                Ok((
-                    self.operation(id)?
-                        .context("recovery operation disappeared")?,
-                    service,
-                ))
-            })
-            .collect()
+        self.reconciliation_selection_filtered_in(
+            config,
+            lane,
+            now(),
+            pass,
+            blocked_classes_mask,
+            ephemeral,
+        )?
+        .into_iter()
+        .map(|(id, service)| {
+            Ok((
+                self.operation(id)?
+                    .context("recovery operation disappeared")?,
+                service,
+            ))
+        })
+        .collect()
     }
 
     #[cfg(test)]
@@ -1527,6 +1539,7 @@ impl Store {
         self.reconciliation_selection_in(config, lane, at, &mut ReconciliationPass::default())
     }
 
+    #[cfg(test)]
     fn reconciliation_selection_in(
         &self,
         config: &Config,
@@ -1534,6 +1547,36 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
     ) -> Result<Vec<(i64, ReconciliationService)>> {
+        self.reconciliation_selection_filtered_in(config, lane, at, pass, 0, None)
+    }
+
+    pub(crate) fn reconciliation_selection_filtered_in(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        at: i64,
+        pass: &mut ReconciliationPass,
+        blocked_classes_mask: u8,
+        mut ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
+    ) -> Result<Vec<(i64, ReconciliationService)>> {
+        const AGGREGATE_BLOCKED_BIT: u8 = 1 << 7;
+        let blocked_job =
+            (blocked_classes_mask & (1 << crate::runtime::read_adapter::CLASS_JOB)) != 0;
+        let blocked_receipt =
+            (blocked_classes_mask & (1 << crate::runtime::read_adapter::CLASS_RECEIPT)) != 0;
+        let aggregate_blocked = (blocked_classes_mask & AGGREGATE_BLOCKED_BIT) != 0;
+
+        // Pre-selection pressure gate (H1): when aggregate or both recovery classes are
+        // blocked, skip selection completely with ZERO SQLite cursor writes.
+        if aggregate_blocked || (blocked_job && blocked_receipt) {
+            return Ok(Vec::new());
+        }
+
+        let partial_class = blocked_job ^ blocked_receipt;
+        if !partial_class && let Some(eph) = ephemeral.as_deref_mut() {
+            eph.reset();
+        }
+
         // Selection may advance past ineligible rows, but only a successful
         // claim may consume an eligible fair or missing candidate.
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -1596,6 +1639,13 @@ impl Store {
                     if id == exclude || missing != missing_only || !eligible {
                         continue;
                     }
+                    // Column 7 is `o.txid`: `Some` => receipt read, `None` => job read.
+                    if partial_class {
+                        let is_receipt = row.get::<_, Option<String>>(7)?.is_some();
+                        if (is_receipt && blocked_receipt) || (!is_receipt && blocked_job) {
+                            continue;
+                        }
+                    }
                     let fact = inspection::PageFact::from_row_with_id(id, row, 3)?;
                     if !snapshot.eval_settlement_closed(&fact)
                         && !self.reconciliation_delayed_fact_in(
@@ -1639,42 +1689,109 @@ impl Store {
                 )
                 .optional()?
                 .unwrap_or(0);
-            // New work jumps ahead immediately; otherwise continue the recent
-            // walk rather than repeatedly classifying the newest missing page.
-            let cursor = if newest > head { 0 } else { recent.1 };
-            let (candidate, last) = select(cursor, 0, false)?;
-            // Keep ready recent work on its reserved cadence. Only an empty
-            // eligible page advances this walk; ordinary history has its own.
-            recent_cursor = Some(candidate.map_or(last, |id| id.saturating_add(1)));
-            if newest > head {
-                head_cursor = Some(newest);
-            }
-            if let Some(candidate) = candidate {
-                candidates.push((candidate, ReconciliationService::Recent));
+            if partial_class {
+                // Partial-class ephemeral traversal (H3): keep descending pagination progress
+                // in memory so blocked heads do not starve older eligible opposite-class rows,
+                // and NEVER advance persisted `head_cursor` or `recent_cursor` past blocked work.
+                let cursor = if let Some(eph) = ephemeral.as_deref_mut() {
+                    if newest > eph.seen_newest_id {
+                        eph.seen_newest_id = newest;
+                        eph.recent_continuation_cursor = 0;
+                    }
+                    if eph.recent_continuation_cursor > 0 {
+                        eph.recent_continuation_cursor
+                    } else if newest > head {
+                        0
+                    } else {
+                        recent.1
+                    }
+                } else if newest > head {
+                    0
+                } else {
+                    recent.1
+                };
+                let (candidate, last) = select(cursor, 0, false)?;
+                if let Some(eph) = ephemeral.as_deref_mut() {
+                    eph.recent_continuation_cursor =
+                        candidate.map_or(last, |id| id.saturating_add(1));
+                }
+                if let Some(candidate) = candidate {
+                    candidates.push((candidate, ReconciliationService::Recent));
+                }
+            } else {
+                // New work jumps ahead immediately; otherwise continue the recent
+                // walk rather than repeatedly classifying the newest missing page.
+                let cursor = if newest > head { 0 } else { recent.1 };
+                let (candidate, last) = select(cursor, 0, false)?;
+                // Keep ready recent work on its reserved cadence. Only an empty
+                // eligible page advances this walk; ordinary history has its own.
+                recent_cursor = Some(candidate.map_or(last, |id| id.saturating_add(1)));
+                if newest > head {
+                    head_cursor = Some(newest);
+                }
+                if let Some(candidate) = candidate {
+                    candidates.push((candidate, ReconciliationService::Recent));
+                }
             }
         }
         if fair.0 <= at {
             let exclude = candidates.first().map_or(0, |(id, _)| *id);
-            let (ordinary, ordinary_last) = select(fair.1, exclude, false)?;
-            // Missing work owns a separate descending walk. Alternation and
-            // its sparse service floor are independent of traversal progress.
-            let historical = if missing.0 <= at && (!fair.2 || ordinary.is_none()) {
-                let (candidate, last) = select(missing.1, exclude, true)?;
-                missing_cursor = Some(candidate.map_or(last, |id| id.saturating_add(1)));
-                candidate
+            if partial_class {
+                let fair_start = ephemeral
+                    .as_deref()
+                    .filter(|e| e.fair_continuation_cursor > 0)
+                    .map_or(fair.1, |e| e.fair_continuation_cursor);
+                let (ordinary, ordinary_last) = select(fair_start, exclude, false)?;
+                let historical = if missing.0 <= at && (!fair.2 || ordinary.is_none()) {
+                    let missing_start = ephemeral
+                        .as_deref()
+                        .filter(|e| e.missing_continuation_cursor > 0)
+                        .map_or(missing.1, |e| e.missing_continuation_cursor);
+                    let (candidate, last) = select(missing_start, exclude, true)?;
+                    if let Some(eph) = ephemeral.as_deref_mut() {
+                        eph.missing_continuation_cursor =
+                            candidate.map_or(last, |id| id.saturating_add(1));
+                    }
+                    candidate
+                } else {
+                    None
+                };
+                if let Some(eph) = ephemeral {
+                    eph.fair_continuation_cursor =
+                        ordinary.map_or(ordinary_last, |id| id.saturating_add(1));
+                }
+                if let Some(candidate) = historical.or(ordinary) {
+                    candidates.push((
+                        candidate,
+                        if historical.is_some() {
+                            ReconciliationService::Missing
+                        } else {
+                            ReconciliationService::Fair
+                        },
+                    ));
+                }
             } else {
-                None
-            };
-            fair_cursor = Some(ordinary.map_or(ordinary_last, |id| id.saturating_add(1)));
-            if let Some(candidate) = historical.or(ordinary) {
-                candidates.push((
-                    candidate,
-                    if historical.is_some() {
-                        ReconciliationService::Missing
-                    } else {
-                        ReconciliationService::Fair
-                    },
-                ));
+                let (ordinary, ordinary_last) = select(fair.1, exclude, false)?;
+                // Missing work owns a separate descending walk. Alternation and
+                // its sparse service floor are independent of traversal progress.
+                let historical = if missing.0 <= at && (!fair.2 || ordinary.is_none()) {
+                    let (candidate, last) = select(missing.1, exclude, true)?;
+                    missing_cursor = Some(candidate.map_or(last, |id| id.saturating_add(1)));
+                    candidate
+                } else {
+                    None
+                };
+                fair_cursor = Some(ordinary.map_or(ordinary_last, |id| id.saturating_add(1)));
+                if let Some(candidate) = historical.or(ordinary) {
+                    candidates.push((
+                        candidate,
+                        if historical.is_some() {
+                            ReconciliationService::Missing
+                        } else {
+                            ReconciliationService::Fair
+                        },
+                    ));
+                }
             }
         }
         // With one free flight, the older unserved cadence wins. Claiming it
@@ -1686,14 +1803,16 @@ impl Store {
         drop(stmt);
         // Delay our cursor writes until all source reuse checks have finished.
         let before_writes = self.db.total_changes();
-        for (name, cursor) in [
-            (&recent_name, recent_cursor),
-            (&head_name, head_cursor),
-            (&fair_name, fair_cursor),
-            (&missing_name, missing_cursor),
-        ] {
-            if let Some(cursor) = cursor {
-                self.set_reconciliation_cursor(name, cursor)?;
+        if !partial_class {
+            for (name, cursor) in [
+                (&recent_name, recent_cursor),
+                (&head_name, head_cursor),
+                (&fair_name, fair_cursor),
+                (&missing_name, missing_cursor),
+            ] {
+                if let Some(cursor) = cursor {
+                    self.set_reconciliation_cursor(name, cursor)?;
+                }
             }
         }
         self.reconciliation_own_writes(pass, before_writes);

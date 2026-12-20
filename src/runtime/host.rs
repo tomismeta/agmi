@@ -903,6 +903,7 @@ pub(super) struct HostContext {
     last_activity_telemetry_revision: Option<(u64, i64, bool)>,
     traffic: Arc<crate::net::traffic::TrafficCounter>,
     traffic_digests: TrafficDigestTracker,
+    planner: crate::runtime::read_planner::ReadPlanner,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
     fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
     last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
@@ -921,6 +922,7 @@ impl HostContext {
     pub(in crate::runtime) fn reset_traffic(&mut self) {
         self.traffic.reset(now());
         self.traffic_digests.clear();
+        self.planner.reset_for_generation();
         self.last_activity_telemetry_revision = None;
     }
 
@@ -935,6 +937,15 @@ impl HostContext {
                 kind as usize,
             )
         })
+    }
+
+    pub(in crate::runtime) fn record_activity(
+        &self,
+        kind: crate::protocol::ActivityKind,
+        counter: crate::net::traffic::Counter,
+        delta: u64,
+    ) {
+        self.record_activity_for_gen(self.traffic.generation(), kind, counter, delta);
     }
 
     pub(in crate::runtime) fn record_activity_for_gen(

@@ -6,6 +6,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod origin_routing;
 pub(crate) mod outcome;
 pub(crate) mod pacing;
+pub(crate) mod read_demand;
 pub(crate) mod rebind;
 pub(crate) mod reconciliation;
 pub(crate) mod update_policy;
