@@ -129,6 +129,13 @@ impl HostContext {
 impl HostAccess {
     pub(in crate::runtime) fn flush_staged_ordinary_challenge(&mut self) -> Result<()> {
         let staged = std::mem::take(&mut self.ctx.staged_challenges);
+        self.flush_staged_challenges(staged)
+    }
+
+    pub(in crate::runtime) fn flush_staged_challenges(
+        &mut self,
+        staged: Vec<StagedChallenge>,
+    ) -> Result<()> {
         if staged.is_empty() || self.ctx.stopping() || self.ctx.reload_blocked {
             return Ok(());
         }

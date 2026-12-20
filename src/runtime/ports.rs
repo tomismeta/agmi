@@ -119,17 +119,59 @@ impl HostContext {
         };
         Ok(!self.read_preflight_open(&key, endpoint, None)?)
     }
-    pub(in crate::runtime) fn config(&self) -> &Config {
-        &self.config
-    }
-
     pub(in crate::runtime) fn has_preparation(&self, lane: LaneId) -> Result<bool> {
         Ok(self.store.preparation(lane)?.is_some())
     }
-    pub(in crate::runtime) fn prepared_target_ready(&self, lane: LaneId) -> Result<bool> {
-        Ok(self.current_preparation_peek(lane)?.is_some_and(|op| {
-            op.next_at <= self.deadline_now() && self.can_fresh(lane, op.id, FreshTarget::Prepared)
-        }))
+    pub(in crate::runtime) fn defer_reads(&self) -> Option<u8> {
+        self.defer_reads
+    }
+    pub(in crate::runtime) fn can_stage_inventory(
+        &self,
+        offset: Option<u64>,
+        targeted: bool,
+        blocked_mask: u8,
+    ) -> Result<bool> {
+        if !self.endpoint_class_open(Endpoint::Assignments, blocked_mask) {
+            return Ok(false);
+        }
+        if !targeted && offset.unwrap_or(0) == 0 {
+            let backoff = self
+                .store
+                .read_backoff(&Self::discovery_key(LaneId::Judge))?;
+            if self.ordinary_discovery_next_at(LaneId::Judge, &backoff)? > self.deadline_now() {
+                return Ok(false);
+            }
+        }
+        self.read_preflight_open(
+            &Self::discovery_key(LaneId::Judge),
+            Endpoint::Assignments,
+            None,
+        )
+    }
+    pub(in crate::runtime) fn can_stage_hydration(
+        &self,
+        id: &str,
+        ordinary: bool,
+        blocked_mask: u8,
+    ) -> Result<bool> {
+        if !self.endpoint_class_open(Endpoint::ExplorerTx, blocked_mask) {
+            return Ok(false);
+        }
+        if ordinary
+            && self
+                .once
+                .as_ref()
+                .is_some_and(|plan| plan.lane(LaneId::Judge).hydrations >= 2)
+        {
+            return Ok(false);
+        }
+        self.read_preflight_open(
+            &ReadKey::Assignment {
+                assignment_id: id.into(),
+            },
+            Endpoint::ExplorerTx,
+            Some(id),
+        )
     }
     pub(in crate::runtime) fn effect_busy(&self) -> bool {
         self.effect.is_some()

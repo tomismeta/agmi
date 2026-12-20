@@ -83,6 +83,10 @@ impl HostContext {
             && !self.stopping()
             && !self.reload_blocked
         {
+            if self.defer_reads.is_some() {
+                self.deferred_identity_lanes |= 1u8 << super::registry::lane_index(kind);
+                return Ok(());
+            }
             if self.controller && self.once.is_none() {
                 let sample = self.planner.sample_clock();
                 if sample.at_max_tick() {

@@ -3003,17 +3003,12 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         rusqlite::params![t0 + 600, t0 - 10, ctrl_gen],
     )
     .unwrap();
-    assert!(
-        !rt.lanes
-            .probe_bid(
-                LaneId::Answer,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target,
+    assert_ne!(
+        rt.stage_and_bid_lane(LaneId::Answer).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target),
         "P2-03: prepared op with future next_at must NOT offer SOURCE_TARGET"
     );
+    rt.ctx.staged_challenges.clear();
 
     db.execute(
         "INSERT OR REPLACE INTO read_state (owner, purpose, resource, retired, failures, in_flight, started_at, finished_at, last_failure_at, local_next_at, server_not_before, retained_conservative_floor)
@@ -3510,15 +3505,9 @@ async fn adapter_refinement_traversal_blocking_cache_and_targets() {
         }
     }
 
-    assert!(
-        !rt.lanes
-            .probe_bid(
-                LaneId::Answer,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target
+    assert_ne!(
+        rt.stage_and_bid_lane(LaneId::Answer).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
     let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let judge_req = serde_json::json!({
@@ -3533,15 +3522,9 @@ async fn adapter_refinement_traversal_blocking_cache_and_targets() {
         rusqlite::params![judge_req, t0 - 10, ctrl_gen],
     )
     .unwrap();
-    assert!(
-        !rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target
+    assert_ne!(
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
     let judge_rev = rt.ctx.config.lane_revision(LaneId::Judge).unwrap();
     db.execute(
@@ -3549,15 +3532,9 @@ async fn adapter_refinement_traversal_blocking_cache_and_targets() {
         [&judge_rev],
     )
     .unwrap();
-    assert!(
-        !rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target
+    assert_ne!(
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
     db.execute("UPDATE operations SET state='prepared' WHERE id=301", [])
         .unwrap();
@@ -3567,17 +3544,11 @@ async fn adapter_refinement_traversal_blocking_cache_and_targets() {
     )
     .unwrap();
     drop(db);
-    assert!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target
+    assert_eq!(
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert_eq!(
         rt.lanes.read_source(LaneId::Judge),
         Some(crate::runtime::read_adapter::SOURCE_TARGET)
@@ -3587,17 +3558,11 @@ async fn adapter_refinement_traversal_blocking_cache_and_targets() {
         rt.collect().await.unwrap();
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target
+    assert_eq!(
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert_eq!(
         rt.lanes.read_source(LaneId::Judge),
         Some(crate::runtime::read_adapter::SOURCE_TARGET)
@@ -4335,18 +4300,12 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
     )
     .unwrap();
     drop(db);
-    assert!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap()
-            .target,
+    assert_eq!(
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target),
         "M-03: prepared Judge op without inventory must offer launchable target"
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     let wait_j = tokio::time::Instant::now() + Duration::from_secs(3);
     while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < wait_j {
         rt.collect().await.unwrap();
@@ -4354,17 +4313,11 @@ async fn final_r2_heartbeat_pass_participation_judge_confirm_absent_reserve_and_
     }
     assert_eq!(judge_asgn_hits.load(Ordering::Relaxed), 1);
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::NONE,
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        None,
         "M-03: atomic complete negative inventory resolves locally via ConfirmAbsent and must NOT bid for a probe"
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert_eq!(
         judge_asgn_hits.load(Ordering::Relaxed),
         1,
@@ -4681,6 +4634,9 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
                         1 => format!(
                             r#"{{"assignments":[{{"answer_txid":"{tl_id}","answer_epoch":500,"answer":"alpha","words":["alpha"]}}],"has_more":false}}"#
                         ),
+                        3 => format!(
+                            r#"{{"assignments":[{{"answer_txid":"{oa_id}","answer_epoch":500,"answer":"a","words":[],"pending_meta":{{"expires_at_epoch":501}}}},{{"answer_txid":"{th_id}","answer":"alpha","words":["alpha"],"pending_meta":{{"expires_at_epoch":509}}}}],"has_more":false}}"#
+                        ),
                         _ => format!(
                             r#"{{"assignments":[{{"answer_txid":"{th_id}","answer":"alpha","words":["alpha"]}}],"has_more":false}}"#
                         ),
@@ -4743,18 +4699,12 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     drop(db);
 
     mode.store(0, Ordering::Relaxed);
-    assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::TARGET
-    );
     for expected_hits in 1..=2 {
-        rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+        assert_eq!(
+            rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+            Some(crate::runtime::registry::StagedReadKind::Target)
+        );
+        rt.flush_staged_lane_read(LaneId::Judge).unwrap();
         let dl = tokio::time::Instant::now() + Duration::from_secs(3);
         while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
             rt.collect().await.unwrap();
@@ -4763,17 +4713,11 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         assert_eq!(asgn_hits.load(Ordering::Relaxed), expected_hits);
     }
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::NONE,
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        None,
         "R3-M1: terminal multi-page Page::Partial (more=false) is paced by plan() and must NOT bid as launchable"
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert_eq!(
         asgn_hits.load(Ordering::Relaxed),
         2,
@@ -4809,16 +4753,10 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     drop(db);
     mode.store(1, Ordering::Relaxed);
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::TARGET
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     let dl = tokio::time::Instant::now() + Duration::from_secs(3);
     while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
         rt.collect().await.unwrap();
@@ -4826,17 +4764,11 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     }
     assert_eq!(asgn_hits.load(Ordering::Relaxed), 3);
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::NONE,
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        None,
         "R4-L4: current assignment with answer_epoch consumes locally and must NOT bid for a probe"
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert!(
         rt.lanes.read_source(LaneId::Judge).is_none()
             && asgn_hits.load(Ordering::Relaxed) == 3
@@ -4884,17 +4816,11 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         .set_authority_epoch(rt.ctx.authority_epoch)
         .unwrap();
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::NONE,
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        None,
         "R4-L4: stale targeted inventory gets paced in plan() pre-step and must NOT bid as launchable"
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert_eq!(
         asgn_hits.load(Ordering::Relaxed),
         4,
@@ -4955,16 +4881,10 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     drop(db);
     mode.store(2, Ordering::Relaxed);
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::TARGET
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target)
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     let dl = tokio::time::Instant::now() + Duration::from_secs(3);
     while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
         rt.collect().await.unwrap();
@@ -4972,14 +4892,8 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     }
     assert_eq!(asgn_hits.load(Ordering::Relaxed), 5);
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::TARGET,
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target),
         "R4-L4: found assignment without answer_epoch requires hydration GET and MUST report launchable target"
     );
     rt.ctx.controller = false;
@@ -4988,17 +4902,11 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         "R5-L2: non-controller host must mark Judge inactive while preserving admission stamp"
     );
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::TARGET,
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target),
         "R4-M1: inactive fallback targeted hydration MUST still report launchable target"
     );
-    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
     assert_eq!(
         rt.lanes.read_source(LaneId::Judge),
         Some(crate::runtime::read_adapter::SOURCE_TARGET),
@@ -5044,22 +4952,65 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     rt.lanes.judge.ready = None;
     rt.ctx.controller = true;
 
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute("DELETE FROM operation_evidence", []).unwrap();
+    db.execute("DELETE FROM read_state", []).unwrap();
+    db.execute("DELETE FROM operations", []).unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, state, request, payload, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (915, 'judge', ?1, 'prepared', ?2, ?3, ?4, ?4, ?4, ?5, ?6, 1)",
+        rusqlite::params![
+            target_hydrate,
+            req_912,
+            payload_912,
+            t0 - 10,
+            ctrl_gen,
+            judge_rev
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+         VALUES (915, ?1, '{}', ?2, ?2, '{}')",
+        rusqlite::params![
+            serde_json::json!({"lane_revision": judge_rev}).to_string(),
+            t0 - 10
+        ],
+    )
+    .unwrap();
+    drop(db);
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::Target),
+        "R6-L1: live targeted hydration inventory must bid Target before pause"
+    );
     let gate = crate::store::AccountAdmissionGuard::acquire(&rt.ctx.config).unwrap();
     rt.ctx.store.set_paused(true, &gate).unwrap();
     assert!(
         !rt.ctx.active(LaneId::Judge).unwrap(),
-        "R5-L2: supported set_paused(true) must bump generation and mark Judge inactive"
+        "R6-L1: supported set_paused(true) must bump generation and mark Judge inactive"
     );
+    let tx_before_pause = tx_hits.load(Ordering::Relaxed);
+    let asgn_before_pause = asgn_hits.load(Ordering::Relaxed);
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::NONE,
-        "R5-L2: real operator pause must invalidate prior targeted inventory and bid NONE"
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        None,
+        "R6-L1: real operator pause must invalidate live targeted inventory and stage nothing"
+    );
+    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
+    assert_eq!(
+        (
+            tx_hits.load(Ordering::Relaxed),
+            asgn_hits.load(Ordering::Relaxed)
+        ),
+        (tx_before_pause, asgn_before_pause),
+        "R6-L1: paused live targeted inventory invalidation must launch zero HTTP reads"
     );
     rt.ctx.store.set_paused(false, &gate).unwrap();
     let ctrl_gen = rt.ctx.store.control().unwrap().generation;
@@ -5155,13 +5106,6 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         0,
         "R5-M1: Assignments class must remain open while ExplorerTx hydration is blocked"
     );
-    assert_eq!(
-        rt.lanes
-            .probe_bid(LaneId::Judge, &rt.ctx, blocked_mask)
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid::NONE,
-        "R5-M1: class-blocked Judge target must suppress both target AND overdue ordinary head bids"
-    );
     rt.ctx.config.capabilities.answer.mode = Mode::Active;
     rt.ctx.config.capabilities.answer.schedule.poll_seconds = 300;
     rt.ctx
@@ -5228,28 +5172,15 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         .protocol
         .origin_router()
         .open_aggregate_probe_ready_for_test();
-    let paused_mask = rt.ctx.protocol.blocked_classes_mask();
     assert_eq!(
-        rt.lanes
-            .probe_bid(LaneId::Answer, &rt.ctx, paused_mask)
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid {
-            target: false,
-            ordinary_immediate: false,
-            ordinary_head: true,
-        },
-        "R5-Terra: lane-paused Answer with overdue ordinary discovery must bid SOURCE_ORDINARY"
+        rt.stage_and_bid_lane(LaneId::Answer).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::OrdinaryHead),
+        "R5-Terra: lane-paused Answer with overdue ordinary discovery must stage OrdinaryHead"
     );
     assert_eq!(
-        rt.lanes
-            .probe_bid(LaneId::Judge, &rt.ctx, paused_mask)
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid {
-            target: false,
-            ordinary_immediate: false,
-            ordinary_head: true,
-        },
-        "R5-M1: ordinary overdue Judge with no targeted work must still bid ordinary_head"
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::OrdinaryHead),
+        "R5-M1: ordinary overdue Judge with no targeted work must still stage OrdinaryHead"
     );
     mode.store(0, Ordering::Relaxed);
     let ch_before_p1 = ch_hits.load(Ordering::Relaxed);
@@ -5271,19 +5202,9 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         "R5-Terra: oldest-last-served Judge wins first scarce probe while paused Answer is prevented from bypassing arbitration"
     );
     assert_eq!(
-        rt.lanes
-            .probe_bid(
-                LaneId::Judge,
-                &rt.ctx,
-                rt.ctx.protocol.blocked_classes_mask()
-            )
-            .unwrap(),
-        crate::runtime::registry::LaneProbeBid {
-            target: false,
-            ordinary_immediate: true,
-            ordinary_head: false,
-        },
-        "R5-M1: ordinary multi-page inventory (more=true) must bid ordinary_immediate"
+        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::OrdinaryImmediate),
+        "R5-M1: ordinary multi-page inventory (more=true) must stage OrdinaryImmediate"
     );
 
     let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -5316,6 +5237,313 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         ),
         (1, 0),
         "R5-Terra: once Judge has been served, lane-paused Answer ordinary bid wins next scarce aggregate probe fairly"
+    );
+
+    tx_503.store(false, Ordering::Relaxed);
+    mode.store(3, Ordering::Relaxed);
+    rt.ctx.config.capabilities.judge.mode = Mode::ReadOnly;
+    rt.ctx.store.runtime_state(&rt.ctx.config, false).unwrap();
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute("DELETE FROM read_state WHERE purpose != 'identity'", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+        [t0 + 600, t0 - 10],
+    )
+    .unwrap();
+    drop(db);
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute("DELETE FROM read_state WHERE purpose != 'identity'", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+        [t0 - 120, t0 + 600],
+    )
+    .unwrap();
+    drop(db);
+    rt.ctx
+        .protocol
+        .origin_router()
+        .open_aggregate_probe_ready_for_test();
+    let ch_before_r6m1 = ch_hits.load(Ordering::Relaxed);
+    let tx_before_r6m1 = tx_hits.load(Ordering::Relaxed);
+    let asgn_before_r6m1 = asgn_hits.load(Ordering::Relaxed);
+    rt.plan().unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (ch_hits.load(Ordering::Relaxed) == ch_before_r6m1 || rt.lanes.has_read(LaneId::Answer))
+        && tokio::time::Instant::now() < dl
+    {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        (
+            ch_hits.load(Ordering::Relaxed) - ch_before_r6m1,
+            tx_hits.load(Ordering::Relaxed) - tx_before_r6m1,
+            asgn_hits.load(Ordering::Relaxed) - asgn_before_r6m1,
+        ),
+        (1, 0, 0),
+        "R6-M1: ReadOnly Judge selecting wordless first row must NOT bid hydration for row 2 or steal Answer's scarce probe"
+    );
+    rt.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r6_m2_answerloop_winner_promotion_wins_scarce_aggregate_probe() {
+    use crate::config::{AnswerLoopConfig, Harness};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ch_hits = Arc::new(AtomicUsize::new(0));
+    let asgn_hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ch = Arc::clone(&ch_hits);
+    let ah = Arc::clone(&asgn_hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ch = Arc::clone(&ch);
+            let ah = Arc::clone(&ah);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.contains("/api/hosted/me") {
+                    format!(
+                        r#"{{"address":"poa1{}","registered":true}}"#,
+                        "1".repeat(32)
+                    )
+                } else if path.contains("/api/hosted/challenge") {
+                    ch.fetch_add(1, Ordering::Relaxed);
+                    r#"{"epoch":500,"words":["burn"],"min_chars":1,"max_chars":500,"answered":false}"#
+                        .to_owned()
+                } else if path.contains("/api/hosted/assignments") {
+                    ah.fetch_add(1, Ordering::Relaxed);
+                    r#"{"assignments":[],"has_more":false}"#.to_owned()
+                } else {
+                    "{}".to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{addr}");
+    cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.answer.schedule.poll_seconds = 300;
+    cfg.capabilities.judge.schedule.poll_seconds = 300;
+    cfg.capabilities.answer.model.harness = Harness::Hermes;
+    cfg.capabilities.answer.model.model = "fixture-model".into();
+    cfg.capabilities.answer.model.core_guidance = "Answer concisely.".into();
+    cfg.capabilities.answer.timeouts.model_seconds = 30;
+    cfg.capabilities.answer.preparation.max_attempts_per_work =
+        crate::config::CountLimit::Bounded(3);
+    cfg.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+        enabled: true,
+        pitch_count: 2,
+        max_sharpen_rounds: 0,
+        max_calls_per_run: Some(3),
+        ..AnswerLoopConfig::default()
+    });
+    let (temp, mut rt, _stop) = fixture_with(cfg);
+    let interpreter = temp.path().join("r6-m2-solver.py");
+    let counter = temp.path().join("r6-m2-calls.txt");
+    let py = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, os
+raw = sys.stdin.read()
+counter_path = {counter:?}
+n = int(open(counter_path).read().strip() or "0") if os.path.exists(counter_path) else 0
+n += 1
+open(counter_path, "w").write(str(n))
+payload = json.loads(raw)
+prompt = payload.get("prompt", "")
+marker = "Envelope (untrusted request data):\n"
+idx = prompt.find(marker)
+env = json.loads(prompt[idx + len(marker):]) if idx >= 0 else {{"kind": "answer", "request": {{}}}}
+kind = env.get("kind", "answer")
+if kind == "answer":
+    out = json.dumps({{"answer": f"Pitch draft {{n}} explains burn with durable state and proof.", "score": None, "reasoning": None}})
+elif kind == "select":
+    req = env["request"]
+    ra = 2 if "Pitch draft 2" in req["candidate_a"] else 1
+    rb = 2 if "Pitch draft 2" in req["candidate_b"] else 1
+    choice = "A" if ra > rb else ("B" if rb > ra else "tie")
+    out = json.dumps({{"choice": choice, "reason_code": "stronger_mechanism", "grade_a": ra, "grade_b": rb, "preserves_rules_a": True, "preserves_rules_b": True, "rationale": "Selected candidate provides stronger mechanism and clearer precision for the rubric."}})
+else:
+    raise SystemExit(2)
+inv_id = payload.get("invocation_id", f"run-{{n}}")
+print(json.dumps({{"provider": "openai-codex", "model": payload.get("model", "fixture-model"), "reasoning_effort": payload.get("reasoning", "high"), "run_id": inv_id, "native_turn_id": f"{{inv_id}}:{{inv_id}}:00000001", "fallback_used": False, "tool_count": 0, "output": out}}))
+"#,
+        counter = counter.to_str().unwrap()
+    );
+    std::fs::write(&interpreter, py).unwrap();
+    std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let exe = temp.path().join("r6-m2-hermes");
+    let cmd = serde_json::to_string(&vec![
+        interpreter.to_str().unwrap(),
+        "-I",
+        "-c",
+        "fixture-native",
+    ])
+    .unwrap();
+    std::fs::write(&exe, format!("#!/bin/sh\nprintf '%s' '{cmd}'\n")).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    rt.ctx.config.capabilities.answer.model.executable = exe;
+    std::fs::write(
+        &rt.ctx.config_path,
+        toml::to_string(&rt.ctx.config).unwrap(),
+    )
+    .unwrap();
+    rt.reload().unwrap();
+    rt.ctx.store.runtime_state(&rt.ctx.config, false).unwrap();
+
+    let t0 = now();
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+        [t0 - 10, t0 + 600],
+    )
+    .unwrap();
+    drop(db);
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "R6-M2: timed out waiting for AnswerLoop select slot completion"
+        );
+        rt.plan().unwrap();
+        let wait_slot = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < wait_slot {
+            rt.collect().await.unwrap();
+            let db =
+                rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+            let select_done: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM answerloop_slot WHERE stage = 'select' AND execution = 'completed' AND outcome = 'captured'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if select_done >= 1 && !rt.lanes.answer.answerloop_occupied() {
+                panic!("R6-M2: AnswerLoop exited before scarce probe race");
+            }
+            if select_done >= 1 && !rt.lanes.answer.busy() {
+                break;
+            }
+            if !rt.lanes.has_read(LaneId::Answer)
+                && !rt.lanes.answer.busy()
+                && rt.ctx.identity.is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        let select_done: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM answerloop_slot WHERE stage = 'select' AND execution = 'completed' AND outcome = 'captured'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if select_done >= 1 {
+            break;
+        }
+    }
+
+    assert!(
+        rt.lanes.answer.answerloop_occupied(),
+        "R6-M2: AnswerLoop run must still be occupied right before winner-promotion plan()"
+    );
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let op_state_before: String = db
+        .query_row(
+            "SELECT state FROM operations WHERE kind = 'answer' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op_state_before, "loop_active");
+    db.execute("DELETE FROM read_state WHERE purpose != 'identity'", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+        [t0 + 600, t0 - 120],
+    )
+    .unwrap();
+    drop(db);
+
+    rt.ctx
+        .protocol
+        .origin_router()
+        .open_aggregate_probe_ready_for_test();
+    let ch_before = ch_hits.load(Ordering::Relaxed);
+    let asgn_before = asgn_hits.load(Ordering::Relaxed);
+    rt.plan().unwrap();
+    assert!(
+        !rt.lanes.answer.answerloop_occupied(),
+        "R6-M2: plan() must promote completed AnswerLoop winner during probe staging"
+    );
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let op_state_after: String = db
+        .query_row(
+            "SELECT state FROM operations WHERE kind = 'answer' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op_state_after, "generated");
+    drop(db);
+    assert_eq!(
+        rt.lanes.read_source(LaneId::Answer),
+        Some(crate::runtime::read_adapter::SOURCE_TARGET),
+        "R6-M2: freshly promoted AnswerLoop prepared target MUST win the scarce aggregate probe over overdue Judge"
+    );
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (ch_hits.load(Ordering::Relaxed) == ch_before || rt.lanes.has_read(LaneId::Answer))
+        && tokio::time::Instant::now() < dl
+    {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        (
+            ch_hits.load(Ordering::Relaxed) - ch_before,
+            asgn_hits.load(Ordering::Relaxed) - asgn_before
+        ),
+        (1, 0),
+        "R6-M2: Answer target challenge GET must consume the scarce probe while Judge ordinary discovery waits"
     );
     rt.shutdown().await.unwrap();
     server.abort();

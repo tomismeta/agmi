@@ -382,6 +382,26 @@ impl GradeServices<'_> {
     pub(super) fn effect_allowed(&self) -> bool {
         self.host.effect_allowed(LaneId::Judge)
     }
+    pub(super) fn defer_reads(&self) -> Option<u8> {
+        self.host.defer_reads()
+    }
+    pub(super) fn can_stage_inventory(
+        &self,
+        offset: Option<u64>,
+        targeted: bool,
+        blocked_mask: u8,
+    ) -> Result<bool> {
+        self.host
+            .can_stage_inventory(offset, targeted, blocked_mask)
+    }
+    pub(super) fn can_stage_hydration(
+        &self,
+        id: &str,
+        ordinary: bool,
+        blocked_mask: u8,
+    ) -> Result<bool> {
+        self.host.can_stage_hydration(id, ordinary, blocked_mask)
+    }
     pub(super) fn begin_discovery(
         &mut self,
         offset: Option<u64>,

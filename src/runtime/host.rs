@@ -909,6 +909,8 @@ pub(super) struct HostContext {
     pub(in crate::runtime) last_read_schedule_json: Option<String>,
     pub(in crate::runtime) causal_seq: u64,
     pub(in crate::runtime) deferred_active: u16,
+    pub(in crate::runtime) defer_reads: Option<u8>,
+    pub(in crate::runtime) deferred_identity_lanes: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

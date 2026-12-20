@@ -153,21 +153,26 @@ struct TargetStep {
     terminal_paced: bool,
     action: crate::decision::reconciliation::JudgeAction,
 }
-struct PredictedTargetStep {
-    launchable: bool,
-    handled: bool,
-    drops_inventory: bool,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OrdinarySelectEffect {
-    None,
-    Select,
-    Hydrate,
+enum StagedJudgeRead {
+    ContinuePage {
+        offset: u64,
+        targeted: bool,
+    },
+    StartInventory {
+        offset: u64,
+        target: Option<Target>,
+        fresh: Option<(i64, crate::runtime::host::FreshTarget)>,
+    },
+    Hydration {
+        id: String,
+        targeted: bool,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct JudgeLane {
     read: Option<JudgeRead>,
+    staged_read: Option<StagedJudgeRead>,
     inventory: Option<Inventory>,
     selected: Option<Selected>,
     model: GradeModelSlot,
@@ -233,338 +238,103 @@ impl JudgeLane {
             action,
         })
     }
-    fn target_consume_would_hydrate(
-        inv: &Inventory,
-        target: &Target,
-        host: &super::host::HostContext,
-        blocked_mask: u8,
-    ) -> Result<bool> {
-        let id = target.id();
-        if inv.skipped_ungradable.contains(id)
-            || !host.endpoint_class_open(crate::endpoints::Endpoint::ExplorerTx, blocked_mask)
-        {
-            return Ok(false);
-        }
-        let mut any_current = false;
-        for (index, entry) in inv.ids.iter().enumerate() {
-            if entry == id
-                && host.scoped_observation_current(LaneId::Judge, &inv.source(index).observation)?
-            {
-                any_current = true;
-                break;
-            }
-        }
-        if !any_current || !matches!(assignment_needs_hydration(&inv.response, id), Ok(true)) {
-            return Ok(false);
-        }
-        host.read_preflight_open(
-            &crate::store::ReadKey::Assignment {
-                assignment_id: id.to_owned(),
-            },
-            crate::endpoints::Endpoint::ExplorerTx,
-            Some(id),
-        )
+    fn read_pending(&self) -> bool {
+        self.read.is_some() || self.staged_read.is_some()
     }
-    fn predict_target_step(
-        step: TargetStep,
-        effective_inventory: Option<&Inventory>,
-        inv_open: bool,
-        blocked_mask: u8,
-        host: &super::host::HostContext,
-    ) -> Result<PredictedTargetStep> {
-        use crate::decision::reconciliation::{JudgeAction, Page};
-        match step.action {
-            JudgeAction::Consume => {
-                let launchable = if let Some(inv) = effective_inventory
-                    && let Some(target) = inv.target.as_ref()
-                {
-                    Self::target_consume_would_hydrate(inv, target, host, blocked_mask)?
-                } else {
-                    false
-                };
-                Ok(PredictedTargetStep {
-                    launchable,
-                    handled: true,
-                    drops_inventory: !launchable,
-                })
-            }
-            JudgeAction::ConfirmAbsent => Ok(PredictedTargetStep {
-                launchable: false,
-                handled: true,
-                drops_inventory: true,
-            }),
-            JudgeAction::Pace => {
-                let cont = step.matched && step.more && step.current;
-                Ok(PredictedTargetStep {
-                    launchable: cont && inv_open,
-                    handled: true,
-                    drops_inventory: !cont,
-                })
-            }
-            JudgeAction::Refresh => {
-                if step.matched && step.more && step.current && step.page == Page::Partial {
-                    Ok(PredictedTargetStep {
-                        launchable: inv_open,
-                        handled: true,
-                        drops_inventory: false,
-                    })
-                } else {
-                    Ok(PredictedTargetStep {
-                        launchable: inv_open,
-                        handled: false,
-                        drops_inventory: false,
-                    })
-                }
-            }
-            JudgeAction::Idle => Ok(PredictedTargetStep {
-                launchable: false,
-                handled: false,
-                drops_inventory: step.matched && !step.current,
-            }),
-        }
+    pub(super) fn clear_staged_read(&mut self) {
+        self.staged_read = None;
     }
-    fn predict_ordinary_select(
-        inv: &Inventory,
-        host: &super::host::HostContext,
-        blocked_mask: u8,
-    ) -> Result<OrdinarySelectEffect> {
-        let Some(rows) = inv.response.body["assignments"].as_array() else {
-            return Ok(OrdinarySelectEffect::None);
-        };
-        let mut ranked = Vec::new();
-        for (index, (id, row)) in inv.ids.iter().zip(rows).enumerate() {
-            if !host.scoped_observation_current(LaneId::Judge, &inv.source(index).observation)?
-                || inv.skipped_ungradable.contains(id)
-                || host.assignment_blocker(id)?.is_some()
-            {
-                continue;
-            }
-            ranked.push((
-                row["pending_meta"]["expires_at_epoch"]
-                    .as_u64()
-                    .unwrap_or(u64::MAX),
-                id,
-            ));
-        }
-        ranked.sort_unstable();
-        let hydration_open =
-            host.endpoint_class_open(crate::endpoints::Endpoint::ExplorerTx, blocked_mask);
-        for (_, id) in ranked {
-            match assignment_needs_hydration(&inv.response, id) {
-                Ok(true) => {
-                    if hydration_open
-                        && host.read_preflight_open(
-                            &crate::store::ReadKey::Assignment {
-                                assignment_id: id.to_owned(),
-                            },
-                            crate::endpoints::Endpoint::ExplorerTx,
-                            Some(id),
-                        )?
-                    {
-                        return Ok(OrdinarySelectEffect::Hydrate);
-                    }
-                }
-                Ok(false) => {
-                    if parse_selected_assignment(&inv.response, id, None)
-                        .is_ok_and(|assignment| !assignment.words.is_empty())
-                    {
-                        return Ok(OrdinarySelectEffect::Select);
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        Ok(OrdinarySelectEffect::None)
-    }
-    pub(super) fn probe_bid(
+    pub(super) fn staged_read_kind(
         &self,
         host: &super::host::HostContext,
         blocked_mask: u8,
-    ) -> Result<super::registry::LaneProbeBid> {
-        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget, judge};
-        if self.read.is_some() || host.stopping() {
-            return Ok(super::registry::LaneProbeBid::NONE);
-        }
-        let effective_ready = match self.ready.as_ref() {
-            Some(ready) if host.scoped_ready_current(LaneId::Judge, ready)? => Some(ready),
-            _ => None,
-        };
-        let inv_current = match self.inventory.as_ref() {
-            Some(inv) => Self::inventory_any_current_with(inv, host)?,
-            None => false,
-        };
-        let stale_paced_key = if !inv_current {
-            self.inventory
-                .as_ref()
-                .and_then(|inv| inv.target.as_ref())
-                .map(Target::fresh_key)
-        } else {
-            None
-        };
-        let mut inv_kept = if inv_current {
-            self.inventory.as_ref()
-        } else {
-            None
-        };
-        let mut effective_selected = if inv_current {
-            self.selected.as_ref()
-        } else {
-            None
-        };
-        let active = host.active(LaneId::Judge)?;
-        let inv_open = !host.discovery_backed_off(LaneId::Judge)?
-            && host.endpoint_class_open(crate::endpoints::Endpoint::Assignments, blocked_mask);
-        let mut model_occupied = self.model.occupied();
-        let pending_cleared = if active
-            && let Some(selected) = effective_selected
-            && let Some(pending) = self.model.pending_work()
-        {
-            match match_pending(
-                &selected.assignment,
-                pending,
-                selected.observation.clone(),
-                &host.config().lane_revision(LaneId::Judge)?,
-                host.scoped_observation_current(LaneId::Judge, &selected.observation)?,
-            ) {
-                PendingInputDecision::Unchanged(_) => {
-                    model_occupied = true;
-                    true
-                }
-                PendingInputDecision::Retire(_) => true,
-                PendingInputDecision::Wait(_) => false,
+    ) -> Option<super::registry::StagedReadKind> {
+        let staged = self.staged_read.as_ref()?;
+        let endpoint = match staged {
+            StagedJudgeRead::ContinuePage { .. } | StagedJudgeRead::StartInventory { .. } => {
+                crate::endpoints::Endpoint::Assignments
             }
-        } else {
-            false
+            StagedJudgeRead::Hydration { .. } => crate::endpoints::Endpoint::ExplorerTx,
         };
-        let mut targeted_handled = false;
-        if !pending_cleared && let Some(pending) = self.model.pending_work() {
-            let excluded = host.config().capabilities.judge.mode == Mode::Off
-                || pending
-                    .task
-                    .request()
-                    .assignment
-                    .as_deref()
-                    .is_some_and(|id| host.config().judging_assignment_excluded(id));
-            if excluded {
-                targeted_handled = true;
-            } else if active && effective_selected.is_none() {
-                let key = pending.key;
-                let op_id = key.operation.operation_id;
-                let fresh_kind = super::host::FreshTarget::Pending;
-                let base_due = stale_paced_key != Some((op_id, fresh_kind))
-                    && host.can_fresh(LaneId::Judge, op_id, fresh_kind);
-                let step = Self::eval_target_step(
-                    inv_kept,
-                    |t| matches!(t, Target::Pending(existing, _) if existing == &key),
-                    KTarget::Pending,
-                    base_due,
-                    host,
-                )?;
-                let pred = Self::predict_target_step(step, inv_kept, inv_open, blocked_mask, host)?;
-                if pred.launchable {
-                    return Ok(super::registry::LaneProbeBid::TARGET);
-                }
-                targeted_handled = pred.handled;
-                if pred.drops_inventory {
-                    inv_kept = None;
-                }
+        if !host.endpoint_class_open(endpoint, blocked_mask) {
+            return None;
+        }
+        Some(match staged {
+            StagedJudgeRead::ContinuePage { targeted: true, .. }
+            | StagedJudgeRead::StartInventory {
+                target: Some(_), ..
             }
-        }
-        if !targeted_handled
-            && effective_ready.is_none()
-            && active
-            && let Some(op) = host.current_preparation_peek(LaneId::Judge)?
-        {
-            let fresh_kind = super::host::FreshTarget::Prepared;
-            let base_due = op.next_at <= host.deadline_now()
-                && stale_paced_key != Some((op.id, fresh_kind))
-                && host.can_fresh(LaneId::Judge, op.id, fresh_kind);
-            let step = Self::eval_target_step(
-                inv_kept,
-                |t| matches!(t, Target::Prepared(existing) if existing.id == op.id),
-                KTarget::Prepared,
-                base_due,
-                host,
-            )?;
-            let pred = Self::predict_target_step(step, inv_kept, inv_open, blocked_mask, host)?;
-            if pred.launchable {
-                return Ok(super::registry::LaneProbeBid::TARGET);
+            | StagedJudgeRead::Hydration { targeted: true, .. } => {
+                super::registry::StagedReadKind::Target
             }
-            targeted_handled = pred.handled;
-            if pred.drops_inventory {
-                inv_kept = None;
+            StagedJudgeRead::ContinuePage {
+                targeted: false, ..
             }
-        }
-        if !targeted_handled
-            && let Some(inv) = inv_kept
-            && let Some(target) = inv.target.as_ref()
-        {
-            if host.config().capabilities.judge.mode == Mode::Off {
-                inv_kept = None;
-            } else {
-                let (page, current) = Self::classify_target_page_with(inv, target, host)?;
-                let action = judge(target.kernel_kind(), page, current, false);
-                if inv.more && current && page == Page::Partial {
-                    if inv_open {
-                        return Ok(super::registry::LaneProbeBid::TARGET);
-                    }
-                    targeted_handled = true;
-                } else if action == JudgeAction::Pace {
-                    inv_kept = None;
-                    targeted_handled = true;
-                } else if !active
-                    && matches!(action, JudgeAction::Consume | JudgeAction::ConfirmAbsent)
-                {
-                    if action == JudgeAction::Consume
-                        && Self::target_consume_would_hydrate(inv, target, host, blocked_mask)?
-                    {
-                        return Ok(super::registry::LaneProbeBid::TARGET);
-                    }
-                    inv_kept = None;
-                    targeted_handled = true;
-                } else {
-                    inv_kept = None;
-                }
+            | StagedJudgeRead::Hydration {
+                targeted: false, ..
+            } => super::registry::StagedReadKind::OrdinaryImmediate,
+            StagedJudgeRead::StartInventory { target: None, .. } => {
+                super::registry::StagedReadKind::OrdinaryHead
             }
-        }
-        if let Some(selected) = effective_selected
-            && (!host.scoped_observation_current(LaneId::Judge, &selected.observation)?
-                || (!model_occupied && host.assignment_blocker(&selected.assignment.id)?.is_some()))
-        {
-            effective_selected = None;
-        }
-        let mut ordinary_immediate = false;
-        let mut ordinary_selected = false;
-        if effective_selected.is_none()
-            && host.config().capabilities.judge.mode != Mode::Off
-            && !model_occupied
-            && let Some(inv) = inv_kept
-            && inv.target.is_none()
-        {
-            match Self::predict_ordinary_select(inv, host, blocked_mask)? {
-                OrdinarySelectEffect::Hydrate => ordinary_immediate = true,
-                OrdinarySelectEffect::Select => ordinary_selected = true,
-                OrdinarySelectEffect::None => {}
-            }
-        }
-        if !ordinary_immediate
-            && host.config().capabilities.judge.mode != Mode::Off
-            && inv_kept.is_some_and(|i| i.more && i.target.is_none())
-            && inv_open
-        {
-            ordinary_immediate = true;
-        }
-        let ordinary_head = !ordinary_immediate
-            && !targeted_handled
-            && inv_kept.is_none_or(|i| i.target.is_none())
-            && (!active || (effective_selected.is_none() && !ordinary_selected && !model_occupied))
-            && inv_open
-            && host.discovery_allowed(LaneId::Judge)?;
-        Ok(super::registry::LaneProbeBid {
-            target: false,
-            ordinary_immediate,
-            ordinary_head,
         })
+    }
+    pub(super) fn flush_staged_read(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
+        let Some(staged) = self.staged_read.take() else {
+            return Ok(());
+        };
+        if self.read.is_some() {
+            return Ok(());
+        }
+        match staged {
+            StagedJudgeRead::ContinuePage { offset, targeted } => {
+                if let Some(flight) = services.begin_discovery(Some(offset), targeted)? {
+                    self.read = Some(JudgeRead {
+                        flight,
+                        kind: JudgeReadKind::Page { offset },
+                        target: None,
+                        targeted,
+                    });
+                }
+            }
+            StagedJudgeRead::StartInventory {
+                offset,
+                target,
+                fresh,
+            } => {
+                let prepared_id = match target.as_ref() {
+                    Some(Target::Prepared(op)) => Some(op.id),
+                    _ => None,
+                };
+                if !self.launch_start_inventory(services, offset, target, fresh)?
+                    && let Some(op_id) = prepared_id
+                {
+                    let wait = if services.discovery_backed_off()? {
+                        "prepared_awaiting_preflight_backoff"
+                    } else {
+                        "prepared_awaiting_preflight_read"
+                    };
+                    services.record_wait_transition(op_id, wait);
+                }
+            }
+            StagedJudgeRead::Hydration { id, targeted } => {
+                if let Some(flight) = services.begin_hydration(&id, !targeted)? {
+                    self.read = Some(JudgeRead {
+                        flight,
+                        kind: JudgeReadKind::Hydration { id },
+                        target: None,
+                        targeted,
+                    });
+                } else if targeted
+                    && self
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|inv| inv.target.is_some())
+                {
+                    self.pace_and_drop_target_inventory(services);
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn ordinary_inventory_flight_launch_order(&self) -> Option<u64> {
         self.read.as_ref().and_then(|r| {
@@ -1013,6 +783,13 @@ impl JudgeLane {
         else {
             return Ok(false);
         };
+        if let Some(blocked_mask) = services.defer_reads() {
+            if services.can_stage_inventory(Some(offset), targeted, blocked_mask)? {
+                self.staged_read = Some(StagedJudgeRead::ContinuePage { offset, targeted });
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if let Some(flight) = services.begin_discovery(Some(offset), targeted)? {
             self.read = Some(JudgeRead {
                 flight,
@@ -1026,19 +803,13 @@ impl JudgeLane {
         }
     }
 
-    fn start_inventory(
+    fn launch_start_inventory(
         &mut self,
         services: &mut GradeServices<'_>,
+        offset: u64,
         target: Option<Target>,
+        fresh: Option<(i64, crate::runtime::host::FreshTarget)>,
     ) -> Result<bool> {
-        let offset = match target.as_ref() {
-            Some(target) => match self.target_cursor.as_ref() {
-                Some(cursor) if cursor.key == target.fresh_key() => cursor.offset,
-                _ => services.inventory_offset()?,
-            },
-            None if self.target_cursor.is_some() => self.ordinary_offset.unwrap_or(0),
-            None => services.inventory_offset()?,
-        };
         let targeted = target.is_some();
         if let Some(flight) = services.begin_discovery(Some(offset), targeted)? {
             let ordinary = target.is_none();
@@ -1053,10 +824,51 @@ impl JudgeLane {
             if ordinary {
                 services.discovered()?;
             }
+            if let Some((op_id, fresh_kind)) = fresh {
+                services.consume_fresh(op_id, fresh_kind);
+                services.start_identity()?;
+            }
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    fn start_inventory(
+        &mut self,
+        services: &mut GradeServices<'_>,
+        target: Option<Target>,
+    ) -> Result<bool> {
+        self.start_inventory_with_fresh(services, target, None)
+    }
+
+    fn start_inventory_with_fresh(
+        &mut self,
+        services: &mut GradeServices<'_>,
+        target: Option<Target>,
+        fresh: Option<(i64, crate::runtime::host::FreshTarget)>,
+    ) -> Result<bool> {
+        let offset = match target.as_ref() {
+            Some(target) => match self.target_cursor.as_ref() {
+                Some(cursor) if cursor.key == target.fresh_key() => cursor.offset,
+                _ => services.inventory_offset()?,
+            },
+            None if self.target_cursor.is_some() => self.ordinary_offset.unwrap_or(0),
+            None => services.inventory_offset()?,
+        };
+        let targeted = target.is_some();
+        if let Some(blocked_mask) = services.defer_reads() {
+            if services.can_stage_inventory(Some(offset), targeted, blocked_mask)? {
+                self.staged_read = Some(StagedJudgeRead::StartInventory {
+                    offset,
+                    target,
+                    fresh,
+                });
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        self.launch_start_inventory(services, offset, target, fresh)
     }
 
     pub(super) fn plan(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
@@ -1166,10 +978,12 @@ impl JudgeLane {
                         if matched && more && current && page == Page::Partial {
                             targeted_handled = true;
                             self.continue_inventory_page(services)?;
-                        } else if self.start_inventory(services, Some(Target::Pending(key, id)))? {
+                        } else if self.start_inventory_with_fresh(
+                            services,
+                            Some(Target::Pending(key, id)),
+                            Some((op_id, fresh_kind)),
+                        )? {
                             targeted_handled = true;
-                            services.consume_fresh(op_id, fresh_kind);
-                            services.start_identity()?;
                         }
                     }
                     JudgeAction::Idle => {
@@ -1182,7 +996,7 @@ impl JudgeLane {
             }
         }
         let preparation = services.preparation()?;
-        if self.read.is_none()
+        if !self.read_pending()
             && let Some(cursor) = self.target_cursor.as_ref()
         {
             let inv_matches = self
@@ -1204,7 +1018,7 @@ impl JudgeLane {
             }
         }
         if !targeted_handled
-            && self.read.is_none()
+            && !self.read_pending()
             && self.ready.is_none()
             && services.active()?
             && let Some(op) = preparation
@@ -1249,7 +1063,7 @@ impl JudgeLane {
                         services.pace_fresh(op_id, fresh_kind);
                         self.inventory = None;
                     }
-                    if self.read.is_none() && services.discovery_backed_off()? {
+                    if !self.read_pending() && services.discovery_backed_off()? {
                         services
                             .record_wait_transition(op_id, "prepared_awaiting_preflight_backoff");
                     } else {
@@ -1260,12 +1074,12 @@ impl JudgeLane {
                     if matched && more && current && page == Page::Partial {
                         targeted_handled = true;
                         self.continue_inventory_page(services)?;
-                    } else if self
-                        .start_inventory(services, Some(Target::Prepared(Box::new(op))))?
-                    {
+                    } else if self.start_inventory_with_fresh(
+                        services,
+                        Some(Target::Prepared(Box::new(op))),
+                        Some((op_id, fresh_kind)),
+                    )? {
                         targeted_handled = true;
-                        services.consume_fresh(op_id, fresh_kind);
-                        services.start_identity()?;
                     } else if services.discovery_backed_off()? {
                         services
                             .record_wait_transition(op_id, "prepared_awaiting_preflight_backoff");
@@ -1281,7 +1095,7 @@ impl JudgeLane {
                     if op_backoff {
                         services
                             .record_wait_transition(op_id, "prepared_awaiting_operation_backoff");
-                    } else if self.read.is_none() && services.discovery_backed_off()? {
+                    } else if !self.read_pending() && services.discovery_backed_off()? {
                         services
                             .record_wait_transition(op_id, "prepared_awaiting_preflight_backoff");
                     } else {
@@ -1291,7 +1105,7 @@ impl JudgeLane {
             }
         }
         if !targeted_handled
-            && self.read.is_none()
+            && !self.read_pending()
             && let Some(target) = self.inventory.as_ref().and_then(|inv| inv.target.clone())
         {
             if services.config().mode == Mode::Off {
@@ -1329,7 +1143,7 @@ impl JudgeLane {
         {
             self.selected = None;
         }
-        if self.read.is_none()
+        if !self.read_pending()
             && self.selected.is_none()
             && services.config().mode != Mode::Off
             && self.inventory.as_ref().is_some_and(|i| i.target.is_none())
@@ -1338,7 +1152,7 @@ impl JudgeLane {
             self.select(services)?;
         }
         self.prepare(services)?;
-        if self.read.is_none()
+        if !self.read_pending()
             && self
                 .inventory
                 .as_ref()
@@ -1347,7 +1161,7 @@ impl JudgeLane {
             self.continue_inventory_page(services)?;
         }
         if !targeted_handled
-            && self.read.is_none()
+            && !self.read_pending()
             && self.inventory.as_ref().is_none_or(|i| i.target.is_none())
             && (!services.active()? || (self.selected.is_none() && !self.model.occupied()))
             && judge(
@@ -1514,10 +1328,13 @@ impl JudgeLane {
             let inventory = self.inventory.as_ref().expect("selection inventory");
             match assignment_needs_hydration(&inventory.response, &id) {
                 Ok(true) => {
-                    if let Some(flight) =
-                        services.begin_hydration(&id, inventory.target.is_none())?
-                    {
-                        let targeted = inventory.target.is_some();
+                    let targeted = inventory.target.is_some();
+                    if let Some(blocked_mask) = services.defer_reads() {
+                        if services.can_stage_hydration(&id, !targeted, blocked_mask)? {
+                            self.staged_read = Some(StagedJudgeRead::Hydration { id, targeted });
+                            return Ok(());
+                        }
+                    } else if let Some(flight) = services.begin_hydration(&id, !targeted)? {
                         self.read = Some(JudgeRead {
                             flight,
                             kind: JudgeReadKind::Hydration { id },
@@ -1555,7 +1372,7 @@ impl JudgeLane {
                 }
             }
         }
-        if self.read.is_none()
+        if !self.read_pending()
             && self.selected.is_none()
             && self
                 .inventory
@@ -1763,6 +1580,7 @@ impl JudgeLane {
         services: &mut GradeServices<'_>,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
+        self.staged_read = None;
         let mut first_error: Option<anyhow::Error> = None;
         let mut record = |res: Result<()>| {
             if let Err(error) = res

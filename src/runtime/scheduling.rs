@@ -1257,11 +1257,112 @@ impl HostAccess {
         Ok(())
     }
 
+    pub(super) fn staged_lane_read_kind(
+        &self,
+        lane: LaneId,
+        blocked_mask: u8,
+    ) -> Result<Option<super::registry::StagedReadKind>> {
+        match lane {
+            LaneId::Judge => Ok(self.lanes.judge.staged_read_kind(&self.ctx, blocked_mask)),
+            LaneId::Answer | LaneId::Mine => {
+                let Some(entry) = self.ctx.staged_challenges.iter().find(|s| s.lane == lane) else {
+                    return Ok(None);
+                };
+                if !self
+                    .ctx
+                    .endpoint_class_open(Endpoint::Challenge, blocked_mask)
+                    || !self.ctx.read_preflight_open(
+                        &HostContext::discovery_key(lane),
+                        Endpoint::Challenge,
+                        None,
+                    )?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(match entry.kind {
+                    StagedChallengeKind::Ordinary => super::registry::StagedReadKind::OrdinaryHead,
+                    StagedChallengeKind::AnswerPending(_)
+                    | StagedChallengeKind::AnswerPrepared(_)
+                    | StagedChallengeKind::MinePrepared(_) => {
+                        super::registry::StagedReadKind::Target
+                    }
+                }))
+            }
+        }
+    }
+
+    pub(super) fn flush_staged_lane_read(&mut self, lane: LaneId) -> Result<()> {
+        match lane {
+            LaneId::Judge => self
+                .lanes
+                .judge
+                .flush_staged_read(&mut super::services::GradeServices::new(&mut self.ctx)),
+            LaneId::Answer | LaneId::Mine => {
+                let mut winner = Vec::new();
+                let mut rest = Vec::new();
+                for entry in std::mem::take(&mut self.ctx.staged_challenges) {
+                    if entry.lane == lane {
+                        winner.push(entry);
+                    } else {
+                        rest.push(entry);
+                    }
+                }
+                self.ctx.staged_challenges = rest;
+                self.flush_staged_challenges(winner)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stage_and_bid_lane(
+        &mut self,
+        lane: LaneId,
+    ) -> Result<Option<super::registry::StagedReadKind>> {
+        let blocked_mask = self.ctx.protocol.blocked_classes_mask();
+        self.ctx.staged_challenges.retain(|s| s.lane != lane);
+        if lane == LaneId::Judge {
+            self.lanes.judge.clear_staged_read();
+        }
+        self.ctx.defer_reads = Some(blocked_mask);
+        let res = self.lanes.advance_lane(lane, &mut self.ctx);
+        self.ctx.defer_reads = None;
+        self.ctx.deferred_identity_lanes = 0;
+        res?;
+        let blocked_mask = self.ctx.protocol.blocked_classes_mask();
+        self.staged_lane_read_kind(lane, blocked_mask)
+    }
+
     pub(super) fn arbitrate_aggregate_probe(
         &mut self,
         pre_sample: &crate::runtime::read_planner::ClockSample,
-    ) -> Result<Option<LaneId>> {
+    ) -> Result<()> {
         let now_s = now();
+        let stage_blocked_mask = self.ctx.protocol.blocked_classes_mask();
+        self.ctx.reconciliation_pass = Default::default();
+        self.ctx.staged_challenges.clear();
+        self.lanes.judge.clear_staged_read();
+        self.ctx.deferred_identity_lanes = 0;
+        self.ctx.defer_reads = Some(stage_blocked_mask);
+        let stage_res = (|| -> Result<()> {
+            for lane in LaneId::ALL {
+                self.lanes.advance_lane(lane, &mut self.ctx)?;
+            }
+            Ok(())
+        })();
+        self.ctx.defer_reads = None;
+        let deferred_identity = self.ctx.deferred_identity_lanes;
+        self.ctx.deferred_identity_lanes = 0;
+        if let Err(err) = stage_res {
+            self.ctx.staged_challenges.clear();
+            self.lanes.judge.clear_staged_read();
+            return Err(err);
+        }
+        if self.ctx.stopping() || self.ctx.reload_blocked {
+            self.ctx.staged_challenges.clear();
+            self.lanes.judge.clear_staged_read();
+            return Ok(());
+        }
+
         let blocked_mask = self.ctx.protocol.blocked_classes_mask();
         let mut fg_offers = [None; LaneId::COUNT];
         let mut rec_offers = [None; LaneId::COUNT];
@@ -1270,7 +1371,7 @@ impl HostAccess {
             && (self.ctx.challenge_auth_denied
                 || self.ctx.store.identity_refresh_needed()?
                 || !self.ctx.identity_nonblocking);
-        let id_due_s = if id_needed {
+        let id_due_s = if id_needed || deferred_identity != 0 {
             self.ctx
                 .store
                 .request_not_before(&self.ctx.config, Endpoint::Identity, None)?
@@ -1285,8 +1386,11 @@ impl HostAccess {
             if self.ctx.config.mode(lane) != Mode::Off {
                 let mut mask = 0u8;
                 let mut src_due = [i64::MAX; 3];
-                if self.ctx.active(lane)?
-                    && id_needed
+                let lane_needs_id = (self.ctx.active(lane)? && id_needed)
+                    || (deferred_identity & (1u8 << idx) != 0
+                        && self.ctx.identity.is_none()
+                        && !self.ctx.permit_current()?);
+                if lane_needs_id
                     && id_due_s <= now_s
                     && self
                         .ctx
@@ -1297,24 +1401,28 @@ impl HostAccess {
                 }
                 let disc_key = HostContext::discovery_key(lane);
                 let disc_backoff = self.ctx.store.read_backoff(&disc_key)?;
-                let bid = self.lanes.probe_bid(lane, &self.ctx, blocked_mask)?;
-                if bid.target {
-                    let target_due = self
-                        .ctx
-                        .store
-                        .discovery_next_at(&self.ctx.config, lane, &disc_backoff)?
-                        .min(now_s);
-                    mask |= 1u8 << crate::runtime::read_adapter::SOURCE_TARGET;
-                    src_due[usize::from(crate::runtime::read_adapter::SOURCE_TARGET)] = target_due;
-                }
-                if bid.ordinary_immediate || bid.ordinary_head {
-                    let ord_due = if bid.ordinary_immediate {
-                        now_s
-                    } else {
-                        self.ctx.ordinary_discovery_next_at(lane, &disc_backoff)?
-                    };
-                    mask |= 1u8 << crate::runtime::read_adapter::SOURCE_ORDINARY;
-                    src_due[usize::from(crate::runtime::read_adapter::SOURCE_ORDINARY)] = ord_due;
+                match self.staged_lane_read_kind(lane, blocked_mask)? {
+                    Some(super::registry::StagedReadKind::Target) => {
+                        let target_due = self
+                            .ctx
+                            .store
+                            .discovery_next_at(&self.ctx.config, lane, &disc_backoff)?
+                            .min(now_s);
+                        mask |= 1u8 << crate::runtime::read_adapter::SOURCE_TARGET;
+                        src_due[usize::from(crate::runtime::read_adapter::SOURCE_TARGET)] =
+                            target_due;
+                    }
+                    Some(super::registry::StagedReadKind::OrdinaryImmediate) => {
+                        mask |= 1u8 << crate::runtime::read_adapter::SOURCE_ORDINARY;
+                        src_due[usize::from(crate::runtime::read_adapter::SOURCE_ORDINARY)] = now_s;
+                    }
+                    Some(super::registry::StagedReadKind::OrdinaryHead) => {
+                        let ord_due = self.ctx.ordinary_discovery_next_at(lane, &disc_backoff)?;
+                        mask |= 1u8 << crate::runtime::read_adapter::SOURCE_ORDINARY;
+                        src_due[usize::from(crate::runtime::read_adapter::SOURCE_ORDINARY)] =
+                            ord_due;
+                    }
+                    None => {}
                 }
                 if let Some(src) = self.ctx.planner.oldest_foreground_source(group, mask) {
                     let due_s = src_due[usize::from(src)];
@@ -1347,40 +1455,49 @@ impl HostAccess {
                 }
             }
         }
-        let Some(arb) = self
-            .ctx
-            .planner
-            .choose_probe(pre_sample.now_tick, &fg_offers, &rec_offers)
-        else {
-            return Ok(None);
-        };
-        let win_lane = LaneId::ALL[usize::from(arb.choice.winner)];
-        if arb.is_recovery {
-            self.ctx.reconciliation_pass = Default::default();
-            let claimed = self.ctx.poll_reconciliation(win_lane, 1, false)?;
-            self.ctx.planner.commit_probe_choice(arb, claimed > 0);
-            return Ok(None);
-        }
-        if arb.source == crate::runtime::read_adapter::SOURCE_IDENTITY {
-            let had_id = self.ctx.identity.is_some();
-            self.ctx.start_identity(win_lane)?;
+        if let Some(arb) =
             self.ctx
                 .planner
-                .commit_probe_choice(arb, !had_id && self.ctx.identity.is_some());
-        } else {
-            let had_read = self.lanes.has_read(win_lane);
-            self.ctx.staged_challenges.clear();
-            self.lanes.advance_lane(win_lane, &mut self.ctx)?;
-            self.flush_staged_ordinary_challenge()?;
-            if !had_read && let Some(actual_src) = self.lanes.read_source(win_lane) {
-                let mut committed = arb;
-                committed.source = actual_src;
-                self.ctx.planner.commit_probe_choice(committed, true);
+                .choose_probe(pre_sample.now_tick, &fg_offers, &rec_offers)
+        {
+            let win_lane = LaneId::ALL[usize::from(arb.choice.winner)];
+            if arb.is_recovery {
+                self.ctx.reconciliation_pass = Default::default();
+                let claimed = self.ctx.poll_reconciliation(win_lane, 1, false)?;
+                self.ctx.planner.commit_probe_choice(arb, claimed > 0);
+            } else if arb.source == crate::runtime::read_adapter::SOURCE_IDENTITY {
+                let had_id = self.ctx.identity.is_some();
+                self.ctx.start_identity(win_lane)?;
+                self.ctx
+                    .planner
+                    .commit_probe_choice(arb, !had_id && self.ctx.identity.is_some());
             } else {
-                self.ctx.planner.commit_probe_choice(arb, false);
+                let had_read = self.lanes.has_read(win_lane);
+                self.flush_staged_lane_read(win_lane)?;
+                if !had_read && let Some(actual_src) = self.lanes.read_source(win_lane) {
+                    let mut committed = arb;
+                    committed.source = actual_src;
+                    self.ctx.planner.commit_probe_choice(committed, true);
+                } else {
+                    self.ctx.planner.commit_probe_choice(arb, false);
+                }
             }
         }
-        Ok(Some(win_lane))
+        self.flush_staged_ordinary_challenge()?;
+        self.lanes
+            .judge
+            .flush_staged_read(&mut super::services::GradeServices::new(&mut self.ctx))?;
+        if deferred_identity != 0 && self.ctx.identity.is_none() {
+            for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
+                if deferred_identity & (1u8 << idx) != 0 {
+                    self.ctx.start_identity(lane)?;
+                    if self.ctx.identity.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn plan_recovery_pass(&mut self) -> Result<()> {

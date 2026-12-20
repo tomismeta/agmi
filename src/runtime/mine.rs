@@ -29,32 +29,6 @@ impl MineLane {
             None => None,
         }
     }
-    pub(super) fn probe_bid(
-        &self,
-        host: &super::host::HostContext,
-        blocked_mask: u8,
-    ) -> Result<super::registry::LaneProbeBid> {
-        if self.read.is_some()
-            || host.stopping()
-            || !host.endpoint_class_open(crate::endpoints::Endpoint::Challenge, blocked_mask)
-        {
-            return Ok(super::registry::LaneProbeBid::NONE);
-        }
-        let ready_current = match self.ready.as_ref() {
-            Some(ready) => host.scoped_ready_current(LaneId::Mine, ready)?,
-            None => false,
-        };
-        let target = !ready_current
-            && !host.discovery_backed_off(LaneId::Mine)?
-            && host.active(LaneId::Mine)?
-            && host.prepared_target_ready(LaneId::Mine)?;
-        let ordinary_head = !target && host.discovery_allowed(LaneId::Mine)?;
-        Ok(super::registry::LaneProbeBid {
-            target,
-            ordinary_immediate: false,
-            ordinary_head,
-        })
-    }
     pub(super) fn ordinary_challenge_flight_id(&self) -> Option<u64> {
         match self.read.as_ref() {
             Some(ChallengeReadSlot::Ordinary(claim)) => Some(claim.flight_id),

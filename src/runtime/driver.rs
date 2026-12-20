@@ -96,6 +96,8 @@ impl HostAccess {
                 last_read_schedule_json: None,
                 causal_seq: 0,
                 deferred_active: 0,
+                defer_reads: None,
+                deferred_identity_lanes: 0,
             },
             lanes: NativeLanes::default(),
         })
@@ -573,16 +575,6 @@ impl HostContext {
                 .operation_config_current(&self.config, &self.store.operation_binding(op)?)?)
     }
 
-    pub(in crate::runtime) fn current_preparation_peek(
-        &self,
-        kind: LaneId,
-    ) -> Result<Option<Operation>> {
-        let Some(op) = self.store.preparation(kind)? else {
-            return Ok(None);
-        };
-        Ok(self.is_current_preparation(kind, &op)?.then_some(op))
-    }
-
     pub(in crate::runtime) fn current_preparation(
         &mut self,
         kind: LaneId,
@@ -739,22 +731,18 @@ impl HostAccess {
             && !self.ctx.reload_blocked
             && !pre_sample.at_max_tick()
             && self.ctx.protocol.aggregate_probe_needed();
-        let probe_priority_lane = if probe_needed {
-            self.arbitrate_aggregate_probe(&pre_sample)?
+        if probe_needed {
+            self.arbitrate_aggregate_probe(&pre_sample)?;
         } else {
             self.ctx.refresh_idle_identity()?;
-            None
-        };
-
-        self.ctx.reconciliation_pass = Default::default();
-        self.ctx.staged_challenges.clear();
-        for lane in LaneId::ALL {
-            if probe_priority_lane == Some(lane) {
-                continue;
+            self.ctx.reconciliation_pass = Default::default();
+            self.ctx.staged_challenges.clear();
+            self.lanes.judge.clear_staged_read();
+            for lane in LaneId::ALL {
+                self.lanes.advance_lane(lane, &mut self.ctx)?;
             }
-            self.lanes.advance_lane(lane, &mut self.ctx)?;
+            self.flush_staged_ordinary_challenge()?;
         }
-        self.flush_staged_ordinary_challenge()?;
         self.plan_recovery_pass()?;
         self.ctx.record_admission_observations(&self.lanes)?;
         self.arbitrate()?;
