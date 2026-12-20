@@ -191,6 +191,36 @@ impl JudgeLane {
     pub(super) fn has_read(&self) -> bool {
         self.read.is_some()
     }
+    pub(super) fn read_source(&self) -> Option<u8> {
+        self.read.as_ref().map(|r| {
+            if r.target.is_some() {
+                crate::runtime::read_adapter::SOURCE_TARGET
+            } else {
+                crate::runtime::read_adapter::SOURCE_ORDINARY
+            }
+        })
+    }
+    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+        if self.read.is_some()
+            || host.discovery_backed_off(LaneId::Judge)?
+            || !host.active(LaneId::Judge)?
+        {
+            return Ok(false);
+        }
+        if self.selected.is_none()
+            && let Some(pending) = self.model.pending_work()
+            && host.can_fresh(
+                LaneId::Judge,
+                pending.key.operation.operation_id,
+                super::host::FreshTarget::Pending,
+            )
+        {
+            return Ok(true);
+        }
+        Ok(self.ready.is_none()
+            && self.selected.is_none()
+            && host.prepared_target_ready(LaneId::Judge)?)
+    }
     pub(super) fn ordinary_inventory_flight_launch_order(&self) -> Option<u64> {
         self.read.as_ref().and_then(|r| {
             (matches!(r.kind, JudgeReadKind::Page { .. }) && r.target.is_none())

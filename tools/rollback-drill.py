@@ -4372,17 +4372,22 @@ mode = "manual"
                 rs = json.loads(pol[0]).get("read_schedule") or {}
                 lanes = {l["lane"]: l for l in rs.get("lanes", []) if isinstance(l, dict) and "lane" in l}
                 j = lanes.get("judge")
-                return j is not None and (j.get("historical_count") or 0) >= 1 and (j.get("earliest_historical_recheck_at") or 0) > t19 + 60
+                recheck = j.get("earliest_historical_recheck_at") or 0 if j else 0
+                return j is not None and (j.get("historical_count") or 0) >= 1 and (t19 + 290) <= recheck <= (t19 + 330)
             try:
-                wait_until(c19_receipt_committed, 12.0, c19_proc, "case 19 candidate historical elective deferral committed")
+                wait_until(c19_receipt_committed, 12.0, c19_proc, "case 19 candidate historical elective deferral (+300s tier-1) committed")
                 # Verify R1-07 live: historical-only ordinary summary surfaces in `reads` without promoting `status` to `scheduled_idle`.
                 c19_reads = run_json(cand, ["--config", str(c19_cfg), "reads"], expect_ok=True)["data"]
                 rs_rows = {r["lane"]: r for r in c19_reads.get("read_schedule", []) if isinstance(r, dict) and "lane" in r}
                 check("judge" in rs_rows and rs_rows["judge"].get("state") == "ordinary" and rs_rows["judge"].get("historical_count", 0) >= 1, f"case 19 reads missing historical-only ordinary judge entry: {rs_rows}")
+                recheck_ts = rs_rows["judge"].get("earliest_historical_recheck_at") or 0
+                check((t19 + 290) <= recheck_ts <= (t19 + 330), f"case 19 expected +300s tier-1 historical recheck window, got delta={recheck_ts - t19}s")
                 c19_status = run_json(cand, ["--config", str(c19_cfg), "status"], expect_ok=True)["data"]
                 check("observation_schedule" not in c19_status["work"]["judge"], f"case 19 historical-only judge promoted to scheduled_idle in status: {c19_status['work']['judge']}")
+                # Wait past Judge's 2s retry cadence while live to confirm Op 101 stays deferred (zero re-poll).
+                time.sleep(3.0)
                 with c_lock:
-                    check(c_state["receipt_hits"] == r19_before + 1, f"case 19 deferred Op 101 was re-polled during deferral: {c_state['receipt_hits'] - r19_before} hits")
+                    check(c_state["receipt_hits"] == r19_before + 1, f"case 19 deferred Op 101 was re-polled during +300s deferral: {c_state['receipt_hits'] - r19_before} hits")
             finally:
                 stop_clean(c19_proc, "case 19 candidate")
 
@@ -4696,6 +4701,17 @@ mode = "manual"
                     c_state["mode_a"] = "ok"
                     c_state["hold_challenge"] = True
                 check(c_state["hold_entered"].wait(timeout=26.0), "case 20b candidate did not enter held HalfOpen recovery probe")
+                # Confirm the held request is an authentic `HalfOpen` probe (`probe_in_flight == True`)
+                # recorded in live `runtime_policy.request_activity.pressure` right before `SIGKILL` (P2-06).
+                def c20b_probe_in_flight():
+                    c_tmp = sqlite3.connect(c20_st / "state.sqlite3")
+                    pol = c_tmp.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                    c_tmp.close()
+                    if pol is None:
+                        return False
+                    pr = (json.loads(pol[0]).get("request_activity") or {}).get("pressure") or {}
+                    return pr.get("probe_in_flight") is True
+                wait_until(c20b_probe_in_flight, 5.0, c20_probe_proc, "case 20b live HalfOpen probe_in_flight=true before SIGKILL")
                 with c_lock:
                     check(c_state["challenge_hits_a"] >= ch_20b_start + 3, f"case 20b expected >=3 hits (2 outages + HalfOpen probe), got {c_state['challenge_hits_a'] - ch_20b_start}")
             finally:

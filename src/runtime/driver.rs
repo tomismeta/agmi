@@ -411,6 +411,11 @@ impl HostContext {
         kind: LaneId,
         backoff: &crate::store::ReadBackoff,
     ) -> Result<i64> {
+        // Explicit `--once` runs enforce mandatory floors only, bypassing both the C4
+        // supplemental ordinary failure overlay and C6 scheduled-idle overlay (P2-04).
+        if self.once.is_some() {
+            return self.store.discovery_next_at(&self.config, kind, backoff);
+        }
         let now_s = now();
         let jitter = self.ordinary_discovery_failure_jitter(kind, backoff);
         let base = self.store.ordinary_discovery_next_at_with_jitter(
@@ -2179,12 +2184,14 @@ impl HostAccess {
                 None
             };
 
+            let allow_overlay = self.ctx.once.is_none();
             let batch_inputs: Vec<crate::store::ChallengeBatchCandidate<'_>> = group
                 .iter()
                 .map(|c| crate::store::ChallengeBatchCandidate {
                     lane: c.lane,
                     ordinary_base_deadline: c.ordinary_base_deadline,
                     ordinary_failure_jitter: c.ordinary_failure_jitter,
+                    allow_ordinary_failure_overlay: allow_overlay,
                     expected_stamp: &c.lane_stamp,
                 })
                 .collect();
@@ -2442,6 +2449,8 @@ impl HostAccess {
             } else {
                 i64::MAX
             };
+            let pressure_gen = self.ctx.protocol.pressure_generation();
+            self.ctx.reconciliation_pass = Default::default();
             for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
                 let group = crate::runtime::read_adapter::lane_group(lane);
                 if self.ctx.config.mode(lane) != Mode::Off
@@ -2454,22 +2463,23 @@ impl HostAccess {
                         src_due[usize::from(crate::runtime::read_adapter::SOURCE_IDENTITY)] =
                             id_due_s;
                     }
-                    let has_prep = self.ctx.store.preparation(lane)?.is_some();
                     let disc_key = HostContext::discovery_key(lane);
                     let disc_backoff = self.ctx.store.read_backoff(&disc_key)?;
-                    let disc_due =
-                        self.ctx
+                    if self.lanes.has_launchable_target(lane, &self.ctx)? {
+                        let target_due = self
+                            .ctx
                             .store
-                            .discovery_next_at(&self.ctx.config, lane, &disc_backoff)?;
-                    if has_prep && disc_due <= now_s {
+                            .discovery_next_at(&self.ctx.config, lane, &disc_backoff)?
+                            .min(now_s);
                         mask |= 1u8 << crate::runtime::read_adapter::SOURCE_TARGET;
                         src_due[usize::from(crate::runtime::read_adapter::SOURCE_TARGET)] =
-                            disc_due;
+                            target_due;
                     }
-                    if disc_due <= now_s {
+                    if !self.lanes.has_read(lane) && self.ctx.discovery_allowed(lane)? {
+                        let ord_due = self.ctx.ordinary_discovery_next_at(lane, &disc_backoff)?;
                         mask |= 1u8 << crate::runtime::read_adapter::SOURCE_ORDINARY;
                         src_due[usize::from(crate::runtime::read_adapter::SOURCE_ORDINARY)] =
-                            disc_due;
+                            ord_due;
                     }
                     if let Some(src) = self.ctx.planner.oldest_foreground_source(group, mask) {
                         let due_s = src_due[usize::from(src)];
@@ -2493,29 +2503,40 @@ impl HostAccess {
                         });
                     }
                 }
-                if self.ctx.recovery[idx].reads.len() < 2
-                    && let Some((due_s, is_blocking)) =
-                        self.ctx
-                            .store
-                            .recovery_head_offer(lane, now_s, blocked_mask)?
-                {
-                    let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);
-                    let latest_start_ms = if is_blocking {
-                        pre_sample.now_tick
-                    } else {
-                        pre_sample.unix_s_to_tick(due_s).saturating_add(
-                            self.ctx
-                                .config
-                                .schedule(lane)
-                                .poll_seconds
-                                .saturating_mul(1_000),
-                        )
-                    };
-                    rec_offers[idx] = Some(crate::runtime::read_planner::GroupOffer {
-                        due_ms,
-                        latest_start_ms,
-                        source: 0,
-                    });
+                if self.ctx.recovery[idx].reads.len() < 2 {
+                    let eph_copy = *self.ctx.planner.ephemeral_traversal_mut(
+                        group,
+                        blocked_mask,
+                        pressure_gen,
+                    );
+                    if let Some((due_s, is_blocking)) = self.ctx.store.recovery_head_offer(
+                        &self.ctx.config,
+                        lane,
+                        now_s,
+                        &mut self.ctx.reconciliation_pass,
+                        blocked_mask,
+                        Some(eph_copy),
+                        Some(&self.ctx.historical_receipts),
+                        None,
+                    )? {
+                        let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);
+                        let latest_start_ms = if is_blocking {
+                            pre_sample.now_tick
+                        } else {
+                            pre_sample.unix_s_to_tick(due_s).saturating_add(
+                                self.ctx
+                                    .config
+                                    .schedule(lane)
+                                    .poll_seconds
+                                    .saturating_mul(1_000),
+                            )
+                        };
+                        rec_offers[idx] = Some(crate::runtime::read_planner::GroupOffer {
+                            due_ms,
+                            latest_start_ms,
+                            source: 0,
+                        });
+                    }
                 }
             }
             if let Some(arb) =
@@ -2530,22 +2551,25 @@ impl HostAccess {
                     self.ctx.planner.commit_probe_choice(arb, claimed > 0);
                 } else {
                     probe_priority_lane = Some(win_lane);
-                    let before_fg = usize::from(self.ctx.identity.is_some())
-                        + self.ctx.physical_challenges.len()
-                        + usize::from(self.lanes.judge.has_read());
                     if arb.source == crate::runtime::read_adapter::SOURCE_IDENTITY {
+                        let had_id = self.ctx.identity.is_some();
                         self.ctx.start_identity(win_lane)?;
+                        self.ctx
+                            .planner
+                            .commit_probe_choice(arb, !had_id && self.ctx.identity.is_some());
                     } else {
+                        let had_read = self.lanes.has_read(win_lane);
                         self.ctx.staged_challenges.clear();
                         self.lanes.advance_lane(win_lane, &mut self.ctx)?;
                         self.flush_staged_ordinary_challenge()?;
+                        if !had_read && let Some(actual_src) = self.lanes.read_source(win_lane) {
+                            let mut committed = arb;
+                            committed.source = actual_src;
+                            self.ctx.planner.commit_probe_choice(committed, true);
+                        } else {
+                            self.ctx.planner.commit_probe_choice(arb, false);
+                        }
                     }
-                    let after_fg = usize::from(self.ctx.identity.is_some())
-                        + self.ctx.physical_challenges.len()
-                        + usize::from(self.lanes.judge.has_read());
-                    self.ctx
-                        .planner
-                        .commit_probe_choice(arb, after_fg > before_fg);
                 }
             }
         }
@@ -2583,7 +2607,9 @@ impl HostAccess {
         }
         let now_s = now();
         let blocked_mask = self.ctx.protocol.blocked_classes_mask();
+        let pressure_gen = self.ctx.protocol.pressure_generation();
         let mut head_offers: [Option<(i64, bool)>; LaneId::COUNT] = [None; LaneId::COUNT];
+        let mut schedule_meta_updated = false;
         for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
             if self.ctx.recovery[idx].reads.len() >= 2 {
                 continue;
@@ -2593,11 +2619,37 @@ impl HostAccess {
                     head_offers[idx] = Some((now_s, true));
                 }
             } else {
-                head_offers[idx] = self
-                    .ctx
-                    .store
-                    .recovery_head_offer(lane, now_s, blocked_mask)?;
+                let group = crate::runtime::read_adapter::lane_group(lane);
+                let eph_copy =
+                    *self
+                        .ctx
+                        .planner
+                        .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
+                let mut head_meta = crate::store::ReconciliationSelectionMeta::default();
+                head_offers[idx] = self.ctx.store.recovery_head_offer(
+                    &self.ctx.config,
+                    lane,
+                    now_s,
+                    &mut self.ctx.reconciliation_pass,
+                    blocked_mask,
+                    Some(eph_copy),
+                    Some(&self.ctx.historical_receipts),
+                    Some(&mut head_meta),
+                )?;
+                for (op_id, due_at) in head_meta.delayed_historical {
+                    self.ctx
+                        .historical_receipts
+                        .set_verified_due_at(op_id, Some(due_at));
+                    schedule_meta_updated = true;
+                }
+                for op_id in head_meta.promoted_ops {
+                    self.ctx.historical_receipts.invalidate_operation(op_id);
+                    schedule_meta_updated = true;
+                }
             }
+        }
+        if schedule_meta_updated {
+            self.ctx.publish_read_schedule_out_of_band()?;
         }
         let mut remaining = [true; LaneId::COUNT];
         let mut result: Result<()> = Ok(());
@@ -2785,7 +2837,10 @@ impl HostAccess {
                 let hb_schedule_key = self.ctx.read_schedule_semantic_key(hb_schedule.as_ref())?;
                 let schedule_changed =
                     self.ctx.last_read_schedule_json.as_deref() != Some(hb_schedule_key.as_str());
-                let schedule_update = schedule_changed.then_some(hb_schedule.as_ref());
+                // Refresh `read_schedule.sampled_at` on each heartbeat while a non-empty schedule
+                // is active so 210s/300s quiet windows never expire prematurely at the 30s staleness cap (P2-01).
+                let schedule_update =
+                    (schedule_changed || hb_schedule.is_some()).then_some(hb_schedule.as_ref());
                 self.ctx.store.heartbeat_with_diagnostics(
                     updated_delivery.as_ref(),
                     updated_windows.as_ref(),

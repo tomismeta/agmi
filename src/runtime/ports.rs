@@ -100,6 +100,11 @@ impl HostContext {
     pub(in crate::runtime) fn has_preparation(&self, lane: LaneId) -> Result<bool> {
         Ok(self.store.preparation(lane)?.is_some())
     }
+    pub(in crate::runtime) fn prepared_target_ready(&self, lane: LaneId) -> Result<bool> {
+        Ok(self.store.preparation(lane)?.is_some_and(|op| {
+            op.next_at <= self.deadline_now() && self.can_fresh(lane, op.id, FreshTarget::Prepared)
+        }))
+    }
     pub(in crate::runtime) fn effect_busy(&self) -> bool {
         self.effect.is_some()
     }

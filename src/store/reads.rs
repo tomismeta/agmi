@@ -77,11 +77,22 @@ pub(crate) enum ReconciliationService {
     Missing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReconciliationCandidate {
+    pub(crate) id: i64,
+    pub(crate) service: ReconciliationService,
+    pub(crate) due_at: i64,
+    pub(crate) blocking: bool,
+}
+
 pub(crate) struct ChallengeBatchCandidate<'a> {
     pub(crate) lane: LaneId,
     /// `Some(base_deadline)` for ordinary challenge discovery; `None` for targeted preflight.
     pub(crate) ordinary_base_deadline: Option<i64>,
     pub(crate) ordinary_failure_jitter: u64,
+    /// True for continuous controller runs; false for explicit `--once` runs so manual
+    /// ordinary discovery enforces mandatory floors without the supplemental failure overlay.
+    pub(crate) allow_ordinary_failure_overlay: bool,
     pub(crate) expected_stamp: &'a crate::store::AdmissionStampSnapshot,
 }
 
@@ -1216,14 +1227,18 @@ impl Store {
             };
             let backoff = self.read_backoff(&key)?;
             if cand.ordinary_base_deadline.is_some() {
-                if self.ordinary_discovery_next_at_with_jitter(
-                    config,
-                    cand.lane,
-                    &backoff,
-                    cand.ordinary_failure_jitter,
-                    launch_at,
-                )? > eligibility_cutoff
-                {
+                let ordinary_next_at = if cand.allow_ordinary_failure_overlay {
+                    self.ordinary_discovery_next_at_with_jitter(
+                        config,
+                        cand.lane,
+                        &backoff,
+                        cand.ordinary_failure_jitter,
+                        launch_at,
+                    )?
+                } else {
+                    self.discovery_next_at(config, cand.lane, &backoff)?
+                };
+                if ordinary_next_at > eligibility_cutoff {
                     continue;
                 }
             } else if backoff.next_at > eligibility_cutoff {
@@ -1470,67 +1485,45 @@ impl Store {
         Ok(true)
     }
 
-    /// Lightweight indexed query returning `(due_unix_s, is_blocking)` for `lane`'s earliest
-    /// non-blocked recovery head (R1-01 / R1-06). Returns `None` when no eligible recovery
-    /// operation exists or both job and receipt classes are blocked.
+    /// Read-only recovery head offer derived from the exact bounded reconciliation
+    /// selection predicates (R1-01 / R1-06 / P2-02): respects in-flight, server/retained
+    /// floors, request restrictions, settlement closure, historical deferral, and proven
+    /// blocking-current status without consuming persisted cursors or ephemeral traversal state.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn recovery_head_offer(
         &self,
+        config: &Config,
         lane: LaneId,
         at: i64,
+        pass: &mut ReconciliationPass,
         blocked_mask: u8,
+        ephemeral: Option<crate::runtime::read_planner::EphemeralPartialTraversal>,
+        witnesses: Option<&HistoricalReceiptWitnessRing>,
+        meta: Option<&mut ReconciliationSelectionMeta>,
     ) -> Result<Option<(i64, bool)>> {
-        let blocked_job = (blocked_mask & (1u8 << crate::runtime::read_adapter::CLASS_JOB)) != 0;
-        let blocked_receipt =
-            (blocked_mask & (1u8 << crate::runtime::read_adapter::CLASS_RECEIPT)) != 0;
-        if blocked_job && blocked_receipt {
-            return Ok(None);
+        let mut eph_peek = ephemeral;
+        let candidates = self.reconciliation_select_candidates_in(
+            config,
+            lane,
+            at,
+            pass,
+            blocked_mask,
+            eph_peek.as_mut(),
+            witnesses,
+            meta,
+            false,
+        )?;
+        if let Some(blocking_head) = candidates
+            .iter()
+            .filter(|c| c.blocking)
+            .min_by_key(|c| c.due_at)
+        {
+            return Ok(Some((blocking_head.due_at, true)));
         }
-        let recent_next = self
-            .reconciliation_schedule(&format!("reconciliation:{}", lane.as_str()))?
-            .0;
-        let fair_next = self
-            .reconciliation_schedule(&format!("reconciliation:fair:{}", lane.as_str()))?
-            .0;
-        let missing_next = self
-            .reconciliation_schedule(&format!("reconciliation:missing:{}", lane.as_str()))?
-            .0;
-        let row_due: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT MIN(MAX(COALESCE(r.local_next_at, 0), o.next_at))
-                 FROM operations o INDEXED BY operations_reconciliation
-                 LEFT JOIN read_state r
-                   ON r.operation_id = o.id
-                  AND r.binding_revision = o.binding_revision
-                  AND r.retired = 0
-                 WHERE o.kind = ?1
-                   AND o.state IN ('queued','unknown','included_pending','confirmed')
-                   AND (o.job_id IS NOT NULL OR o.txid IS NOT NULL)
-                   AND (?2 = 0 OR o.txid IS NULL)
-                   AND (?3 = 0 OR o.txid IS NOT NULL)",
-                params![
-                    lane.as_str(),
-                    i64::from(blocked_receipt),
-                    i64::from(blocked_job)
-                ],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let Some(row_due) = row_due else {
-            return Ok(None);
-        };
-        let is_blocking = recent_next <= at;
-        let sched_due = if is_blocking {
-            recent_next
-        } else {
-            fair_next.min(missing_next)
-        };
-        let due_s = row_due.max(sched_due);
-        if due_s > at {
-            return Ok(None);
-        }
-        Ok(Some((due_s, is_blocking)))
+        Ok(candidates
+            .iter()
+            .min_by_key(|c| c.due_at)
+            .map(|c| (c.due_at, false)))
     }
 
     /// Return the latest Mine operation ID for `epoch` iff its state is completed/confirmed/final.
@@ -2112,7 +2105,8 @@ impl Store {
     }
 
     /// Reconciliation selection with pre-selection pressure gate (H1), partial-class
-    /// ephemeral traversal (H3), and reversible historical open-receipt witness tier (C5).
+    /// ephemeral traversal (H3), reversible historical open-receipt witness tier (C5),
+    /// and proven blocking-current classification for outside-cap admission (R1-01).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconciliation_plan_filtered_with_history(
         &self,
@@ -2123,8 +2117,8 @@ impl Store {
         ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
         witnesses: Option<&HistoricalReceiptWitnessRing>,
         meta: Option<&mut ReconciliationSelectionMeta>,
-    ) -> Result<Vec<(Operation, ReconciliationService)>> {
-        self.reconciliation_selection_filtered_in(
+    ) -> Result<Vec<(Operation, ReconciliationService, bool)>> {
+        self.reconciliation_select_candidates_in(
             config,
             lane,
             now(),
@@ -2133,13 +2127,15 @@ impl Store {
             ephemeral,
             witnesses,
             meta,
+            true,
         )?
         .into_iter()
-        .map(|(id, service)| {
+        .map(|cand| {
             Ok((
-                self.operation(id)?
+                self.operation(cand.id)?
                     .context("recovery operation disappeared")?,
-                service,
+                cand.service,
+                cand.blocking,
             ))
         })
         .collect()
@@ -2154,15 +2150,19 @@ impl Store {
         blocked_classes_mask: u8,
         ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
     ) -> Result<Vec<(Operation, ReconciliationService)>> {
-        self.reconciliation_plan_filtered_with_history(
-            config,
-            lane,
-            pass,
-            blocked_classes_mask,
-            ephemeral,
-            None,
-            None,
-        )
+        Ok(self
+            .reconciliation_plan_filtered_with_history(
+                config,
+                lane,
+                pass,
+                blocked_classes_mask,
+                ephemeral,
+                None,
+                None,
+            )?
+            .into_iter()
+            .map(|(op, service, _)| (op, service))
+            .collect())
     }
 
     #[cfg(test)]
@@ -2542,10 +2542,40 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
         blocked_classes_mask: u8,
+        ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
+        witnesses: Option<&HistoricalReceiptWitnessRing>,
+        meta: Option<&mut ReconciliationSelectionMeta>,
+    ) -> Result<Vec<(i64, ReconciliationService)>> {
+        Ok(self
+            .reconciliation_select_candidates_in(
+                config,
+                lane,
+                at,
+                pass,
+                blocked_classes_mask,
+                ephemeral,
+                witnesses,
+                meta,
+                true,
+            )?
+            .into_iter()
+            .map(|c| (c.id, c.service))
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconciliation_select_candidates_in(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        at: i64,
+        pass: &mut ReconciliationPass,
+        blocked_classes_mask: u8,
         mut ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
         witnesses: Option<&HistoricalReceiptWitnessRing>,
         mut meta: Option<&mut ReconciliationSelectionMeta>,
-    ) -> Result<Vec<(i64, ReconciliationService)>> {
+        persist_cursors: bool,
+    ) -> Result<Vec<ReconciliationCandidate>> {
         const AGGREGATE_BLOCKED_BIT: u8 = 1 << 7;
         let blocked_job =
             (blocked_classes_mask & (1 << crate::runtime::read_adapter::CLASS_JOB)) != 0;
@@ -2560,13 +2590,22 @@ impl Store {
         }
 
         let partial_class = blocked_job ^ blocked_receipt;
-        if !partial_class && let Some(eph) = ephemeral.as_deref_mut() {
+        if persist_cursors
+            && !partial_class
+            && let Some(eph) = ephemeral.as_deref_mut()
+        {
             eph.reset();
         }
 
         // Selection may advance past ineligible rows, but only a successful
-        // claim may consume an eligible fair or missing candidate.
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        // claim may consume an eligible fair or missing candidate. Read-only
+        // peeks (`persist_cursors == false`) use a deferred snapshot with zero writes.
+        let behavior = if persist_cursors {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, behavior)?;
         if pass.database_stamp.is_some() {
             self.recheck_reconciliation_database(pass)?;
         }
@@ -2605,8 +2644,10 @@ impl Store {
         let reconciliation_sql = reconciliation_select_sql();
         let mut stmt = self.db.prepare(&reconciliation_sql)?;
         let mut tx_state = SelectionDecayTxState::default();
-        let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<_> {
-            let mut page = |ceiling| -> Result<(Option<i64>, i64)> {
+        let lane_idx = inspection::lane_index(lane);
+        type PagePick = (Option<(i64, i64, bool)>, i64);
+        let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<PagePick> {
+            let mut page = |ceiling| -> Result<PagePick> {
                 let mut rows = stmt.query(params![
                     lane.as_str(),
                     at,
@@ -2664,11 +2705,47 @@ impl Store {
                                 {
                                     m.promoted_ops.push(op_id);
                                 }
-                                candidate = Some(id);
+                                let row_due_at = fact.read.map_or(fact.next_at, |r| {
+                                    fact.next_at.max(r.local).max(r.server).max(r.retained)
+                                });
+                                let blocking = fact.state != "confirmed"
+                                    && pass.lanes[lane_idx].as_ref().map_or_else(
+                                        || {
+                                            fact.epoch.is_none()
+                                                || snapshot.latest_epoch.is_none()
+                                                || fact.epoch == snapshot.latest_epoch
+                                                || config.participation(lane).mode
+                                                    == crate::config::ParticipationMode::Strict
+                                        },
+                                        |l| {
+                                            !l.context
+                                                .nonblocking(&fact.state, fact.epoch, &fact.key)
+                                                .unwrap_or(false)
+                                        },
+                                    );
+                                candidate = Some((id, row_due_at, blocking));
                                 break;
                             }
                             DelayedEval::Ordinary => {
-                                candidate = Some(id);
+                                let row_due_at = fact.read.map_or(fact.next_at, |r| {
+                                    fact.next_at.max(r.local).max(r.server).max(r.retained)
+                                });
+                                let blocking = fact.state != "confirmed"
+                                    && pass.lanes[lane_idx].as_ref().map_or_else(
+                                        || {
+                                            fact.epoch.is_none()
+                                                || snapshot.latest_epoch.is_none()
+                                                || fact.epoch == snapshot.latest_epoch
+                                                || config.participation(lane).mode
+                                                    == crate::config::ParticipationMode::Strict
+                                        },
+                                        |l| {
+                                            !l.context
+                                                .nonblocking(&fact.state, fact.epoch, &fact.key)
+                                                .unwrap_or(false)
+                                        },
+                                    );
+                                candidate = Some((id, row_due_at, blocking));
                                 break;
                             }
                         }
@@ -2684,7 +2761,7 @@ impl Store {
                 Ok(result)
             }
         };
-        let mut candidates = Vec::with_capacity(2);
+        let mut candidates: Vec<ReconciliationCandidate> = Vec::with_capacity(2);
         if recent.0 <= at {
             let head = self.reconciliation_schedule(&head_name)?.1;
             let newest = self
@@ -2723,10 +2800,15 @@ impl Store {
                 let (candidate, last) = select(cursor, 0, false)?;
                 if let Some(eph) = ephemeral.as_deref_mut() {
                     eph.recent_continuation_cursor =
-                        candidate.map_or(last, |id| id.saturating_add(1));
+                        candidate.map_or(last, |(id, _, _)| id.saturating_add(1));
                 }
-                if let Some(candidate) = candidate {
-                    candidates.push((candidate, ReconciliationService::Recent));
+                if let Some((id, row_due_at, blocking)) = candidate {
+                    candidates.push(ReconciliationCandidate {
+                        id,
+                        service: ReconciliationService::Recent,
+                        due_at: row_due_at.max(recent.0),
+                        blocking,
+                    });
                 }
             } else {
                 // New work jumps ahead immediately; otherwise continue the recent
@@ -2735,17 +2817,22 @@ impl Store {
                 let (candidate, last) = select(cursor, 0, false)?;
                 // Keep ready recent work on its reserved cadence. Only an empty
                 // eligible page advances this walk; ordinary history has its own.
-                recent_cursor = Some(candidate.map_or(last, |id| id.saturating_add(1)));
+                recent_cursor = Some(candidate.map_or(last, |(id, _, _)| id.saturating_add(1)));
                 if newest > head {
                     head_cursor = Some(newest);
                 }
-                if let Some(candidate) = candidate {
-                    candidates.push((candidate, ReconciliationService::Recent));
+                if let Some((id, row_due_at, blocking)) = candidate {
+                    candidates.push(ReconciliationCandidate {
+                        id,
+                        service: ReconciliationService::Recent,
+                        due_at: row_due_at.max(recent.0),
+                        blocking,
+                    });
                 }
             }
         }
         if fair.0 <= at {
-            let exclude = candidates.first().map_or(0, |(id, _)| *id);
+            let exclude = candidates.first().map_or(0, |c| c.id);
             if partial_class {
                 let fair_start = ephemeral
                     .as_deref()
@@ -2760,7 +2847,7 @@ impl Store {
                     let (candidate, last) = select(missing_start, exclude, true)?;
                     if let Some(eph) = ephemeral.as_deref_mut() {
                         eph.missing_continuation_cursor =
-                            candidate.map_or(last, |id| id.saturating_add(1));
+                            candidate.map_or(last, |(id, _, _)| id.saturating_add(1));
                     }
                     candidate
                 } else {
@@ -2768,17 +2855,20 @@ impl Store {
                 };
                 if let Some(eph) = ephemeral {
                     eph.fair_continuation_cursor =
-                        ordinary.map_or(ordinary_last, |id| id.saturating_add(1));
+                        ordinary.map_or(ordinary_last, |(id, _, _)| id.saturating_add(1));
                 }
-                if let Some(candidate) = historical.or(ordinary) {
-                    candidates.push((
-                        candidate,
-                        if historical.is_some() {
-                            ReconciliationService::Missing
-                        } else {
-                            ReconciliationService::Fair
-                        },
-                    ));
+                if let Some((id, row_due_at, _)) = historical.or(ordinary) {
+                    let (service, sched_due) = if historical.is_some() {
+                        (ReconciliationService::Missing, missing.0)
+                    } else {
+                        (ReconciliationService::Fair, fair.0)
+                    };
+                    candidates.push(ReconciliationCandidate {
+                        id,
+                        service,
+                        due_at: row_due_at.max(sched_due),
+                        blocking: false,
+                    });
                 }
             } else {
                 let (ordinary, ordinary_last) = select(fair.1, exclude, false)?;
@@ -2786,21 +2876,26 @@ impl Store {
                 // its sparse service floor are independent of traversal progress.
                 let historical = if missing.0 <= at && (!fair.2 || ordinary.is_none()) {
                     let (candidate, last) = select(missing.1, exclude, true)?;
-                    missing_cursor = Some(candidate.map_or(last, |id| id.saturating_add(1)));
+                    missing_cursor =
+                        Some(candidate.map_or(last, |(id, _, _)| id.saturating_add(1)));
                     candidate
                 } else {
                     None
                 };
-                fair_cursor = Some(ordinary.map_or(ordinary_last, |id| id.saturating_add(1)));
-                if let Some(candidate) = historical.or(ordinary) {
-                    candidates.push((
-                        candidate,
-                        if historical.is_some() {
-                            ReconciliationService::Missing
-                        } else {
-                            ReconciliationService::Fair
-                        },
-                    ));
+                fair_cursor =
+                    Some(ordinary.map_or(ordinary_last, |(id, _, _)| id.saturating_add(1)));
+                if let Some((id, row_due_at, _)) = historical.or(ordinary) {
+                    let (service, sched_due) = if historical.is_some() {
+                        (ReconciliationService::Missing, missing.0)
+                    } else {
+                        (ReconciliationService::Fair, fair.0)
+                    };
+                    candidates.push(ReconciliationCandidate {
+                        id,
+                        service,
+                        due_at: row_due_at.max(sched_due),
+                        blocking: false,
+                    });
                 }
             }
         }
@@ -2811,22 +2906,24 @@ impl Store {
             candidates.swap(0, 1);
         }
         drop(stmt);
-        // Delay our cursor writes until all source reuse checks have finished.
-        let before_writes = self.db.total_changes();
-        if !partial_class {
-            for (name, cursor) in [
-                (&recent_name, recent_cursor),
-                (&head_name, head_cursor),
-                (&fair_name, fair_cursor),
-                (&missing_name, missing_cursor),
-            ] {
-                if let Some(cursor) = cursor {
-                    self.set_reconciliation_cursor(name, cursor)?;
+        if persist_cursors {
+            // Delay our cursor writes until all source reuse checks have finished.
+            let before_writes = self.db.total_changes();
+            if !partial_class {
+                for (name, cursor) in [
+                    (&recent_name, recent_cursor),
+                    (&head_name, head_cursor),
+                    (&fair_name, fair_cursor),
+                    (&missing_name, missing_cursor),
+                ] {
+                    if let Some(cursor) = cursor {
+                        self.set_reconciliation_cursor(name, cursor)?;
+                    }
                 }
             }
+            self.reconciliation_own_writes(pass, before_writes);
+            tx.commit()?;
         }
-        self.reconciliation_own_writes(pass, before_writes);
-        tx.commit()?;
         Ok(candidates)
     }
 

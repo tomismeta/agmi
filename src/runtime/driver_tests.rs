@@ -2587,10 +2587,20 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     .unwrap();
     drop(db);
     // Directly exercise the production recovery head selector (R1-06) + outside-cap reserve (R1-01).
+    let mut offer_pass = crate::store::ReconciliationPass::default();
     let (due_at, blocking) = runtime
         .ctx
         .store
-        .recovery_head_offer(LaneId::Judge, t_now, 0)
+        .recovery_head_offer(
+            &runtime.ctx.config,
+            LaneId::Judge,
+            t_now,
+            &mut offer_pass,
+            0,
+            None,
+            None,
+            None,
+        )
         .unwrap()
         .expect("R1-06: SQLite must return real earliest due recovery head");
     assert!(blocking, "blocking recent job must report blocking=true");
@@ -2890,4 +2900,300 @@ async fn v070_comparative_api_reduction_active_vs_opt_out() {
         "C5 historical witness ring must cut 1h open-receipt dispatches from 60 to <=4 (got {c5_dispatches})"
     );
     rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once_overlay() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let job_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let receipt_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let j_c = std::sync::Arc::clone(&job_hits);
+    let r_c = std::sync::Arc::clone(&receipt_hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path.contains("/api/job/") {
+                j_c.fetch_add(1, Ordering::Relaxed);
+                r#"{"status":"queued","job_id":"job-p2-block"}"#
+            } else if path.contains("/api/receipt/") {
+                r_c.fetch_add(1, Ordering::Relaxed);
+                r#"{"ok":true,"status":"included","valid_in_open_window":true,"checkpoint_covered":false}"#
+            } else if path.ends_with("/api/hosted/me") {
+                r#"{"address":"poaacct","registered":true}"#
+            } else if path.contains("/api/hosted/challenge") {
+                r#"{"epoch":500,"words":["alpha"],"min_chars":10,"max_chars":200,"answered":true}"#
+            } else {
+                r#"{"assignments":[],"has_more":false}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        state_dir: td.path().join("state"),
+        ..Default::default()
+    };
+    cfg.network.base_url = format!("http://{addr}");
+    cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.answer.schedule.poll_seconds = 60;
+    cfg.capabilities.answer.schedule.observation_max_age_seconds = 120;
+    cfg.capabilities.answer.schedule.jitter_seconds = 0;
+    cfg.capabilities.answer.timeouts.read_http_seconds = 2; // heartbeat_refresh = 1s
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.schedule.poll_seconds = 60;
+    cfg.capabilities.judge.schedule.observation_max_age_seconds = 120;
+    cfg.capabilities.judge.schedule.jitter_seconds = 0;
+    cfg.capabilities.judge.timeouts.read_http_seconds = 2;
+    cfg.capabilities.mine.mode = Mode::Off;
+    let (_td2, mut rt, _stop) = fixture_with(cfg);
+    let t0 = now();
+
+    // Seed verified identity & lane observation so continuous mode is operational.
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let ctrl_gen: i64 = db
+        .query_row(
+            "SELECT generation FROM control WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let auth_ep: u64 = db
+        .query_row(
+            "SELECT authority_epoch FROM runtime_authority WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ans_rev = rt.ctx.config.lane_revision(LaneId::Answer).unwrap();
+    let ans_lc = rt.ctx.store.lane_control(LaneId::Answer).unwrap();
+
+    // --- P2-01: Heartbeat refreshes `read_schedule.sampled_at` while schedule stays non-empty ---
+    let ans_idx = crate::runtime::registry::lane_index(LaneId::Answer);
+    rt.ctx.scheduled_idle[ans_idx] = Some(crate::runtime::host::ScheduledIdleGrant {
+        wake_at: t0 + 210,
+        ordinary_at: t0 + 60,
+        evidence_until: t0 + 120,
+        source_observed_at: t0,
+        source_sequence: Some(1),
+        source_epoch: Some(500),
+        source_fingerprint: Some("fp500".into()),
+        authority_epoch: auth_ep,
+        control_generation: ctrl_gen,
+        lane_control_revision: ans_lc.control_revision,
+        lane_revision: ans_rev.clone(),
+        origin_digest_generation: rt.ctx.origin_digest_generation,
+        paired: false,
+        participation_limit_at: None,
+    });
+    rt.refresh_runtime_state(false).unwrap();
+    let pol1: serde_json::Value = serde_json::from_str(
+        &db.query_row(
+            "SELECT policy FROM runtime_policy WHERE singleton=1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let sampled1 = pol1["read_schedule"]["sampled_at"].as_i64().unwrap();
+    // Force heartbeat_due after >=1s so sampled_at advances without changing schedule semantics.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    rt.refresh_runtime_state(false).unwrap();
+    let pol2: serde_json::Value = serde_json::from_str(
+        &db.query_row(
+            "SELECT policy FROM runtime_policy WHERE singleton=1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let sampled2 = pol2["read_schedule"]["sampled_at"].as_i64().unwrap();
+    assert!(
+        sampled2 > sampled1,
+        "P2-01: heartbeat must refresh non-empty read_schedule.sampled_at ({sampled1} -> {sampled2})"
+    );
+    rt.ctx.scheduled_idle[ans_idx] = None;
+
+    // --- P2-02 + R1-01 + R1-06: Bounded head offer + proven blocking-current in continuous mode ---
+    // Seed (1) a `confirmed` receipt (non-blocking) and (2) a `queued` job that is currently `in_flight=1`.
+    let tx_hist = "bb".repeat(32);
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (9301, 'judge', '490:conf', NULL, ?1, 'confirmed', '{\"solver\":{\"epoch\":490,\"kind\":\"judge\"}}', ?2, ?2, ?2, ?3, 1, 1),
+                (9302, 'judge', '500:inflight', 'job-inflight', NULL, 'queued', '{\"solver\":{\"epoch\":500,\"kind\":\"judge\"}}', ?2, ?2, ?2, ?3, 1, 1)",
+        rusqlite::params![tx_hist, t0 - 30, ctrl_gen],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, local_next_at, server_not_before, retained_conservative_floor)
+         VALUES ('judge', 'job', '9302:1', 9302, 1, 0, 0, 1, ?1, NULL, 0, 0, 0)",
+        [t0],
+    )
+    .unwrap();
+    let mut pass = crate::store::ReconciliationPass::default();
+    let offer = rt
+        .ctx
+        .store
+        .recovery_head_offer(
+            &rt.ctx.config,
+            LaneId::Judge,
+            t0,
+            &mut pass,
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("confirmed receipt must be selectable as non-blocking");
+    assert!(
+        !offer.1,
+        "P2-02/R1-01: confirmed receipt must NOT be classified as blocking-current while in-flight job is skipped"
+    );
+    // Saturate AIMD to 1 + occupy foreground slot so continuous Pass 2 enters `blocking_only = true`:
+    // confirmed receipt MUST NOT steal the outside-cap reserve slot.
+    let plan_cap = rt.ctx.protocol.origin_router().effective_aimd_limit();
+    assert!(plan_cap >= 1);
+    let _ = rt.ctx.poll_reconciliation(LaneId::Judge, 1, true).unwrap();
+    assert_eq!(
+        rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Judge)]
+            .reads
+            .len(),
+        0,
+        "R1-01/P2-02: blocking_only=true must NOT dispatch non-blocking confirmed receipt"
+    );
+    // Now add an eligible current-epoch blocking queued job and verify continuous `blocking_only=true` DOES dispatch it!
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (9303, 'judge', '500:block', 'job-p2-block', NULL, 'queued', '{\"solver\":{\"epoch\":500,\"kind\":\"judge\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+        rusqlite::params![t0 - 20, ctrl_gen],
+    )
+    .unwrap();
+    let mut pass2 = crate::store::ReconciliationPass::default();
+    let offer2 = rt
+        .ctx
+        .store
+        .recovery_head_offer(
+            &rt.ctx.config,
+            LaneId::Judge,
+            t0,
+            &mut pass2,
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("blocking current job must be offered");
+    assert!(
+        offer2.1,
+        "P2-02/R1-01: eligible current-epoch queued job must report blocking=true"
+    );
+    rt.ctx.reconciliation_pass = Default::default();
+    let claimed_blocking = rt.ctx.poll_reconciliation(LaneId::Judge, 1, true).unwrap();
+    assert_eq!(
+        claimed_blocking, 1,
+        "R1-01 continuous: proven blocking-current job MUST claim outside-cap reserve slot"
+    );
+
+    // --- P2-03: Foreground probe source alignment (`has_launchable_target` respects `op.next_at`) ---
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (9304, 'answer', '500:prep-future', 'prepared', '{}', ?1, ?2, ?2, ?3, 1, 1)",
+        rusqlite::params![t0 + 600, t0 - 10, ctrl_gen],
+    )
+    .unwrap();
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Answer, &rt.ctx)
+            .unwrap(),
+        "P2-03: prepared op with future next_at must NOT offer SOURCE_TARGET"
+    );
+
+    // --- P2-04: `--once` bypasses supplemental ordinary failure overlay consistently ---
+    db.execute(
+        "INSERT OR REPLACE INTO read_state (owner, purpose, resource, retired, failures, in_flight, started_at, finished_at, last_failure_at, local_next_at, server_not_before, retained_conservative_floor)
+         VALUES ('answer', 'discovery', 'challenge', 0, 1, 0, ?1, ?1, ?1, ?2, 0, 0)",
+        rusqlite::params![t0, t0 - 1],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE schedule SET next_at=?1 WHERE kind='answer'",
+        [t0 - 1],
+    )
+    .unwrap();
+    drop(db);
+    let backoff = rt
+        .ctx
+        .store
+        .read_backoff(&HostContext::discovery_key(LaneId::Answer))
+        .unwrap();
+    let cont_due = rt
+        .ctx
+        .ordinary_discovery_next_at(LaneId::Answer, &backoff)
+        .unwrap();
+    assert!(
+        cont_due > t0,
+        "continuous mode must apply C4 supplemental failure overlay (cont_due={cont_due}, t0={t0})"
+    );
+    rt.ctx.once = Some(crate::runtime::host::OncePlan::capture(&mut rt.ctx).unwrap());
+    let once_due = rt
+        .ctx
+        .ordinary_discovery_next_at(LaneId::Answer, &backoff)
+        .unwrap();
+    assert!(
+        once_due <= t0,
+        "P2-04: --once ordinary_discovery_next_at must bypass supplemental failure overlay (once_due={once_due}, t0={t0})"
+    );
+    let stamp = crate::store::AdmissionStampSnapshot {
+        account_generation: ctrl_gen,
+        lane_control_revision: ans_lc.control_revision,
+        authority_epoch: auth_ep,
+        lane_config_revision: ans_rev,
+    };
+    let batch_admitted = rt
+        .ctx
+        .store
+        .reserve_challenge_batch(
+            &rt.ctx.config,
+            &[crate::store::ChallengeBatchCandidate {
+                lane: LaneId::Answer,
+                ordinary_base_deadline: Some(t0 + 60),
+                ordinary_failure_jitter: 0,
+                allow_ordinary_failure_overlay: false,
+                expected_stamp: &stamp,
+            }],
+            t0,
+            t0,
+        )
+        .unwrap();
+    assert_eq!(
+        batch_admitted.len(),
+        1,
+        "P2-04: --once reserve_challenge_batch must admit when mandatory floor elapsed despite supplemental failure overlay"
+    );
+
+    rt.shutdown().await.unwrap();
+    server.abort();
 }

@@ -60,6 +60,35 @@ impl AnswerLane {
     pub(super) fn has_read(&self) -> bool {
         self.read.is_some()
     }
+    pub(super) fn read_source(&self) -> Option<u8> {
+        match self.read.as_ref() {
+            Some(ChallengeReadSlot::Targeted { .. }) => {
+                Some(crate::runtime::read_adapter::SOURCE_TARGET)
+            }
+            Some(ChallengeReadSlot::Ordinary(_)) => {
+                Some(crate::runtime::read_adapter::SOURCE_ORDINARY)
+            }
+            None => None,
+        }
+    }
+    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+        if self.read.is_some() || host.discovery_backed_off(LaneId::Answer)? {
+            return Ok(false);
+        }
+        if self.observed.is_none()
+            && let Some(pending) = self.model.pending_work()
+            && host.can_fresh(
+                LaneId::Answer,
+                pending.key.operation.operation_id,
+                super::host::FreshTarget::Pending,
+            )
+        {
+            return Ok(true);
+        }
+        Ok(self.ready.is_none()
+            && host.active(LaneId::Answer)?
+            && host.prepared_target_ready(LaneId::Answer)?)
+    }
     pub(super) fn ordinary_challenge_flight_id(&self) -> Option<u64> {
         match self.read.as_ref() {
             Some(ChallengeReadSlot::Ordinary(claim)) => Some(claim.flight_id),

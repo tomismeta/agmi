@@ -279,14 +279,14 @@ impl Recovery {
             }
             planned
                 .into_iter()
-                .map(|(op, service)| (op, Some(service)))
+                .map(|(op, service, is_blocking)| (op, Some((service, is_blocking))))
                 .collect()
         };
         let sample = runtime.planner.sample_clock();
         if sample.at_max_tick() {
             return Ok(0);
         }
-        for (op, service) in operations {
+        for (op, service_info) in operations {
             if runtime.stopping()
                 || self.reads.len() >= 2
                 || self.reads.len().saturating_sub(claimed_before) >= global_recovery_budget
@@ -315,8 +315,8 @@ impl Recovery {
             } else {
                 continue;
             };
-            let flight = if let Some(service) = service {
-                if blocking_only && service != crate::store::ReconciliationService::Recent {
+            let flight = if let Some((service, is_blocking)) = service_info {
+                if blocking_only && !is_blocking {
                     continue;
                 }
                 let activity_kind = match (endpoint, service) {
@@ -341,7 +341,7 @@ impl Recovery {
                     endpoint,
                     op.next_at,
                     op.next_at,
-                    service == crate::store::ReconciliationService::Recent,
+                    is_blocking,
                 );
                 let pressure = runtime
                     .protocol

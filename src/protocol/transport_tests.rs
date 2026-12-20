@@ -2299,4 +2299,94 @@ mod authority_tests {
             "R1-02: two post-send BodyInterrupted errors must NOT open breakers"
         );
     }
+
+    #[tokio::test]
+    async fn r1_02_neutral_body_timeout_and_too_large_do_not_open_circuit_breakers() {
+        use tokio::io::AsyncWriteExt;
+
+        // Serve 2 responses: (1) ResponseTooLarge (Content-Length > MAX_RESPONSE_BYTES),
+        // (2) BodyTimeout (200 headers sent, body stalls past 1s ReadDeadline).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+                if idx == 0 {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"partial\":";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.network.base_url = format!("http://{addr}");
+        cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+        let proto = Protocol::new(&cfg).unwrap();
+        let meta = RequestMeta {
+            request_id: "req-r1-02-bt".into(),
+            database_id: "db".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Answer),
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+
+        let lease1 = proto.reserve_read_lease(Endpoint::Job).unwrap();
+        let h1 = proto
+            .get_with_slot(
+                Endpoint::Job,
+                Some("job-too-large"),
+                ReadDeadline::seconds(5).unwrap(),
+                meta.clone(),
+                Some(HeaderRestrictionsSlot::new()),
+                Some(proto.capture_fence_token()),
+                None,
+                Some(lease1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            h1.response.read_failure,
+            Some(crate::protocol::ReadFailure::ResponseTooLarge),
+            "R1-02: oversized response must classify as ResponseTooLarge"
+        );
+
+        let lease2 = proto.reserve_read_lease(Endpoint::Job).unwrap();
+        let h2 = proto
+            .get_with_slot(
+                Endpoint::Job,
+                Some("job-body-timeout"),
+                ReadDeadline::seconds(1).unwrap(),
+                meta,
+                Some(HeaderRestrictionsSlot::new()),
+                Some(proto.capture_fence_token()),
+                None,
+                Some(lease2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            h2.response.read_failure,
+            Some(crate::protocol::ReadFailure::Timeout),
+            "R1-02: stalled body past deadline must classify as post-send Timeout"
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert_eq!(
+            proto.blocked_classes_mask(),
+            0,
+            "R1-02: neutral ResponseTooLarge + BodyTimeout must NOT open breakers"
+        );
+        assert!(proto.reserve_read_lease(Endpoint::Job).is_some());
+    }
 }

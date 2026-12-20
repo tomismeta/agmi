@@ -18,6 +18,27 @@ impl MineLane {
     pub(super) fn has_read(&self) -> bool {
         self.read.is_some()
     }
+    pub(super) fn read_source(&self) -> Option<u8> {
+        match self.read.as_ref() {
+            Some(ChallengeReadSlot::Targeted { .. }) => {
+                Some(crate::runtime::read_adapter::SOURCE_TARGET)
+            }
+            Some(ChallengeReadSlot::Ordinary(_)) => {
+                Some(crate::runtime::read_adapter::SOURCE_ORDINARY)
+            }
+            None => None,
+        }
+    }
+    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+        if self.read.is_some()
+            || self.ready.is_some()
+            || host.discovery_backed_off(LaneId::Mine)?
+            || !host.active(LaneId::Mine)?
+        {
+            return Ok(false);
+        }
+        host.prepared_target_ready(LaneId::Mine)
+    }
     pub(super) fn ordinary_challenge_flight_id(&self) -> Option<u64> {
         match self.read.as_ref() {
             Some(ChallengeReadSlot::Ordinary(claim)) => Some(claim.flight_id),

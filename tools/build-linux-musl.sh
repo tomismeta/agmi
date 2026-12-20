@@ -63,7 +63,7 @@ proof=$(mktemp -d "$CARGO_TARGET_DIR/.musl-link.XXXXXXXX")
 trap 'rm -rf "$proof"' EXIT
 export AGMI_MUSL_MAP="$proof/link.map"
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER ZIG_LIB_DIR
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ZIG_LIB_DIR
 export RUSTUP_TOOLCHAIN=$rust RUSTC="$sysroot/bin/rustc"
 export PATH="$sysroot/bin:$PATH"
 # A cached agmi executable could have used an earlier linker or wrapper. Keep

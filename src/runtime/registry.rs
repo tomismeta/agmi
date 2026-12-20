@@ -30,6 +30,30 @@ impl NativeLanes {
         }
     }
 
+    pub(super) fn has_read(&self, id: LaneId) -> bool {
+        match id {
+            LaneId::Answer => self.answer.has_read(),
+            LaneId::Judge => self.judge.has_read(),
+            LaneId::Mine => self.mine.has_read(),
+        }
+    }
+
+    pub(super) fn read_source(&self, id: LaneId) -> Option<u8> {
+        match id {
+            LaneId::Answer => self.answer.read_source(),
+            LaneId::Judge => self.judge.read_source(),
+            LaneId::Mine => self.mine.read_source(),
+        }
+    }
+
+    pub(super) fn has_launchable_target(&self, id: LaneId, host: &HostContext) -> Result<bool> {
+        match id {
+            LaneId::Answer => self.answer.has_launchable_target(host),
+            LaneId::Judge => self.judge.has_launchable_target(host),
+            LaneId::Mine => self.mine.has_launchable_target(host),
+        }
+    }
+
     pub(super) fn advance_lane(&mut self, id: LaneId, host: &mut HostContext) -> Result<()> {
         match id {
             LaneId::Answer => self.answer.plan(&mut AnswerServices::new(host)),
