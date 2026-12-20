@@ -4998,19 +4998,20 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
     );
     let tx_before_pause = tx_hits.load(Ordering::Relaxed);
     let asgn_before_pause = asgn_hits.load(Ordering::Relaxed);
-    assert_eq!(
-        rt.stage_and_bid_lane(LaneId::Judge).unwrap(),
-        None,
-        "R6-L1: real operator pause must invalidate live targeted inventory and stage nothing"
-    );
-    rt.flush_staged_lane_read(LaneId::Judge).unwrap();
+    let ch_before_pause = ch_hits.load(Ordering::Relaxed);
+    rt.ctx
+        .protocol
+        .origin_router()
+        .open_aggregate_probe_ready_for_test();
+    rt.plan().unwrap();
     assert_eq!(
         (
             tx_hits.load(Ordering::Relaxed),
-            asgn_hits.load(Ordering::Relaxed)
+            asgn_hits.load(Ordering::Relaxed),
+            ch_hits.load(Ordering::Relaxed),
         ),
-        (tx_before_pause, asgn_before_pause),
-        "R6-L1: paused live targeted inventory invalidation must launch zero HTTP reads"
+        (tx_before_pause, asgn_before_pause, ch_before_pause),
+        "R6-L1: full rt.plan() after real operator pause must invalidate live targeted inventory and launch zero HTTP reads"
     );
     rt.ctx.store.set_paused(false, &gate).unwrap();
     let ctrl_gen = rt.ctx.store.control().unwrap().generation;
@@ -5239,60 +5240,481 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         "R5-Terra: once Judge has been served, lane-paused Answer ordinary bid wins next scarce aggregate probe fairly"
     );
 
-    tx_503.store(false, Ordering::Relaxed);
-    mode.store(3, Ordering::Relaxed);
-    rt.ctx.config.capabilities.judge.mode = Mode::ReadOnly;
-    rt.ctx.store.runtime_state(&rt.ctx.config, false).unwrap();
-    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
-    db.execute("DELETE FROM read_state WHERE purpose != 'identity'", [])
-        .unwrap();
+    rt.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn r7_wordless_selection_deferred_activity_and_mid_tick_off_reload() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let wordless_id = "a1".repeat(32);
+    let hydrate_id = "b2".repeat(32);
+    let ch_hits = Arc::new(AtomicUsize::new(0));
+    let asgn_hits = Arc::new(AtomicUsize::new(0));
+    let tx_hits = Arc::new(AtomicUsize::new(0));
+    let inv_mode = Arc::new(AtomicUsize::new(0));
+    let tx_503 = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chh = Arc::clone(&ch_hits);
+    let ah = Arc::clone(&asgn_hits);
+    let th = Arc::clone(&tx_hits);
+    let im = Arc::clone(&inv_mode);
+    let t503 = Arc::clone(&tx_503);
+    let wid = wordless_id.clone();
+    let hid = hydrate_id.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let chh = Arc::clone(&chh);
+            let ah = Arc::clone(&ah);
+            let th = Arc::clone(&th);
+            let im = Arc::clone(&im);
+            let t503 = Arc::clone(&t503);
+            let wid = wid.clone();
+            let hid = hid.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.contains("/api/hosted/me") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"address":"poa1{}","registered":true}}"#,
+                            "1".repeat(32)
+                        ),
+                    )
+                } else if path.contains("/api/hosted/challenge") {
+                    chh.fetch_add(1, Ordering::Relaxed);
+                    ("200 OK", r#"{"epoch":500,"words":["alpha"],"min_chars":1,"max_chars":100,"answered":false}"#.to_owned())
+                } else if path.contains("/api/explorer/tx/") {
+                    th.fetch_add(1, Ordering::Relaxed);
+                    if t503.load(Ordering::Relaxed) {
+                        (
+                            "503 Service Unavailable",
+                            r#"{"error":"hydration temporarily unavailable"}"#.to_owned(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"id":"{hid}","body":{{"type":"challenge","epoch":500,"answer":"alpha","words":["alpha"]}}}}"#
+                            ),
+                        )
+                    }
+                } else if path.contains("/api/hosted/assignments") {
+                    ah.fetch_add(1, Ordering::Relaxed);
+                    match im.load(Ordering::Relaxed) {
+                        0 => (
+                            "200 OK",
+                            format!(
+                                r#"{{"assignments":[{{"answer_txid":"{hid}","answer":"alpha","words":["alpha"],"pending_meta":{{"expires_at_epoch":501}}}}],"has_more":false}}"#
+                            ),
+                        ),
+                        _ => (
+                            "200 OK",
+                            format!(
+                                r#"{{"assignments":[{{"answer_txid":"{wid}","answer_epoch":500,"answer":"alpha","words":[],"pending_meta":{{"expires_at_epoch":501}}}},{{"answer_txid":"{hid}","answer":"alpha","words":["alpha"],"pending_meta":{{"expires_at_epoch":509}}}}],"has_more":false}}"#
+                            ),
+                        ),
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let make_cfg = |judge_mode: Mode| {
+        let mut cfg = Config::default();
+        cfg.network.base_url = format!("http://{addr}");
+        cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+        cfg.capabilities.answer.mode = Mode::Active;
+        cfg.capabilities.mine.mode = Mode::Off;
+        cfg.capabilities.judge.mode = judge_mode;
+        cfg.capabilities.answer.schedule.poll_seconds = 300;
+        cfg.capabilities.judge.schedule.poll_seconds = 300;
+        cfg.capabilities.judge.schedule.retry_seconds = 1;
+        cfg
+    };
+
+    let t0 = now();
+    let (_tmp_ctrl, mut rt_ctrl, _stop_ctrl) = fixture_with(make_cfg(Mode::ReadOnly));
+    rt_ctrl.ctx.start_identity(LaneId::Answer).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt_ctrl.ctx.identity.is_some() && tokio::time::Instant::now() < dl {
+        rt_ctrl.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(rt_ctrl.ctx.permit_current().unwrap());
+    let db =
+        rusqlite::Connection::open(rt_ctrl.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
         [t0 + 600, t0 - 10],
     )
     .unwrap();
     drop(db);
+    assert_eq!(
+        rt_ctrl.ctx.protocol.blocked_classes_mask(),
+        0,
+        "R7-L1: fresh fixture must start with zero blocked classes"
+    );
+    let asgn_before_ctrl = asgn_hits.load(Ordering::Relaxed);
+    rt_ctrl
+        .lanes
+        .advance_lane(LaneId::Judge, &mut rt_ctrl.ctx)
+        .unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt_ctrl.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+        rt_ctrl.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(asgn_hits.load(Ordering::Relaxed), asgn_before_ctrl + 1);
+    assert_eq!(
+        rt_ctrl.stage_and_bid_lane(LaneId::Judge).unwrap(),
+        Some(crate::runtime::registry::StagedReadKind::OrdinaryImmediate),
+        "R7-L1 control: with ExplorerTx open and only row 2 present, Judge MUST bid hydration"
+    );
+    rt_ctrl.shutdown().await.unwrap();
+
+    inv_mode.store(1, Ordering::Relaxed);
+    for case in ["readonly", "active", "lane_paused"] {
+        let judge_mode = if case == "readonly" {
+            Mode::ReadOnly
+        } else {
+            Mode::Active
+        };
+        let (_tmp_c, mut rt_c, _stop_c) = fixture_with(make_cfg(judge_mode));
+        rt_c.ctx.start_identity(LaneId::Answer).unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt_c.ctx.identity.is_some() && tokio::time::Instant::now() < dl {
+            rt_c.collect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rt_c.ctx.permit_current().unwrap());
+        if case == "lane_paused" {
+            let j_status =
+                crate::store::lane_control_status(&rt_c.ctx.config, LaneId::Judge).unwrap();
+            let _ = crate::store::set_lane_paused(
+                &rt_c.ctx.config,
+                LaneId::Judge,
+                true,
+                j_status["desired"]["control_token"].as_str().unwrap(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            rt_c.ctx
+                .store
+                .runtime_state(&rt_c.ctx.config, false)
+                .unwrap();
+        }
+        let db =
+            rusqlite::Connection::open(rt_c.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+            [t0 + 600, t0 - 10],
+        )
+        .unwrap();
+        drop(db);
+        let asgn_before_fetch = asgn_hits.load(Ordering::Relaxed);
+        rt_c.lanes
+            .advance_lane(LaneId::Judge, &mut rt_c.ctx)
+            .unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt_c.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+            rt_c.collect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            asgn_hits.load(Ordering::Relaxed),
+            asgn_before_fetch + 1,
+            "R7-L1 ({case}): must actually fetch two-row inventory before the contested probe race"
+        );
+        assert_eq!(
+            rt_c.ctx.protocol.blocked_classes_mask(),
+            0,
+            "R7-L1 ({case}): ExplorerTx MUST remain open before the contested probe race"
+        );
+        let db =
+            rusqlite::Connection::open(rt_c.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("DELETE FROM read_state WHERE purpose != 'identity'", [])
+            .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+            [t0 - 120, t0 + 600],
+        )
+        .unwrap();
+        drop(db);
+        rt_c.ctx
+            .protocol
+            .origin_router()
+            .open_aggregate_probe_ready_for_test();
+        let ch_before = ch_hits.load(Ordering::Relaxed);
+        let tx_before = tx_hits.load(Ordering::Relaxed);
+        let asgn_before = asgn_hits.load(Ordering::Relaxed);
+        rt_c.plan().unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (ch_hits.load(Ordering::Relaxed) == ch_before || rt_c.lanes.has_read(LaneId::Answer))
+            && tokio::time::Instant::now() < dl
+        {
+            rt_c.collect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            (
+                ch_hits.load(Ordering::Relaxed) - ch_before,
+                tx_hits.load(Ordering::Relaxed) - tx_before,
+                asgn_hits.load(Ordering::Relaxed) - asgn_before,
+            ),
+            (1, 0, 0),
+            "R7-L1 ({case}): wordless first row must stop selection before row 2 hydration and let Answer win the scarce probe"
+        );
+        let db =
+            rusqlite::Connection::open(rt_c.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+        let reason: Option<String> = db
+            .query_row(
+                "SELECT json_extract(lane_participation, '$.judge.assessment.assessment_reason') FROM runtime_state WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            reason.as_deref(),
+            Some("required_words_absent"),
+            "R7-L1 ({case}): first wordless row must actually be selected and reported as required_words_absent"
+        );
+        if case == "active" {
+            assert!(
+                rt_c.ctx.assignment_blocker(&wordless_id).unwrap().is_some(),
+                "R7-L1 (active): Active Judge must record local abstention for the wordless first row"
+            );
+        }
+        rt_c.shutdown().await.unwrap();
+    }
+
+    inv_mode.store(0, Ordering::Relaxed);
+    tx_503.store(true, Ordering::Relaxed);
+    let (_tmp, mut rt, _stop) = fixture_with(make_cfg(Mode::ReadOnly));
+    rt.ctx.start_identity(LaneId::Answer).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.ctx.identity.is_some() && tokio::time::Instant::now() < dl {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(rt.ctx.permit_current().unwrap());
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
+        [t0 + 600, t0 - 10],
+    )
+    .unwrap();
+    drop(db);
+    let asgn_before_def = asgn_hits.load(Ordering::Relaxed);
     rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
     let dl = tokio::time::Instant::now() + Duration::from_secs(3);
     while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
         rt.collect().await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
-    db.execute("DELETE FROM read_state WHERE purpose != 'identity'", [])
-        .unwrap();
-    db.execute(
-        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('answer', ?1, 0), ('judge', ?2, 0)",
-        [t0 - 120, t0 + 600],
-    )
-    .unwrap();
-    drop(db);
+    assert_eq!(asgn_hits.load(Ordering::Relaxed), asgn_before_def + 1);
+    let meta = crate::protocol::RequestMeta {
+        request_id: "r7-terra-503".to_owned(),
+        database_id: "db-r7-terra".to_owned(),
+        authority_epoch: rt.ctx.authority_epoch,
+        owner: Some(LaneId::Judge),
+        operation_id: None,
+        read_key: None,
+        binding_revision: None,
+        dispatch_sequence: Some(1),
+    };
+    for _ in 0..2 {
+        let l = rt.ctx.protocol.reserve_read_lease(Endpoint::ExplorerTx);
+        let _ = rt
+            .ctx
+            .protocol
+            .get_with_slot(
+                Endpoint::ExplorerTx,
+                Some(&hydrate_id),
+                crate::protocol::ReadDeadline::seconds(5).unwrap(),
+                meta.clone(),
+                Some(crate::protocol::HeaderRestrictionsSlot::new()),
+                Some(rt.ctx.protocol.capture_fence_token()),
+                None,
+                l,
+            )
+            .await;
+    }
+    assert_ne!(
+        rt.ctx.protocol.blocked_classes_mask()
+            & (1u8 << crate::runtime::read_adapter::CLASS_HYDRATION),
+        0,
+        "R7-Terra setup: ExplorerTx class must be blocked"
+    );
+    rt.ctx.deferred_active = 0;
+    let deferred_before = rt
+        .ctx
+        .request_activity_snapshot()
+        .map_or(0, |s| s.window_15m.totals().deferred);
+    let tx_before_def = tx_hits.load(Ordering::Relaxed);
     rt.ctx
         .protocol
         .origin_router()
         .open_aggregate_probe_ready_for_test();
-    let ch_before_r6m1 = ch_hits.load(Ordering::Relaxed);
-    let tx_before_r6m1 = tx_hits.load(Ordering::Relaxed);
-    let asgn_before_r6m1 = asgn_hits.load(Ordering::Relaxed);
     rt.plan().unwrap();
-    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
-    while (ch_hits.load(Ordering::Relaxed) == ch_before_r6m1 || rt.lanes.has_read(LaneId::Answer))
-        && tokio::time::Instant::now() < dl
-    {
-        rt.collect().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let deferred_after = rt
+        .ctx
+        .request_activity_snapshot()
+        .map_or(0, |s| s.window_15m.totals().deferred);
     assert_eq!(
-        (
-            ch_hits.load(Ordering::Relaxed) - ch_before_r6m1,
-            tx_hits.load(Ordering::Relaxed) - tx_before_r6m1,
-            asgn_hits.load(Ordering::Relaxed) - asgn_before_r6m1,
-        ),
-        (1, 0, 0),
-        "R6-M1: ReadOnly Judge selecting wordless first row must NOT bid hydration for row 2 or steal Answer's scarce probe"
+        tx_hits.load(Ordering::Relaxed),
+        tx_before_def,
+        "R7-Terra: class-blocked hydration must not dispatch during aggregate-probe pass"
+    );
+    assert!(
+        deferred_after > deferred_before
+            && (rt.ctx.deferred_active
+                & (1u16 << (crate::protocol::ActivityKind::Hydration as usize)))
+                != 0,
+        "R7-Terra: class-blocked staged Judge hydration must still record deferred-activity transition ({deferred_before} -> {deferred_after})"
     );
     rt.shutdown().await.unwrap();
     server.abort();
+
+    let r7m1_asgn_hits = Arc::new(AtomicUsize::new(0));
+    let r7m1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r7m1_addr = r7m1_listener.local_addr().unwrap();
+    let r7m1_ah = Arc::clone(&r7m1_asgn_hits);
+    let r7m1_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = r7m1_listener.accept().await else {
+                break;
+            };
+            let ah = Arc::clone(&r7m1_ah);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.contains("/api/hosted/me") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"address":"poa1{}","registered":true}}"#,
+                            "1".repeat(32)
+                        ),
+                    )
+                } else if path.contains("/api/hosted/challenge") {
+                    ("200 OK", r#"{"epoch":500,"words":["alpha"],"min_chars":1,"max_chars":100,"answered":false}"#.to_owned())
+                } else if path.contains("/api/hosted/assignments") {
+                    ah.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "200 OK",
+                        r#"{"assignments":[],"has_more":false}"#.to_owned(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let mut cfg2 = Config::default();
+    cfg2.network.base_url = format!("http://{r7m1_addr}");
+    cfg2.network.trusted_origins = vec![cfg2.network.base_url.clone()];
+    cfg2.capabilities.answer.mode = Mode::Off;
+    cfg2.capabilities.mine.mode = Mode::Active;
+    cfg2.capabilities.judge.mode = Mode::ReadOnly;
+    cfg2.capabilities.mine.schedule.poll_seconds = 300;
+    cfg2.capabilities.judge.schedule.poll_seconds = 300;
+    let (_tmp2, mut rt2, _stop2) = fixture_with(cfg2);
+    let t1 = now();
+    rt2.ctx.start_identity(LaneId::Mine).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt2.ctx.identity.is_some() && tokio::time::Instant::now() < dl {
+        rt2.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(rt2.ctx.permit_current().unwrap());
+    let db2 = rusqlite::Connection::open(rt2.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db2.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('mine', ?1, 0), ('judge', ?2, 0)",
+        [t1 - 10, t1 + 600],
+    )
+    .unwrap();
+    drop(db2);
+    rt2.lanes.advance_lane(LaneId::Mine, &mut rt2.ctx).unwrap();
+    rt2.flush_staged_ordinary_challenge().unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt2.lanes.has_read(LaneId::Mine) && tokio::time::Instant::now() < dl {
+        rt2.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let db2 = rusqlite::Connection::open(rt2.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db2.execute("DELETE FROM operations WHERE kind = 'mine'", [])
+        .unwrap();
+    db2.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('mine', ?1, 0), ('judge', ?2, 0)",
+        [t1 + 600, t1 - 10],
+    )
+    .unwrap();
+    drop(db2);
+    let mut updated_cfg = rt2.ctx.config.clone();
+    updated_cfg.capabilities.judge.mode = Mode::Off;
+    std::fs::write(&rt2.ctx.config_path, toml::to_string(&updated_cfg).unwrap()).unwrap();
+    rt2.ctx
+        .protocol
+        .origin_router()
+        .open_aggregate_probe_ready_for_test();
+    let asgn_before_off = r7m1_asgn_hits.load(Ordering::Relaxed);
+    rt2.plan().unwrap();
+    assert_eq!(
+        rt2.ctx.config.capabilities.judge.mode,
+        Mode::Off,
+        "R7-M1 setup: Mine preparation reload during staging must apply judge.mode = Off"
+    );
+    assert!(
+        !rt2.lanes.has_read(LaneId::Judge),
+        "R7-M1: staged Judge read must be discarded when mid-staging reload sets Judge to Off"
+    );
+    assert_eq!(
+        r7m1_asgn_hits.load(Ordering::Relaxed),
+        asgn_before_off,
+        "R7-M1: Judge turned Off mid-staging must dispatch zero assignment HTTP requests"
+    );
+    rt2.shutdown().await.unwrap();
+    r7m1_server.abort();
 }
 
 #[cfg(unix)]

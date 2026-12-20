@@ -1489,7 +1489,8 @@ impl HostAccess {
             .flush_staged_read(&mut super::services::GradeServices::new(&mut self.ctx))?;
         if deferred_identity != 0 && self.ctx.identity.is_none() {
             for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
-                if deferred_identity & (1u8 << idx) != 0 {
+                if deferred_identity & (1u8 << idx) != 0 && self.ctx.config.mode(lane) != Mode::Off
+                {
                     self.ctx.start_identity(lane)?;
                     if self.ctx.identity.is_some() {
                         break;

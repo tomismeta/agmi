@@ -125,15 +125,24 @@ impl HostContext {
     pub(in crate::runtime) fn defer_reads(&self) -> Option<u8> {
         self.defer_reads
     }
+    fn inventory_activity_kind(
+        offset: Option<u64>,
+        targeted: bool,
+    ) -> crate::protocol::ActivityKind {
+        if targeted {
+            crate::protocol::ActivityKind::InventoryTarget
+        } else if offset.unwrap_or(0) == 0 {
+            crate::protocol::ActivityKind::InventoryHead
+        } else {
+            crate::protocol::ActivityKind::InventoryPage
+        }
+    }
     pub(in crate::runtime) fn can_stage_inventory(
-        &self,
+        &mut self,
         offset: Option<u64>,
         targeted: bool,
         blocked_mask: u8,
     ) -> Result<bool> {
-        if !self.endpoint_class_open(Endpoint::Assignments, blocked_mask) {
-            return Ok(false);
-        }
         if !targeted && offset.unwrap_or(0) == 0 {
             let backoff = self
                 .store
@@ -142,21 +151,27 @@ impl HostContext {
                 return Ok(false);
             }
         }
-        self.read_preflight_open(
+        if !self.read_preflight_open(
             &Self::discovery_key(LaneId::Judge),
             Endpoint::Assignments,
             None,
-        )
+        )? {
+            return Ok(false);
+        }
+        if !self.endpoint_class_open(Endpoint::Assignments, blocked_mask) {
+            if self.controller && self.once.is_none() {
+                self.record_deferred_transition(Self::inventory_activity_kind(offset, targeted));
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
     pub(in crate::runtime) fn can_stage_hydration(
-        &self,
+        &mut self,
         id: &str,
         ordinary: bool,
         blocked_mask: u8,
     ) -> Result<bool> {
-        if !self.endpoint_class_open(Endpoint::ExplorerTx, blocked_mask) {
-            return Ok(false);
-        }
         if ordinary
             && self
                 .once
@@ -165,13 +180,22 @@ impl HostContext {
         {
             return Ok(false);
         }
-        self.read_preflight_open(
+        if !self.read_preflight_open(
             &ReadKey::Assignment {
                 assignment_id: id.into(),
             },
             Endpoint::ExplorerTx,
             Some(id),
-        )
+        )? {
+            return Ok(false);
+        }
+        if !self.endpoint_class_open(Endpoint::ExplorerTx, blocked_mask) {
+            if self.controller && self.once.is_none() {
+                self.record_deferred_transition(crate::protocol::ActivityKind::Hydration);
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
     pub(in crate::runtime) fn effect_busy(&self) -> bool {
         self.effect.is_some()
@@ -280,13 +304,7 @@ impl HostContext {
                 return Ok(None);
             }
         }
-        let activity_kind = if targeted {
-            crate::protocol::ActivityKind::InventoryTarget
-        } else if offset.unwrap_or(0) == 0 {
-            crate::protocol::ActivityKind::InventoryHead
-        } else {
-            crate::protocol::ActivityKind::InventoryPage
-        };
+        let activity_kind = Self::inventory_activity_kind(offset, targeted);
         self.launch_read_with_activity(
             LaneId::Judge,
             Self::discovery_key(LaneId::Judge),

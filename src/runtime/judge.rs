@@ -282,7 +282,7 @@ impl JudgeLane {
         let Some(staged) = self.staged_read.take() else {
             return Ok(());
         };
-        if self.read.is_some() {
+        if self.read.is_some() || services.config().mode == Mode::Off {
             return Ok(());
         }
         match staged {

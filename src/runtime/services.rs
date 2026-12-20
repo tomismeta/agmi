@@ -386,7 +386,7 @@ impl GradeServices<'_> {
         self.host.defer_reads()
     }
     pub(super) fn can_stage_inventory(
-        &self,
+        &mut self,
         offset: Option<u64>,
         targeted: bool,
         blocked_mask: u8,
@@ -395,7 +395,7 @@ impl GradeServices<'_> {
             .can_stage_inventory(offset, targeted, blocked_mask)
     }
     pub(super) fn can_stage_hydration(
-        &self,
+        &mut self,
         id: &str,
         ordinary: bool,
         blocked_mask: u8,
