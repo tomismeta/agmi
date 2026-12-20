@@ -1590,14 +1590,20 @@ jobs:
             printf 'GROUP_ELAPSED group=%s seconds=%d rc=%d\n' "$grp" "$((t1-t0))" "$rc" >> "$log"
             return "$rc"
           }
-          run_group "$n1_user_a" core "$log_a" & pid_a=$!
-          run_group "$n1_user_b" ext1 "$log_b" & pid_b=$!
+          log_b2="$RUNNER_TEMP/rollback-core2.log"
+          : >"$log_a"; : >"$log_b2"; : >"$log_b"; : >"$log_c"
+          run_group "$n1_user_a" core1 "$log_a" & pid_a=$!
+          (
+            run_group "$n1_user_b" core2 "$log_b2" && run_group "$n1_user_b" ext1 "$log_b"
+          ) & pid_b=$!
           run_group "$n1_user_c" ext2 "$log_c" & pid_c=$!
           rc_a=0; wait "$pid_a" || rc_a=$?
           rc_b=0; wait "$pid_b" || rc_b=$?
           rc_c=0; wait "$pid_c" || rc_c=$?
-          echo "=== Rollback Drill Core Group (Cases 1-13) ==="
+          echo "=== Rollback Drill Core Group 1 (Cases 1-10) ==="
           cat "$log_a"
+          echo "=== Rollback Drill Core Group 2 (Cases 11-13) ==="
+          cat "$log_b2"
           echo "=== Rollback Drill Extended Group 1 (Cases 14-18) ==="
           cat "$log_b"
           echo "=== Rollback Drill Extended Group 2 (Cases 19-20) ==="

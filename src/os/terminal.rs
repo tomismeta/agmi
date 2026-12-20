@@ -19,10 +19,10 @@ pub(crate) struct NoEchoGuard {
 impl NoEchoGuard {
     pub(crate) fn disable_echo(file: File) -> io::Result<Self> {
         let fd = file.as_raw_fd();
-        if fd < 0 || (fd as usize) >= libc::FD_SETSIZE {
+        if fd < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "terminal descriptor exceeds FD_SETSIZE",
+                "invalid terminal descriptor",
             ));
         }
         let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
@@ -39,34 +39,27 @@ impl NoEchoGuard {
 
     pub(crate) fn wait_readable(&self, timeout: Duration) -> io::Result<bool> {
         let fd = self.file.as_raw_fd();
-        if fd < 0 || (fd as usize) >= libc::FD_SETSIZE {
+        if fd < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "terminal descriptor exceeds FD_SETSIZE",
+                "invalid terminal descriptor",
             ));
         }
-        let mut readable = unsafe { std::mem::zeroed::<libc::fd_set>() };
-        unsafe {
-            libc::FD_ZERO(&mut readable);
-            libc::FD_SET(fd, &mut readable);
-        }
-        let mut tv = libc::timeval {
-            tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
-        let ready = unsafe {
-            libc::select(
-                fd + 1,
-                &mut readable,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut tv,
-            )
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX)
         };
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if ready < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(ready > 0)
+        Ok(ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
     }
 
     pub(crate) fn file_mut(&mut self) -> &mut File {

@@ -238,7 +238,7 @@ def parse_args():
     ap.add_argument("--candidate-label", default="candidate")
     ap.add_argument("--allow-rehearsal", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
-    ap.add_argument("--group", choices=("all", "core", "extended", "ext1", "ext2"), default="all")
+    ap.add_argument("--group", choices=("all", "core", "core1", "core2", "extended", "ext1", "ext2"), default="all")
     return ap.parse_args()
 
 
@@ -270,8 +270,10 @@ def main():
         f"candidate={info['cand_manifest']['package_version']}@{info['cand_manifest']['commit'][:12]} tag={run_tag}"
     )
 
-    if args.group in ("all", "core"):
+    if args.group in ("all", "core", "core1"):
         _run_core_cases(cand, prior, p_lbl, c_lbl, run_tag, args)
+    if args.group in ("all", "core", "core2"):
+        _run_cases_11_13(cand, prior, p_lbl, c_lbl, run_tag, args)
     if args.group in ("all", "extended", "ext1"):
         _run_cases_14_16(cand, prior, p_lbl, c_lbl, run_tag, args)
     if args.group in ("all", "extended", "ext1", "ext2"):
@@ -287,20 +289,18 @@ def main():
         )
 
 
-def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
-    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-{run_tag}-") as td:
-        root = Path(td)
-        os.chmod(root, 0o700)
-        raw_cfg_path = root / "unmodified-config.toml"
-        cfg = root / "config.toml"
-        state_dir = root / "state"
-        cred = root / "key"
-        cred.write_text("pk_test_rollback_key_1234567890\n")
-        os.chmod(cred, 0o600)
+def _init_core_cfg(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, root: Path, verify_1ab: bool):
+    raw_cfg_path = root / "unmodified-config.toml"
+    cfg = root / "config.toml"
+    state_dir = root / "state"
+    cred = root / "key"
+    cred.write_text("pk_test_rollback_key_1234567890\n")
+    os.chmod(cred, 0o600)
 
-        env = run_json(cand, ["--config", str(raw_cfg_path), "config", "init"], expect_ok=True)
-        check(env["data"]["created"] is True, f"config init did not create file: {env}")
-        raw_cfg = raw_cfg_path.read_text()
+    env = run_json(cand, ["--config", str(raw_cfg_path), "config", "init"], expect_ok=True)
+    check(env["data"]["created"] is True, f"config init did not create file: {env}")
+    raw_cfg = raw_cfg_path.read_text()
+    if verify_1ab:
         check("permit_ttl_seconds" not in raw_cfg, "unmodified onboarding config must omit permit_ttl_seconds")
         untouched_chk = run_json(prior, ["--config", str(raw_cfg_path), "config", "check"])
         if untouched_chk["ok"]:
@@ -313,20 +313,28 @@ def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str,
             f"(ok={untouched_chk['ok']})"
         )
 
-        out_lines = []
-        for line in raw_cfg.splitlines():
-            if line.strip().startswith("address ="):
-                out_lines.append('address = "poa1' + ("1" * 32) + '"')
-            elif line.strip().startswith("credential_file ="):
-                out_lines.append(f'credential_file = "{cred}"')
-            elif line.strip().startswith("state_dir ="):
-                out_lines.append(f'state_dir = "{state_dir}"')
-            elif line.strip().startswith("chain ="):
-                out_lines.append(f'chain = "test-rollback-{run_tag}-cfg"')
-            else:
-                out_lines.append(line)
-        cfg.write_text("\n".join(out_lines) + "\n")
-        os.chmod(cfg, 0o600)
+    out_lines = []
+    for line in raw_cfg.splitlines():
+        if line.strip().startswith("address ="):
+            out_lines.append('address = "poa1' + ("1" * 32) + '"')
+        elif line.strip().startswith("credential_file ="):
+            out_lines.append(f'credential_file = "{cred}"')
+        elif line.strip().startswith("state_dir ="):
+            out_lines.append(f'state_dir = "{state_dir}"')
+        elif line.strip().startswith("chain ="):
+            out_lines.append(f'chain = "test-rollback-{run_tag}-cfg"')
+        else:
+            out_lines.append(line)
+    cfg.write_text("\n".join(out_lines) + "\n")
+    os.chmod(cfg, 0o600)
+    return cfg, state_dir, cred
+
+
+def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
+    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-{run_tag}-") as td:
+        root = Path(td)
+        os.chmod(root, 0o700)
+        cfg, state_dir, cred = _init_core_cfg(cand, prior, p_lbl, c_lbl, run_tag, root, verify_1ab=True)
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
@@ -1537,6 +1545,14 @@ mode = "off"
             )
         finally:
             srv.shutdown()
+
+
+def _run_cases_11_13(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
+    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-core2-{run_tag}-") as td:
+        root = Path(td)
+        os.chmod(root, 0o700)
+        cfg, _, cred = _init_core_cfg(cand, prior, p_lbl, c_lbl, run_tag, root, verify_1ab=False)
+        run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
 
         reg_lock = threading.Lock()
         reg_hits = {"challenge": 0, "register": 0}

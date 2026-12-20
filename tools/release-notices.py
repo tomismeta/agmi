@@ -15,8 +15,8 @@ from urllib.request import urlopen
 
 NOTICE = re.compile(r'(?:licen[cs]es?|notices?|copying|copyright|unlicense|authors)(?:[.\-_].*)?$', re.I)
 MUSL_URLS = (
-    'https://www.musl-libc.org/releases/musl-1.2.5.tar.gz',
     'https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz',
+    'https://www.musl-libc.org/releases/musl-1.2.5.tar.gz',
 )
 MUSL_SHA = 'a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4'
 RSQLITE = ('https://raw.githubusercontent.com/Spxg/sqlite-wasm-rs/'
