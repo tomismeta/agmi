@@ -58,6 +58,22 @@ def run(words, success=True):
     return result
 
 
+def kill_process_group(child):
+    if child.poll() is None:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    child.wait(timeout=10)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+
+
 def systemctl(*words):
     return run(['systemctl', '--user', *words]).stdout.strip()
 
@@ -294,9 +310,7 @@ print(json.dumps({'provider': 'openai-codex', 'model': payload['model'],
             else:
                 raise AssertionError('did not observe durable conversion seal before rename')
         finally:
-            if child.poll() is None:
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait(timeout=10)
+            kill_process_group(child)
             child.stdout.close()
             child.stderr.close()
         pending = cli(binary, 'config', 'migrate', 'status', '--state-dir', str(fixture.database.parent))
@@ -569,9 +583,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
                 else:
                     raise AssertionError('did not observe durable update interruption boundary')
             finally:
-                if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=10)
+                kill_process_group(child)
                 if boundary == 'disabled':
                     shutil.rmtree(wrapper_dir, ignore_errors=True)
                     gate.unlink(missing_ok=True)
@@ -827,7 +839,7 @@ def future_handoff(binary, future, expected_hash, home, recovery=False):
                     (home / 'future-interrupted.stderr').open('w') as errors:
                 child = subprocess.Popen([
                     'strace', '-f', '-o', str(home / 'future-interrupted.trace'),
-                    '-e', 'trace=rename,renameat,renameat2', '-e', 'inject=rename:delay_exit=2s',
+                    '-e', 'trace=rename,renameat,renameat2', '-e', 'inject=rename:delay_exit=500ms',
                     str(future), '--json', 'update', '--binary', str(alternate),
                     '--sha256', digest(alternate),
                 ], stdout=output, stderr=errors, start_new_session=True)
@@ -838,9 +850,7 @@ def future_handoff(binary, future, expected_hash, home, recovery=False):
                         time.sleep(0.01)
                     assert record.exists()
                 finally:
-                    if child.poll() is None:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    child.wait(timeout=10)
+                    kill_process_group(child)
             # This older caller cannot open the actual newer journal. Recovery
             # must route the pinned target before latest discovery or data reads.
             completed = run([str(binary), '--json', 'update'])
@@ -1146,7 +1156,7 @@ def retained_rollback(binary, old, expected_hash, home):
             child = subprocess.Popen([
                 'strace', '-f', '-o', str(home / 'retained-interrupted.trace'),
                 '-e', 'trace=rename,renameat,renameat2',
-                '-e', 'inject=rename,renameat,renameat2:delay_exit=2s',
+                '-e', 'inject=rename,renameat,renameat2:delay_exit=500ms',
                 str(binary), '--json', 'update', '--stopped', '--binary', str(binary),
                 '--sha256', current_id[2:],
             ], stdout=output, stderr=errors, start_new_session=True)
@@ -1155,9 +1165,7 @@ def retained_rollback(binary, old, expected_hash, home):
                              'forward updater did not publish its pin', seconds=30)
                 assert child.poll() is None, 'forward updater exited before interruption'
             finally:
-                if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=10)
+                kill_process_group(child)
         intent = json.loads(record.read_text())
         assert intent['payload']['phase'] == 'prepared' and not intent['cancelled'], intent
         assert (intent['header']['source'], intent['header']['target']) == (old_id, current_id)
@@ -1463,7 +1471,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         trace = home / f'n1-interrupted-{boundary}.trace'
         command = ['strace', '-f', '-o', str(trace),
                    '-e', 'trace=rename,renameat,renameat2',
-                   '-e', 'inject=rename,renameat,renameat2:delay_exit=2s',
+                   '-e', 'inject=rename,renameat,renameat2:delay_exit=500ms',
                    str(binary), '--json', 'update', '--release', prior_id]
         with (home / f'n1-interrupted-{boundary}.stdout').open('w') as output, \
                 (home / f'n1-interrupted-{boundary}.stderr').open('w') as errors:
@@ -1488,9 +1496,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
                 else:
                     raise AssertionError(f'did not observe {boundary} boundary')
             finally:
-                if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=10)
+                kill_process_group(child)
         assert record.exists(), f'hard kill lost record at {boundary}'
 
     try:
