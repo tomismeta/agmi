@@ -2832,9 +2832,14 @@ impl Store {
         if entry.source_at > at || at >= wake_at || wake_at <= entry.ordinary_at {
             return Ok(None);
         }
-        let lane_rev = config.lane_revision(kind)?;
-        if entry.config_revision != lane_rev
-            || policy["lane_revisions"][kind.as_str()].as_str() != Some(lane_rev.as_str())
+        // Metadata-only `effective_config` reconstructed from `runtime_policy` cannot
+        // re-read relative guidance files from disk; compare against the controller's
+        // captured `lane_revisions` entry (matching `work_projection` and `observation_stamp_matches`).
+        let Some(applied_lane_rev) = policy["lane_revisions"][kind.as_str()].as_str() else {
+            return Ok(None);
+        };
+        if !crate::store::reads::valid_lowerhex_64(applied_lane_rev)
+            || entry.config_revision != applied_lane_rev
         {
             return Ok(None);
         }
@@ -3999,6 +4004,7 @@ impl Store {
             authority_epoch,
             status_at,
         )?;
+        let mut reads_schedule_views = Vec::with_capacity(read_schedule.len());
         for entry in &read_schedule {
             if let Some(lane_obj) = status["work"]
                 .get_mut(&entry.lane)
@@ -4011,8 +4017,12 @@ impl Store {
                     .and_then(Value::as_bool);
                 if allowed == Some(true) {
                     lane_obj.insert("observation_schedule".into(), entry.status_view());
+                    reads_schedule_views.push(entry.reads_view());
                 }
             }
+        }
+        if !reads_schedule_views.is_empty() {
+            status["read_schedule"] = Value::Array(reads_schedule_views);
         }
         status["process_identity"] = json!("not_assessed");
         status["evidence"] = json!("local_only");

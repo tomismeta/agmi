@@ -181,7 +181,7 @@ impl QualifiedReadScheduleLane {
     }
 }
 
-fn valid_lowerhex_64(s: &str) -> bool {
+pub(crate) fn valid_lowerhex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -266,7 +266,7 @@ impl ReadScheduleSnapshot {
             (None, None) => {}
             (Some(a), Some(m))
                 if a.source_at == m.source_at
-                    && a.source_seq == m.source_seq
+                    && a.evidence_until == m.evidence_until
                     && a.wake_at == m.wake_at => {}
             _ => return false,
         }

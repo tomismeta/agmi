@@ -1452,23 +1452,46 @@ impl HostContext {
                 None,
             )?
         {
+            // Match `JudgeLane::report`'s `observed_at = started_at.min(completed_at)` and keep
+            // `evidence_until <= source_at + observation_max_age_seconds` across second boundaries.
+            let source_at = started_at.min(completed_at);
+            let max_age = i64::try_from(
+                self.config
+                    .schedule(LaneId::Judge)
+                    .observation_max_age_seconds,
+            )
+            .unwrap_or(i64::MAX);
+            let bounded_evidence_until = evidence_until.min(source_at.saturating_add(max_age));
+            let obj = crate::store::ReadScheduleSnapshot::objective_seconds_for(LaneId::Judge);
+            let max_gap = self
+                .config
+                .schedule(LaneId::Judge)
+                .poll_seconds
+                .min(obj)
+                .saturating_add(1);
+            let bounded_wake_at =
+                wake_at.min(source_at.saturating_add(crate::decision::pacing::sat_i64(max_gap)));
             let idx = crate::runtime::registry::lane_index(LaneId::Judge);
-            self.scheduled_idle[idx] = Some(ScheduledIdleGrant {
-                wake_at,
-                ordinary_at,
-                evidence_until,
-                source_observed_at: completed_at,
-                source_sequence: None,
-                source_epoch: None,
-                source_fingerprint: None,
-                authority_epoch: stamp.authority_epoch,
-                control_generation: stamp.account_generation,
-                lane_control_revision: stamp.lane_control_revision,
-                lane_revision: stamp.lane_config_revision.clone(),
-                origin_digest_generation: self.origin_digest_generation,
-                paired: false,
-                participation_limit_at: None,
-            });
+            if bounded_wake_at > ordinary_at && bounded_wake_at > source_at {
+                self.scheduled_idle[idx] = Some(ScheduledIdleGrant {
+                    wake_at: bounded_wake_at,
+                    ordinary_at,
+                    evidence_until: bounded_evidence_until,
+                    source_observed_at: source_at,
+                    source_sequence: None,
+                    source_epoch: None,
+                    source_fingerprint: None,
+                    authority_epoch: stamp.authority_epoch,
+                    control_generation: stamp.account_generation,
+                    lane_control_revision: stamp.lane_control_revision,
+                    lane_revision: stamp.lane_config_revision.clone(),
+                    origin_digest_generation: self.origin_digest_generation,
+                    paired: false,
+                    participation_limit_at: None,
+                });
+            } else {
+                self.revoke_scheduled_idle(LaneId::Judge);
+            }
         } else {
             self.revoke_scheduled_idle(LaneId::Judge);
         }

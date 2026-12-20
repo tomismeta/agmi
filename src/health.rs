@@ -550,6 +550,11 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
     } else if let Some(obj) = status.as_object_mut() {
         obj.remove("request_activity");
     }
+    // `status` / `health` expose per-lane `work.<lane>.observation_schedule`; top-level
+    // `read_schedule` is reserved for `reads` projections.
+    if let Some(obj) = status.as_object_mut() {
+        obj.remove("read_schedule");
+    }
 }
 
 /// Stable diagnostic shapes when configuration or journal evidence is unavailable.
@@ -795,13 +800,20 @@ fn local_status_with(
         json!({"enabled":null,"reason":"current_runtime_policy_unavailable"})
     };
     strip_internal_runtime_policy_fields(&mut status);
-    if (status["controller_stopped"] == true
-        || matches!(process["state"].as_str(), Some("stopped" | "mismatch")))
-        && let Some(object) = status.as_object_mut()
+    if status["controller_stopped"] == true
+        || matches!(process["state"].as_str(), Some("stopped" | "mismatch"))
     {
-        object.remove("origin_delivery");
-        object.remove("origin_delivery_windows");
-        object.remove("request_activity");
+        if let Some(object) = status.as_object_mut() {
+            object.remove("origin_delivery");
+            object.remove("origin_delivery_windows");
+            object.remove("request_activity");
+            object.remove("read_schedule");
+        }
+        for lane in LANES {
+            if let Some(lane_obj) = status["work"][lane].as_object_mut() {
+                lane_obj.remove("observation_schedule");
+            }
+        }
     }
     status["process_observation"] = process;
     status["selected_image"] = selected;
@@ -841,6 +853,17 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
             }
             if let Some(activity) = extract_request_activity(&status) {
                 out["request_activity"] = activity;
+            }
+            if status["controller_stopped"] != true
+                && !matches!(
+                    status["process_identity"].as_str(),
+                    Some("stopped" | "mismatch")
+                )
+                && let Some(sched) = status["read_schedule"]
+                    .as_array()
+                    .filter(|arr| !arr.is_empty())
+            {
+                out["read_schedule"] = Value::Array(sched.clone());
             }
             if status["operational_disposition"].is_object() {
                 out["operational_disposition"] = status["operational_disposition"].clone();

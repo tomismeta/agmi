@@ -515,6 +515,12 @@ impl JudgeLane {
                         && self.target_cursor.is_none()
                         && services.inventory_offset()? == 0
                         && inventory_atomic_empty;
+                    if atomic_empty {
+                        // Record the complete zero-work assessment BEFORE evaluating C6
+                        // scheduled_idle so `runtime_state.lane_participation.judge` carries
+                        // this flight's exact stamp and `observed_at` on the very first poll.
+                        self.report(services, Some(false), Some("excluded_or_unavailable"), None)?;
+                    }
                     let judge_source = self
                         .inventory
                         .as_ref()

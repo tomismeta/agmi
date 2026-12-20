@@ -66,9 +66,9 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 
 ## Module ownership map
 
-- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): nine pure policy kernels — `outcome`,
+- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): eleven pure policy kernels — `outcome`,
   `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, `update_policy`, `origin_routing`,
-  `rebind`, and `pacing`.
+  `rebind`, `pacing`, `read_demand`, and `circuit_breaker`.
 - **`src/os/`**: sole audited `unsafe` boundary (`account`, `files`, `process`, `sqlite`, `terminal`)
   owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
   process-group teardown, and terminal secrecy.
@@ -111,7 +111,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
   unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.6.0 <-> v0.7.0`
   with omitted optional `v0.7.0` overrides (`harness = "spool"` establishes a `v0.6.0` upgrade floor).
-- **Formal scope vs. runtime TCB:** formal proofs cover only the nine pure kernels under stated bounds;
+- **Formal scope vs. runtime TCB:** formal proofs cover only the eleven pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, and external harnesses
   are verified by direct tests, transport fixtures, rollback drills, and Linux qualification.
   Operational signing-key custody is a maintainer responsibility outside software verification.

@@ -3060,10 +3060,14 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
             },
         )
         .unwrap();
+    let mine_stamp = crate::store::LaneObservationStamp {
+        request_sequence: 43,
+        ..ans_stamp
+    };
     store
         .seed_lane_observation_for_test(
             LaneId::Mine,
-            ans_stamp,
+            mine_stamp,
             crate::store::LaneObservation {
                 epoch: 223,
                 answered: true,
@@ -3137,7 +3141,7 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
                 lane: "mine".into(),
                 control_revision: min_lc.control_revision,
                 config_revision: min_rev.clone(),
-                source_seq: Some(42),
+                source_seq: Some(43),
                 source_at: t0 - 10,
                 evidence_until: t0 + 110,
                 ordinary_at: t0 + 60,
@@ -3150,6 +3154,9 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
         ],
     };
     assert!(live_snap.validate());
+    let mut bad_paired_ev = live_snap.clone();
+    bad_paired_ev.lanes[2].evidence_until = t0 + 109;
+    assert!(!bad_paired_ev.validate());
 
     // Wrong authority/instance/generation must be rejected cleanly.
     assert!(
@@ -3183,6 +3190,21 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
         "rev-preserve"
     );
     assert!(pol_val.get("read_schedule").is_some());
+
+    // Relative guidance files in metadata-only `effective_config` must NOT cause
+    // `status` / `reads_projection` to fail when `policy["lane_revisions"]` matches.
+    let mut pol_rel = pol_val.clone();
+    pol_rel["capabilities"]["answer"]["model"]["core_guidance_file"] =
+        json!("nonexistent-relative-answer-core.md");
+    pol_rel["capabilities"]["judge"]["model"]["core_guidance_file"] =
+        json!("nonexistent-relative-judge-core.md");
+    store
+        .db
+        .execute(
+            "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
+            [serde_json::to_string(&pol_rel).unwrap()],
+        )
+        .unwrap();
 
     // Public `status` and `reads` project qualified scheduled_idle AND strip `read_schedule` from `effective_runtime.policy`.
     let status = store.status(&cfg).unwrap();

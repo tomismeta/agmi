@@ -335,13 +335,14 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
   `SHA256SUMS` over HTTPS only
   ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-- **Formal decision kernels:** Nine `#![forbid(unsafe_code)]`, dependency-free
+- **Formal decision kernels:** Eleven `#![forbid(unsafe_code)]`, dependency-free
   policy kernels (`outcome`, `lifecycle`, `answer_loop`, `reconciliation`,
-  `fairness`, `update_policy`, `origin_routing`, `rebind`, `pacing`) are verified
-  with pinned Lean 4 (`v4.36.0`), a differential Rust/Lean lockstep oracle, and
-  Kani (`0.68.0`) bounded harnesses with CI-checked `kani::cover!` non-vacuity
+  `fairness`, `update_policy`, `origin_routing`, `rebind`, `pacing`,
+  `read_demand`, `circuit_breaker`) are verified with pinned Lean 4 (`v4.36.0`),
+  a differential Rust/Lean lockstep oracle, and Kani (`0.68.0`) bounded harnesses
+  with CI-checked `kani::cover!` non-vacuity
   ([`tools/verify-formal.py`](tools/verify-formal.py)).
-- **Runtime TCB:** Proofs cover only the nine pure kernels under stated bounds;
+- **Runtime TCB:** Proofs cover only the eleven pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs
   ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).

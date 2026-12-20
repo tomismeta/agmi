@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import fcntl
 import hashlib
 import http.server
 import json
@@ -289,7 +290,7 @@ def main():
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/16]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/20]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -310,7 +311,7 @@ def main():
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/16]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/20]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -363,7 +364,7 @@ def main():
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/16]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/20]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -375,12 +376,12 @@ def main():
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/16]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/20]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/16]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/20]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
@@ -607,7 +608,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/16]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/20]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -692,7 +693,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/16]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/20]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -752,7 +753,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/16]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/20]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -971,7 +972,7 @@ mode = "off"
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 run_complete_epoch(303, "long_rationale_2000", cand, prior, c_lbl, p_lbl, 4)
                 print(
-                    f"PASS [8/16]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
+                    f"PASS [8/20]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(
@@ -1190,7 +1191,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/16]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
+                    f"PASS [9/20]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
@@ -1452,7 +1453,7 @@ mode = "off"
             con.close()
             check(bare_before_wo == 0, f"read-only cand reads mutated bare origin rows: {bare_before_wo}")
 
-            # Prior (v0.5.0) already looks up both bare and trailing-slash legacy restrictions,
+            # Prior already looks up both bare and trailing-slash legacy restrictions,
             # so it must enforce the slash-only floor even before candidate materialization.
             run_prior_until_ready_and_hold(live_cfg, live_db, "prior_writer_open_before_commit", 205, 2.0)
             check(
@@ -1511,7 +1512,7 @@ mode = "off"
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/16]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"PASS [10/20]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
                 f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
@@ -1627,7 +1628,7 @@ mode = "off"
             check(reg_files_after == reg_files_before, "cand mutated predecessor registration evidence")
             check(not (reg_dir / "registration-000002.intent.json").exists(), "cand created attempt 2 intent")
 
-            # Reverse direction: candidate captures duplicate-ok 429, prior (v0.5.0) preserves outcome_unknown & refuses retry.
+            # Reverse direction: candidate captures duplicate-ok 429, prior preserves outcome_unknown & refuses retry.
             reg_cand_dir = root / "reg_cand_reverse"
             reg_cand_dir.mkdir(mode=0o700)
             reg_cand_cfg = reg_cand_dir / "config.toml"
@@ -1683,7 +1684,7 @@ mode = "off"
                 f"prior retried or mutated candidate unknown capture: res={prior_rev_retry} hits={reg_hits}",
             )
             print(
-                f"PASS [11/16]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
+                f"PASS [11/20]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
                 f"stays fenced as outcome_unknown (bytes unchanged, 0 network hits in both directions)"
             )
         finally:
@@ -2593,7 +2594,7 @@ mode = "manual"
                 f"unexpected final dispatch totals: {sched_state}",
             )
             print(
-                f"PASS [12/16]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
+                f"PASS [12/20]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
                 f"simultaneous 2-lane subset reset (ep401 {winner_401}->{loser_401}, ep402 {winner_402}->{loser_402}, hidden judge=1 preserved), "
                 f"observed bidirectional revoked-grant negative controls, and exact revision/seq/grant conservation (seq=1..7)"
             )
@@ -2602,7 +2603,7 @@ mode = "manual"
 
         if args.allow_rehearsal:
             print(
-                "SKIP [13/16] (rehearsal, unqualified): requires isolated disposable UID "
+                "SKIP [13/20] (rehearsal, unqualified): requires isolated disposable UID "
                 "(AGMI_ROLLBACK_ISOLATED_UID=1 without --allow-rehearsal)"
             )
         else:
@@ -2711,7 +2712,7 @@ mode = "manual"
             }
 
             try:
-                # 13a: Prior (v0.5.0) adopts legacy unprefixed format-1 Good + active durable throttle/due floor,
+                # 13a: Prior adopts legacy unprefixed format-1 Good + active durable throttle/due floor,
                 # hides unprefixed Good under signed1 trust, and preserves floor; Candidate agrees with 0 mutation.
                 ensure_owned_dir(legacy_dir, 0o700)
                 touch_mode600(legacy_lock)
@@ -2789,7 +2790,7 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_a, f"{c_lbl} update --check mutated floored advisory record")
 
-                # 13b: Prior (v0.5.0) adopts & writes an unfinished-attempt fence carrying unprefixed positive Good.
+                # 13b: Prior adopts & writes an unfinished-attempt fence carrying unprefixed positive Good.
                 reset_advisory_dirs()
                 ensure_owned_dir(legacy_dir, 0o700)
                 touch_mode600(legacy_lock)
@@ -2849,7 +2850,7 @@ mode = "manual"
 
                 # 13c-1: Reverse direction (real candidate serializer) — reset isolated advisory
                 # directory cleanly, run candidate's real Rust advisory writer (`update --check`),
-                # and verify prior (v0.5.0) status and health cleanly read the candidate-written
+                # and verify prior status and health cleanly read the candidate-written
                 # format-2 bytes without parse/schema error or mutation.
                 reset_advisory_dirs()
                 chk_c_real = run_json(cand, ["--config", str(cfg), "update", "--check"], expect_ok=None, env=adv_env)
@@ -2918,7 +2919,7 @@ mode = "manual"
                     f"{p_lbl} status/health mutated real {c_lbl}-serialized advisory record",
                 )
 
-                # 13c-2 (supplemental signed-context reader coverage): verify prior (v0.5.0)
+                # 13c-2 (supplemental signed-context reader coverage): verify prior
                 # cleanly reads a synthetic foreign-keyset signed1-prefixed format-2 Good record
                 # (enforcing floors while hiding foreign Good) alongside the real candidate round-trip above.
                 signed_ctx = f"signed1:{'a' * 64}:{unmanaged_ctx}"
@@ -2966,7 +2967,7 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated supplemental signed1-prefixed advisory record")
                 print(
-                    f"PASS [13/16]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
+                    f"PASS [13/20]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
                     f"(both hid unprefixed legacy Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
                     f"{p_lbl} cleanly read real {c_lbl}-serialized format-2 record [reason={parsed_c_real.get('reason')}] "
                     f"and enforced floor while hiding foreign-keyset signed1 Good with 0 mutation)"
@@ -2999,12 +3000,12 @@ mode = "manual"
         # 14. Configured non-default origin-fallback companion (<config>.origins.toml) bidirectional rollback:
         # Subcase 14a: Candidate enables 2-origin trust + non-default .origins.toml, fails over answer
         # discovery to mirror B, and captures a 429 Retry-After restriction stored under canonical primary A.
-        # Prior (v0.5.0) parses config.toml + .origins.toml cleanly, enables judge (read_only, zero independent
+        # Prior parses config.toml + .origins.toml cleanly, enables judge (read_only, zero independent
         # judge backoff), preserves .origins.toml untouched, enforces Candidate's canonical account_authenticated
         # 429 floor on the otherwise-due judge read, and sends 0 requests to A or mirror B.
         # Subcase 14b (positive due-read control + bidirectional failover + roll-forward): Identical 2-origin
         # + .origins.toml setup without 429 proves Candidate fails over answer (epoch 501) A(502)->B(200),
-        # rolling back to Prior (v0.5.0) dispatches that exact same due judge read cleanly (supporting primary A
+        # rolling back to Prior dispatches that exact same due judge read cleanly (supporting primary A
         # when healthy and .origins.toml failover when A=502 without mutating .origins.toml), and rolling forward
         # to Candidate resumes .origins.toml failover on due mine discovery A(502)->B(200, epoch 502).
         fb_addr = "poa1" + ("1" * 32)
@@ -3202,7 +3203,7 @@ mode = "manual"
                 f"expected due judge with zero independent backoff before rollback: reads={judge_reads_14a}, sched_next={judge_sched_next_14a}",
             )
 
-            # Prior (v0.5.0) must accept config.toml with 2 trusted_origins + sibling .origins.toml on disk!
+            # Prior must accept config.toml with 2 trusted_origins + sibling .origins.toml on disk!
             for prior_cmd in (
                 ["--config", str(fb_cfg), "config", "check"],
                 ["--config", str(fb_cfg), "config", "show"],
@@ -3267,7 +3268,7 @@ mode = "manual"
                 f"expected candidate answer epoch 501 from mirror B: {st_pos_1}",
             )
 
-            # Step 2 (Rollback to Prior v0.5.0): enable judge (read_only) via Prior; verify zero judge backoff/restrictions
+            # Step 2 (Rollback to Prior): enable judge (read_only) via Prior; verify zero judge backoff/restrictions
             # and prove Prior actually dispatches judge's due /assignments read cleanly with .origins.toml intact.
             sh_pos_p = run_json(prior, ["--config", str(pos_cfg), "config", "show"], expect_ok=True)
             rev_pos_p = sh_pos_p["data"]["file_revision"]
@@ -3341,14 +3342,14 @@ mode = "manual"
             )
 
             print(
-                f"PASS [14/16]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
+                f"PASS [14/20]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
                 f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched cleanly by {p_lbl}, companion preserved and resumed on roll-forward)"
             )
 
             # Case 15: Candidate sibling telemetry/metadata (origin_delivery_windows alongside legacy
             # origin_delivery, retired_binding_acknowledged alongside untouched operator_acknowledged_at,
             # supersession_reason, timeout_attribution, prepared_awaiting_* events) rolls back cleanly
-            # to Prior (v0.5.0) and rolls forward cleanly to Candidate with full operator-UX parity.
+            # to Prior and rolls forward cleanly to Candidate with full operator-UX parity.
             sh_15 = run_json(cand, ["--config", str(pos_cfg), "config", "show"], expect_ok=True)
             rev_15 = sh_15["data"]["file_revision"]
             p_15_mine = subprocess.run(
@@ -3460,7 +3461,7 @@ mode = "manual"
             check(ack15["data"]["binding_scoped"] is True and ack15["data"]["applied"] == 1, f"retired_404 ack failed: {ack15}")
             check(ack15["data"]["operation_ids"] == [9501], f"unexpected retired_404 ids: {ack15}")
 
-            # Prior (v0.5.0) must cleanly read EVERY surface on Candidate's sibling-enriched journal.
+            # Prior must cleanly read EVERY surface on Candidate's sibling-enriched journal.
             for p_cmd in (
                 ["--config", str(pos_cfg), "status"],
                 ["--config", str(pos_cfg), "reads"],
@@ -3511,7 +3512,7 @@ mode = "manual"
             rec15 = run_json(cand, ["--config", str(pos_cfg), "epoch", "--recent", "3"], expect_ok=True)["data"]
             check(rec15["recent"] is True and rec15["returned_epochs"] >= 1, f"epoch --recent 3 failed: {rec15}")
             print(
-                f"PASS [15/16]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
+                f"PASS [15/20]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
                 f"(origin_delivery_windows + legacy origin_delivery, binding-scoped retired_404 ack, supersession/timeout metadata, operational_disposition & --outstanding/--recent parity)"
             )
 
@@ -3654,12 +3655,1083 @@ mode = "manual"
                 f"case 16.5 retained floor not preserved: c={st16_5c['work']['mine']} p={st16_5p['work']['mine']}",
             )
             print(
-                f"PASS [16/16]: bidirectional {c_lbl}<->{p_lbl} pacing & relaxed-schedule rollback matrix "
+                f"PASS [16/20]: bidirectional {c_lbl}<->{p_lbl} pacing & relaxed-schedule rollback matrix "
                 f"(relaxed clamp, targeted advance, failure backoff dominance, missing last_success_at post-rebind, retained floor parity)"
             )
         finally:
             fb_srv_a.shutdown()
             fb_srv_b.shutdown()
+
+        # Cases 17-20: Bidirectional Durable Participation Controller (C1-C6) rollback matrix.
+        # Dedicated local loopback primary + mirror pair with explicit counters, programmable modes,
+        # authentic receipt/job endpoints, and optional request-hold barriers for crash drills.
+        c_addr = "poa1" + ("1" * 32)
+        c_state = {
+            "chain": "c17chain",
+            "mode_a": "ok",
+            "mode_b": "ok",
+            "challenge_epoch": 700,
+            "challenge_answered": True,
+            "a_fail_once_challenge": False,
+            "hits_a": 0,
+            "hits_b": 0,
+            "challenge_hits_a": 0,
+            "challenge_hits_b": 0,
+            "assignments_hits": 0,
+            "receipt_hits": 0,
+            "job_hits": 0,
+            "post_hits": 0,
+            "open_receipt_txid": "0" * 61 + "101",
+            "missing_job_id": "job-hist-missing-2",
+            "hold_challenge": False,
+            "hold_entered": threading.Event(),
+            "hold_release": threading.Event(),
+        }
+        c_lock = threading.Lock()
+
+        def make_c_handler(is_mirror: bool):
+            class CControllerHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_POST(self):
+                    with c_lock:
+                        c_state["post_hits"] += 1
+                    body = json.dumps({"error": "unexpected_post_in_rollback_drill"}).encode()
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    clean_path = self.path.split("?", 1)[0]
+                    with c_lock:
+                        if is_mirror:
+                            c_state["hits_b"] += 1
+                            mode = c_state["mode_b"]
+                        else:
+                            c_state["hits_a"] += 1
+                            mode = c_state["mode_a"]
+                        chain = c_state["chain"]
+                        epoch = c_state["challenge_epoch"]
+                        answered = c_state["challenge_answered"]
+                        open_txid = c_state["open_receipt_txid"]
+                        missing_job = c_state["missing_job_id"]
+                        hold_ch = (not is_mirror) and c_state["hold_challenge"]
+                        fail_once = (
+                            (not is_mirror)
+                            and clean_path.endswith("/api/hosted/challenge")
+                            and c_state["a_fail_once_challenge"]
+                        )
+                        if fail_once:
+                            c_state["a_fail_once_challenge"] = False
+                        if clean_path.endswith("/api/hosted/challenge"):
+                            if is_mirror:
+                                c_state["challenge_hits_b"] += 1
+                            else:
+                                c_state["challenge_hits_a"] += 1
+                        elif clean_path.endswith("/api/hosted/assignments"):
+                            c_state["assignments_hits"] += 1
+                        elif "/api/receipt/" in clean_path:
+                            c_state["receipt_hits"] += 1
+                        elif "/api/job/" in clean_path:
+                            c_state["job_hits"] += 1
+
+                    if clean_path.endswith("/api/hosted/me"):
+                        body = json.dumps({"ok": True, "address": c_addr, "chain_id": chain}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
+                    if clean_path.endswith("/api/hosted/challenge") and hold_ch:
+                        c_state["hold_entered"].set()
+                        c_state["hold_release"].wait(timeout=10.0)
+                        body = json.dumps(
+                            {
+                                "epoch": epoch,
+                                "words": ["alpha", "beta", "gamma"],
+                                "min_chars": 10,
+                                "max_chars": 200,
+                                "answered": answered,
+                            }
+                        ).encode()
+                        try:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                        except OSError:
+                            pass
+                        return
+
+                    if fail_once or mode == "edge_502":
+                        body = b"Bad Gateway"
+                        self.send_response(502)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
+                    if mode == "rate_limit_429" and clean_path.endswith("/api/hosted/challenge"):
+                        body = json.dumps({"error": "rate_limited"}).encode()
+                        self.send_response(429)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Retry-After", "90")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+
+                    if clean_path.endswith("/api/hosted/challenge"):
+                        payload = {
+                            "epoch": epoch,
+                            "words": ["alpha", "beta", "gamma"],
+                            "min_chars": 10,
+                            "max_chars": 200,
+                            "answered": answered,
+                        }
+                        status_code = 200
+                    elif clean_path.endswith("/api/hosted/assignments"):
+                        payload = {"assignments": [], "has_more": False}
+                        status_code = 200
+                    elif clean_path.endswith(f"/api/receipt/{open_txid}"):
+                        payload = {
+                            "ok": True,
+                            "status": "included",
+                            "txid": open_txid,
+                            "valid_in_open_window": True,
+                            "checkpoint_covered": False,
+                            "next_nonce": 1,
+                        }
+                        status_code = 200
+                    elif clean_path.endswith(f"/api/job/{missing_job}"):
+                        payload = {"error": "not_found"}
+                        status_code = 404
+                    elif "/api/job/" in clean_path:
+                        jid = clean_path.rsplit("/", 1)[-1]
+                        payload = {"status": "queued", "job_id": jid}
+                        status_code = 200
+                    else:
+                        payload = {"ok": True}
+                        status_code = 200
+
+                    body = json.dumps(payload).encode()
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            return CControllerHandler
+
+        c_srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_c_handler(False))
+        c_srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_c_handler(True))
+        threading.Thread(target=c_srv_a.serve_forever, daemon=True).start()
+        threading.Thread(target=c_srv_b.serve_forever, daemon=True).start()
+        c_a_url = f"http://127.0.0.1:{c_srv_a.server_address[1]}"
+        c_b_url = f"http://127.0.0.1:{c_srv_b.server_address[1]}"
+
+        def init_c_fixture(dir_name: str, chain_name: str, patch: dict, with_origins: bool = False):
+            d = Path(td) / dir_name
+            d.mkdir(mode=0o700)
+            cfg = d / "config.toml"
+            st = d / "state"
+            key = d / "credential"
+            key.write_text(f"pk_c17_secret_{dir_name}\n")
+            key.chmod(0o600)
+            stub_bin = d / "stub-hermes"
+            stub_bin.write_text("#!/bin/sh\nexit 1\n")
+            stub_bin.chmod(0o700)
+            ans_core = d / "answer-core.md"
+            ans_core.write_text("Answer core guidance for controller rollback drill.\n")
+            os.chmod(ans_core, 0o600)
+            jdg_core = d / "judge-core.md"
+            jdg_core.write_text("Judge core guidance for controller rollback drill.\n")
+            os.chmod(jdg_core, 0o600)
+            with c_lock:
+                c_state["chain"] = chain_name
+                c_state["mode_a"] = "ok"
+                c_state["mode_b"] = "ok"
+                c_state["a_fail_once_challenge"] = False
+                c_state["hold_challenge"] = False
+            run_json(
+                cand,
+                [
+                    "--config", str(cfg), "init", "--no-mirror",
+                    "--base-url", c_a_url, "--chain", chain_name, "--account", c_addr,
+                    "--api-key-file", str(key), "--state-dir", str(st),
+                ],
+                expect_ok=True,
+            )
+            sh = run_json(cand, ["--config", str(cfg), "config", "show"], expect_ok=True)
+            rev = sh["data"]["file_revision"]
+            patch = json.loads(json.dumps(patch))
+            caps = patch.setdefault("capabilities", {})
+            for lane_name, guidance_file in (("answer", "answer-core.md"), ("judge", "judge-core.md")):
+                lane_cfg = caps.get(lane_name)
+                if isinstance(lane_cfg, dict) and lane_cfg.get("mode") == "active" and "model" not in lane_cfg:
+                    lane_cfg["model"] = {
+                        "harness": "hermes",
+                        "executable": str(stub_bin),
+                        "model": "stub-model",
+                        "reasoning": "medium",
+                        "core_guidance_file": guidance_file,
+                    }
+            if with_origins:
+                net = patch.setdefault("network", {})
+                net["trusted_origins"] = [c_a_url, c_b_url]
+            p_apply = subprocess.run(
+                [cand, "--json", "--config", str(cfg), "config", "apply", "--expected-revision", rev],
+                input=json.dumps(patch),
+                capture_output=True, text=True,
+            )
+            check(p_apply.returncode == 0, f"config apply failed for {dir_name}: {p_apply.stderr} {p_apply.stdout}")
+            rev = json.loads(p_apply.stdout)["data"]["file_revision"]
+            if with_origins:
+                p_orig = subprocess.run(
+                    [
+                        cand, "--json", "--config", str(cfg), "config", "apply",
+                        "--origins", "--expected-revision", rev, "--expected-origins-revision", "missing",
+                    ],
+                    input=json.dumps({
+                        "base_url": c_a_url,
+                        "chain": chain_name,
+                        "fallback_origins": [c_b_url],
+                        "max_attempts": 2,
+                        "connect_timeout_seconds": 3,
+                        "read_attempt_seconds": 4,
+                        "sticky_seconds": 60,
+                    }),
+                    capture_output=True, text=True,
+                )
+                check(p_orig.returncode == 0, f"origins apply failed for {dir_name}: {p_orig.stderr} {p_orig.stdout}")
+            run_json(cand, ["--config", str(cfg), "resume"], expect_ok=True)
+            return d, cfg, st
+
+        try:
+            # ------------------------------------------------------------------
+            # Case 17: Diagnostics (request_activity <= 10 KiB + read_schedule <= 4 KiB),
+            # candidate effective_runtime.policy sanitization (M5), full prior CLI compat,
+            # and prior policy overwrite without grant resurrection.
+            # ------------------------------------------------------------------
+            c17_dir, c17_cfg, c17_st = init_c_fixture(
+                "c17-diagnostics",
+                f"c17{run_tag[:8]}",
+                {
+                    "capabilities": {
+                        "answer": {
+                            "mode": "active",
+                            "schedule": {"poll_seconds": 240, "observation_max_age_seconds": 120, "jitter_seconds": 0},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "mine": {
+                            "mode": "active",
+                            "schedule": {"poll_seconds": 240, "observation_max_age_seconds": 120, "jitter_seconds": 0, "each_epoch": True},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "judge": {
+                            "mode": "active",
+                            "schedule": {"poll_seconds": 120, "observation_max_age_seconds": 60, "jitter_seconds": 0},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                    }
+                },
+                with_origins=True,
+            )
+            # Seed a completed epoch-700 Mine row BEFORE the bootstrap `run --once` so Mine
+            # does not dispatch a real POST during observation bootstrap, then re-key with the
+            # authentic observed fingerprint for epoch 700.
+            con = sqlite3.connect(c17_st / "state.sqlite3")
+            ctrl_gen_17 = con.execute("SELECT generation FROM control WHERE singleton=1").fetchone()[0]
+            t17_boot = int(time.time())
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (702, 'mine', '700:bootstrap', ?, 'final', '{}', ?, ?, ?, 1)""",
+                ("0" * 61 + "702", t17_boot - 20, t17_boot - 20, ctrl_gen_17),
+            )
+            con.commit()
+            con.close()
+            with c_lock:
+                c_state["challenge_epoch"] = 700
+                c_state["challenge_answered"] = True
+                c_state["a_fail_once_challenge"] = True
+            run_json(cand, ["--config", str(c17_cfg), "run", "--once"], expect_ok=True)
+            con = sqlite3.connect(c17_st / "state.sqlite3")
+            fp_row = con.execute("SELECT fingerprint FROM lane_observations WHERE lane='answer'").fetchone()
+            check(fp_row is not None and fp_row[0], "case 17 bootstrap did not record answer fingerprint")
+            fp_700 = fp_row[0]
+            t17_now = int(time.time())
+            con.execute("UPDATE operations SET work_key=? WHERE id=702", (f"700:{fp_700}",))
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (701, 'answer', ?, ?, 'final', '{}', ?, ?, ?, 1)""",
+                (f"700:{fp_700}", "0" * 61 + "701", t17_now - 20, t17_now - 20, ctrl_gen_17),
+            )
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine','judge')")
+            con.execute("UPDATE read_state SET local_next_at=0 WHERE purpose='discovery'")
+            con.commit()
+            con.close()
+
+            # Start live candidate controller: force one fallback + shared discovery + bounded scheduled_idle grants.
+            with c_lock:
+                c_state["a_fail_once_challenge"] = True
+            c17_proc = subprocess.Popen(
+                [cand, "--config", str(c17_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                def c17_live_policy():
+                    dbp = c17_st / "state.sqlite3"
+                    if not dbp.exists():
+                        return None
+                    try:
+                        c_con = sqlite3.connect(dbp)
+                        row = c_con.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                        c_con.close()
+                    except sqlite3.Error:
+                        return None
+                    if not row or not row[0]:
+                        return None
+                    pol = json.loads(row[0])
+                    ra = pol.get("request_activity")
+                    rs = pol.get("read_schedule")
+                    if not isinstance(ra, dict) or not isinstance(rs, dict):
+                        return None
+                    lanes = rs.get("lanes", [])
+                    has_idle = any(isinstance(l, dict) and l.get("wake_at") is not None for l in lanes)
+                    has_logical = sum(
+                        r.get("logical", 0)
+                        for r in (ra.get("window_15m") or {}).get("rows", [])
+                        if isinstance(r, dict)
+                    ) >= 2
+                    if has_idle and has_logical:
+                        return pol
+                    return None
+
+                live_pol_17 = wait_until(c17_live_policy, 15.0, c17_proc, "case 17 live runtime_policy")
+                ra_raw = json.dumps(live_pol_17["request_activity"], separators=(",", ":")).encode()
+                rs_raw = json.dumps(live_pol_17["read_schedule"], separators=(",", ":")).encode()
+                check(len(ra_raw) <= 10240, f"case 17 request_activity exceeded 10 KiB: {len(ra_raw)}")
+                check(len(rs_raw) <= 4096, f"case 17 read_schedule exceeded 4 KiB: {len(rs_raw)}")
+                for secret_needle in (b"pk_c17_secret_", c_a_url.encode(), c_b_url.encode()):
+                    check(secret_needle not in ra_raw, f"case 17 secret/URL leaked in request_activity: {secret_needle}")
+                    check(secret_needle not in rs_raw, f"case 17 secret/URL leaked in read_schedule: {secret_needle}")
+                for legacy_key in ("capabilities", "identity", "runtime", "build", "process", "lane_revisions", "origin_delivery"):
+                    check(legacy_key in live_pol_17, f"case 17 legacy runtime_policy key missing: {legacy_key}")
+
+                # Candidate public projections must strip raw siblings from effective_runtime.policy (M5)
+                # while exposing top-level request_activity (verbose status + reads), read_schedule (reads),
+                # and qualified observation_schedule (status/health).
+                c17_st_cand = run_json(cand, ["--config", str(c17_cfg), "status"], expect_ok=True)["data"]
+                c17_st_verb = run_json(cand, ["--config", str(c17_cfg), "status", "--verbose"], expect_ok=True)["data"]
+                c17_rd_cand = run_json(cand, ["--config", str(c17_cfg), "reads"], expect_ok=True)["data"]
+                c17_hl_verb = run_json(cand, ["--config", str(c17_cfg), "health", "--verbose", "--min-free-mib", "0"], expect_ok=None)["data"]
+                for label, proj in (("status --verbose", c17_st_verb), ("health --verbose", c17_hl_verb)):
+                    eff_pol = (proj.get("effective_runtime") or {}).get("policy") or {}
+                    if label == "status --verbose":
+                        check("capabilities" in eff_pol, f"case 17 candidate {label} missing effective_runtime.policy")
+                    check("request_activity" not in eff_pol, f"case 17 candidate {label} leaked raw request_activity in effective_runtime.policy")
+                    check("read_schedule" not in eff_pol, f"case 17 candidate {label} leaked raw read_schedule in effective_runtime.policy")
+                check(isinstance(c17_st_verb.get("request_activity"), dict), f"case 17 candidate verbose status missing top-level request_activity")
+                check(
+                    isinstance(c17_st_cand.get("request_activity"), dict)
+                    or "request_activity" in ((c17_st_cand.get("presentation") or {}).get("omitted_sections") or []),
+                    f"case 17 candidate compact status neither kept nor explicitly omitted request_activity",
+                )
+                check(isinstance(c17_rd_cand.get("request_activity"), dict), f"case 17 candidate reads missing top-level request_activity: {c17_rd_cand.keys()}")
+                check(
+                    isinstance(c17_rd_cand.get("read_schedule"), list) and len(c17_rd_cand["read_schedule"]) >= 1,
+                    f"case 17 candidate reads missing qualified read_schedule: {c17_rd_cand.get('read_schedule')}",
+                )
+                check(
+                    any(
+                        isinstance((c17_st_cand.get("work") or {}).get(l, {}).get("observation_schedule"), dict)
+                        and c17_st_cand["work"][l]["observation_schedule"].get("state") == "scheduled_idle"
+                        for l in ("answer", "mine", "judge")
+                    ),
+                    f"case 17 candidate status missing qualified scheduled_idle observation_schedule: {c17_st_cand.get('work')}",
+                )
+
+                # Prior (v0.6.0) must accept live candidate-written runtime_policy across ALL 10 commands.
+                for p_cmd in (
+                    ["--config", str(c17_cfg), "config", "check"],
+                    ["--config", str(c17_cfg), "status"],
+                    ["--config", str(c17_cfg), "reads"],
+                    ["--config", str(c17_cfg), "operations", "list"],
+                    ["--config", str(c17_cfg), "recover", "triage"],
+                    ["--config", str(c17_cfg), "recover", "inspect", "--operation", "701"],
+                    ["--config", str(c17_cfg), "epoch", "--recent", "3"],
+                    ["--config", str(c17_cfg), "logs"],
+                ):
+                    run_json(prior, p_cmd, expect_ok=True)
+                p17_hl = run_json(prior, ["--config", str(c17_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+                check(p17_hl.get("type") == "health", f"case 17 prior health envelope invalid: {p17_hl}")
+                p17_doc = run_json(prior, ["--config", str(c17_cfg), "doctor"], expect_ok=None)
+                check(p17_doc.get("type") == "doctor", f"case 17 prior doctor envelope invalid: {p17_doc}")
+            finally:
+                stop_clean(c17_proc, "case 17 candidate")
+
+            # Prior overwrites runtime_policy; candidate accepts absence without resurrecting grants.
+            p17_proc = subprocess.Popen(
+                [prior, "--config", str(c17_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                def prior_overwrote_policy():
+                    try:
+                        c_con = sqlite3.connect(c17_st / "state.sqlite3")
+                        row = c_con.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                        c_con.close()
+                    except sqlite3.Error:
+                        return False
+                    if not row or not row[0]:
+                        return False
+                    pol = json.loads(row[0])
+                    return "request_activity" not in pol and "read_schedule" not in pol
+
+                wait_until(prior_overwrote_policy, 10.0, p17_proc, "case 17 prior runtime_policy overwrite")
+            finally:
+                stop_clean(p17_proc, "case 17 prior")
+
+            c17_after_st = run_json(cand, ["--config", str(c17_cfg), "status"], expect_ok=True)["data"]
+            run_json(cand, ["--config", str(c17_cfg), "reads"], expect_ok=True)
+            run_json(cand, ["--config", str(c17_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+            for l in ("answer", "mine", "judge"):
+                check(
+                    (c17_after_st.get("work") or {}).get(l, {}).get("observation_schedule") is None,
+                    f"case 17 candidate resurrected observation_schedule on {l} after prior overwrite",
+                )
+            with c_lock:
+                check(c_state["post_hits"] == 0, f"case 17 unexpected POST: {c_state['post_hits']}")
+            print(
+                f"PASS [17/20]: bidirectional {c_lbl}<->{p_lbl} controller diagnostics "
+                f"(request_activity={len(ra_raw)}B<=10KiB, read_schedule={len(rs_raw)}B<=4KiB, M5 stripped, 10 prior CLIs ok, clean prior overwrite)"
+            )
+
+            # ------------------------------------------------------------------
+            # Case 18: Bidirectional pacing & targeted rollback (ordinary failure overlay
+            # vs legal local_next_at, single-origin request_activity emission, prepared/targeted
+            # bypass of dormant ordinary overlay, prior->candidate conservative overlay).
+            # ------------------------------------------------------------------
+            c18_dir, c18_cfg, c18_st = init_c_fixture(
+                "c18-pacing",
+                f"c18{run_tag[:8]}",
+                {
+                    "capabilities": {
+                        "answer": {
+                            "mode": "active",
+                            "schedule": {
+                                "poll_seconds": 120,
+                                "observation_max_age_seconds": 120,
+                                "retry_seconds": 30,
+                                "backoff_max_seconds": 300,
+                                "jitter_seconds": 0,
+                            },
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "mine": {
+                            "mode": "active",
+                            "schedule": {
+                                "poll_seconds": 120,
+                                "observation_max_age_seconds": 120,
+                                "retry_seconds": 30,
+                                "backoff_max_seconds": 300,
+                                "jitter_seconds": 0,
+                            },
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "judge": {"mode": "off"},
+                    }
+                },
+                with_origins=False,
+            )
+            # Candidate ordinary failure on single-origin fixture (no .origins.toml -> verifies !has_fallbacks()).
+            with c_lock:
+                c_state["mode_a"] = "edge_502"
+            t18_fail = int(time.time())
+            run_json(cand, ["--config", str(c18_cfg), "run", "--once"], expect_ok=True)
+            con = sqlite3.connect(c18_st / "state.sqlite3")
+            rs18 = con.execute(
+                "SELECT failures, local_next_at, last_failure_at FROM read_state WHERE owner='answer' AND purpose='discovery' AND retired=0"
+            ).fetchone()
+            pol18 = json.loads(con.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()[0])
+            con.close()
+            check(rs18 is not None and rs18[0] >= 1 and rs18[1] <= t18_fail + 305, f"case 18 candidate local_next_at out of bounds: {rs18}")
+            check("request_activity" in pol18, "case 18 single-origin candidate did not emit request_activity without .origins.toml")
+
+            # Prior reads candidate failure state cleanly and sees only legal local_next_at
+            # (clear controller_stopped from `--once` exit so live work.answer.next_at projects).
+            con = sqlite3.connect(c18_st / "state.sqlite3")
+            con.execute("UPDATE runtime_state SET controller_stopped=0, observed_at=? WHERE singleton=1", (t18_fail,))
+            con.commit()
+            con.close()
+            p18_st = run_json(prior, ["--config", str(c18_cfg), "status", "--verbose"], expect_ok=True)["data"]
+            run_json(prior, ["--config", str(c18_cfg), "reads"], expect_ok=True)
+            check(
+                p18_st["work"]["answer"]["next_at"] is not None
+                and p18_st["work"]["answer"]["next_at"] <= t18_fail + 305,
+                f"case 18 prior saw illegal next_at: {p18_st['work']['answer']}",
+            )
+
+            # Prepared/targeted demand MUST NOT be held for dormant ordinary failure overlay:
+            # Backdate local_next_at past due while last_failure_at is 35s ago (ordinary overlay = +60s -> +25s in future!).
+            t18_tgt = int(time.time())
+            con = sqlite3.connect(c18_st / "state.sqlite3")
+            ctrl_gen_18 = con.execute("SELECT generation FROM control WHERE singleton=1").fetchone()[0]
+            con.execute(
+                "UPDATE read_state SET failures=1, local_next_at=?, last_failure_at=? WHERE owner='answer' AND purpose='discovery' AND retired=0",
+                (t18_tgt - 5, t18_tgt - 35),
+            )
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind='answer'")
+            con.execute("UPDATE runtime_state SET controller_stopped=0, observed_at=? WHERE singleton=1", (t18_tgt,))
+            con.commit()
+            con.close()
+            # Without prepared work: candidate ordinary overlay keeps next_at >= t18_tgt + 20, while prior sees due.
+            c18_ord_st = run_json(cand, ["--config", str(c18_cfg), "status", "--verbose"], expect_ok=True)["data"]
+            check(
+                c18_ord_st["work"]["answer"]["next_at"] is not None
+                and c18_ord_st["work"]["answer"]["next_at"] >= t18_tgt + 20,
+                f"case 18 candidate did not project ordinary failure overlay: {c18_ord_st['work']['answer']}",
+            )
+            # Seed a prepared Answer operation with matching lane_revision -> targeted preflight must bypass dormant ordinary overlay!
+            ans_rev_18 = pol18["lane_revisions"]["answer"]
+            con = sqlite3.connect(c18_st / "state.sqlite3")
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, state, request, payload, created_at, updated_at, generation, revision)
+                   VALUES (818, 'answer', '700:prep', 'prepared',
+                           '{"solver":{"kind":"answer","epoch":700,"words":["alpha","beta","gamma"],"min_chars":10,"max_chars":200,"answer_text":null},"challenge_fingerprint":"prep"}',
+                           '{"answer":"alpha beta gamma test answer text"}', ?, ?, ?, ?)""",
+                (t18_tgt - 5, t18_tgt - 5, ctrl_gen_18, ans_rev_18),
+            )
+            con.commit()
+            con.close()
+            with c_lock:
+                c_state["mode_a"] = "ok"
+                c_state["challenge_answered"] = True
+                ch_before_tgt = c_state["challenge_hits_a"]
+            run_json(cand, ["--config", str(c18_cfg), "run", "--once"], expect_ok=True)
+            with c_lock:
+                ch_after_tgt = c_state["challenge_hits_a"]
+            check(
+                ch_after_tgt > ch_before_tgt,
+                f"case 18 prepared/targeted demand was blocked by dormant ordinary failure overlay (hits {ch_before_tgt} -> {ch_after_tgt})",
+            )
+
+            # Reverse direction (Prior -> Candidate): prior writes unilateral failure; candidate applies
+            # conservative ordinary overlay without delaying targeted demand.
+            con = sqlite3.connect(c18_st / "state.sqlite3")
+            con.execute("DELETE FROM operations")
+            con.execute("DELETE FROM read_state")
+            con.execute("UPDATE schedule SET next_at=0")
+            con.commit()
+            con.close()
+            with c_lock:
+                c_state["mode_a"] = "edge_502"
+            run_json(prior, ["--config", str(c18_cfg), "run", "--once"], expect_ok=True)
+            t18_rev = int(time.time())
+            con = sqlite3.connect(c18_st / "state.sqlite3")
+            con.execute(
+                "UPDATE read_state SET failures=1, local_next_at=?, last_failure_at=? WHERE owner='answer' AND purpose='discovery' AND retired=0",
+                (t18_rev - 5, t18_rev - 35),
+            )
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind='answer'")
+            con.execute("UPDATE runtime_state SET controller_stopped=0, observed_at=? WHERE singleton=1", (t18_rev,))
+            con.commit()
+            con.close()
+            c18_rev_st = run_json(cand, ["--config", str(c18_cfg), "status", "--verbose"], expect_ok=True)["data"]
+            check(
+                c18_rev_st["work"]["answer"]["next_at"] is not None
+                and c18_rev_st["work"]["answer"]["next_at"] >= t18_rev + 20,
+                f"case 18 candidate missed conservative ordinary overlay on prior-written failure: {c18_rev_st['work']['answer']}",
+            )
+            with c_lock:
+                check(c_state["post_hits"] == 0, f"case 18 unexpected POST: {c_state['post_hits']}")
+            print(
+                f"PASS [18/20]: bidirectional {c_lbl}<->{p_lbl} pacing & targeted rollback "
+                f"(single-origin request_activity, legal local_next_at, targeted bypass of ordinary failure overlay, prior->candidate conservative overlay)"
+            )
+
+            # ------------------------------------------------------------------
+            # Case 19: Historical open-receipt tier + missing job streak 2 + strict/current blocker
+            # + live loop_active across candidate -> prior -> candidate.
+            # ------------------------------------------------------------------
+            c19_dir, c19_cfg, c19_st = init_c_fixture(
+                "c19-history",
+                f"c19{run_tag[:8]}",
+                {
+                    "capabilities": {
+                        "answer": {
+                            "mode": "active",
+                            "preparation": {
+                                "while_blocked": True,
+                                "retry_uncertain": False,
+                                "max_attempts_per_work": 6,
+                                "answer_loop": {
+                                    "enabled": True,
+                                    "pitch_count": 2,
+                                    "max_sharpen_rounds": 1,
+                                    "max_calls_per_run": 6,
+                                    "slot_timeout_seconds": 10,
+                                    "run_timeout_seconds": 3600,
+                                },
+                            },
+                            "participation": {"mode": "participation_first", "max_unresolved_operations": "unbounded"},
+                            "schedule": {"poll_seconds": 120, "observation_max_age_seconds": 120, "retry_seconds": 10, "jitter_seconds": 0},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "mine": {
+                            "mode": "active",
+                            "participation": {"mode": "strict"},
+                            "schedule": {"poll_seconds": 120, "observation_max_age_seconds": 120, "retry_seconds": 10, "jitter_seconds": 0},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "judge": {
+                            "mode": "active",
+                            "participation": {"mode": "participation_first", "max_unresolved_operations": "unbounded"},
+                            "schedule": {"poll_seconds": 120, "observation_max_age_seconds": 120, "retry_seconds": 10, "jitter_seconds": 0},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                    }
+                },
+                with_origins=False,
+            )
+            # Pause Answer lane so live loop_active stays preserved without spawning stub harness;
+            # Judge (unpaused, participation_first) exercises historical open-receipt tier + missing job streak 2.
+            c19_lane_tok = run_json(cand, ["--config", str(c19_cfg), "lane", "show", "answer"], expect_ok=True)["data"]["desired"]["control_token"]
+            run_json(cand, ["--config", str(c19_cfg), "lane", "pause", "answer", "--expected-control", c19_lane_tok], expect_ok=True)
+            # Seed temporary completed epoch-700 Mine row so bootstrap `--once` never POSTs.
+            con = sqlite3.connect(c19_st / "state.sqlite3")
+            ctrl_gen_19 = con.execute("SELECT generation FROM control WHERE singleton=1").fetchone()[0]
+            t19_boot = int(time.time())
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (199, 'mine', '700:bootstrap', ?, 'final', '{}', ?, ?, ?, 1)""",
+                ("0" * 61 + "199", t19_boot - 20, t19_boot - 20, ctrl_gen_19),
+            )
+            con.commit()
+            con.close()
+            with c_lock:
+                c_state["mode_a"] = "ok"
+                c_state["challenge_epoch"] = 700
+                c_state["challenge_answered"] = True
+            run_json(cand, ["--config", str(c19_cfg), "run", "--once"], expect_ok=True)
+            t19 = int(time.time())
+            open_tx19 = "0" * 61 + "101"
+            with c_lock:
+                c_state["open_receipt_txid"] = open_tx19
+                c_state["missing_job_id"] = "job-hist-missing-2"
+            con = sqlite3.connect(c19_st / "state.sqlite3")
+            con.execute("DELETE FROM operations WHERE id=199")
+            auth_ep_19 = con.execute("SELECT authority_epoch FROM runtime_authority WHERE singleton=1").fetchone()[0]
+            db_id_19 = con.execute("SELECT database_id FROM authority WHERE singleton=1").fetchone()[0]
+            # Op 101: historical confirmed judge receipt (absent from fresh empty inventory) with authentic open receipt.
+            # Op 102: historical judge missing job with consecutive_404 = 2.
+            # Op 103: current strict mine blocker (epoch 700 queued).
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+                   VALUES (101, 'judge', 'tx-j-101-hist', NULL, ?, 'confirmed', '{}', 0, ?, ?, ?, 1, 1),
+                          (102, 'judge', 'tx-j-102-miss', 'job-hist-missing-2', NULL, 'queued', '{}', ?, ?, ?, ?, 1, 1),
+                          (103, 'mine',  '700:strict-cur', 'job-cur-strict-700', NULL, 'queued', '{}', ?, ?, ?, ?, 1, 1)""",
+                (
+                    open_tx19, t19 - 1000, t19 - 1000, ctrl_gen_19,
+                    t19 + 3600, t19 - 900, t19 - 900, ctrl_gen_19,
+                    t19 + 3600, t19 - 20, t19 - 20, ctrl_gen_19,
+                ),
+            )
+            con.execute(
+                """INSERT INTO operation_evidence (operation_id, policy, evidence, observed_at, safety_observed_at, resolution)
+                   VALUES (102, ?, '{}', ?, ?, 'unknown')""",
+                (
+                    json.dumps({
+                        "reconciliation": {
+                            "binding_revision": 1,
+                            "bound_since": t19 - 900,
+                            "first_observed_at": t19 - 900,
+                            "consecutive_404": 2,
+                            "last_result_at": t19 - 60,
+                            "last_status": 404,
+                            "observer_authority_epoch": auth_ep_19,
+                            "active_request_sequence": None,
+                        }
+                    }),
+                    t19 - 60,
+                    t19 - 60,
+                ),
+            )
+            con.execute(
+                """INSERT OR REPLACE INTO read_state
+                   (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight,
+                    started_at, finished_at, last_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+                   VALUES ('judge', 'receipt', '101:1', 101, 1, 0, 0, 0, ?, ?, ?, 200, 0, 0, 0),
+                          ('judge', 'job',     '102:1', 102, 1, 0, 0, 0, ?, ?, NULL, 404, ?, 0, 0),
+                          ('mine',  'job',     '103:1', 103, 1, 0, 0, 0, ?, ?, ?, 200, ?, 0, 0)""",
+                (
+                    t19 - 200, t19 - 200, t19 - 200,
+                    t19 - 60, t19 - 60, t19 + 3600,
+                    t19 - 10, t19 - 10, t19 - 10, t19 + 3600,
+                ),
+            )
+            con.execute("UPDATE schedule SET next_at=? WHERE kind IN ('answer','mine','judge')", (t19 + 3600,))
+            con.commit()
+            con.close()
+
+            # Candidate live run observes authentic open receipt for Op 101 without resetting updated_at or mutating siblings.
+            with c_lock:
+                r19_before = c_state["receipt_hits"]
+            c19_proc = subprocess.Popen(
+                [cand, "--config", str(c19_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            def c19_receipt_committed():
+                with c_lock:
+                    if c_state["receipt_hits"] <= r19_before:
+                        return False
+                c_tmp = sqlite3.connect(c19_st / "state.sqlite3")
+                row = c_tmp.execute(
+                    "SELECT failures, last_success_at FROM read_state WHERE operation_id=101"
+                ).fetchone()
+                c_tmp.close()
+                return row is not None and row[0] == 0 and (row[1] or 0) >= t19
+            try:
+                wait_until(c19_receipt_committed, 10.0, c19_proc, "case 19 candidate receipt poll committed")
+            finally:
+                stop_clean(c19_proc, "case 19 candidate")
+
+            con = sqlite3.connect(c19_st / "state.sqlite3")
+            op101_after_c = con.execute("SELECT state, updated_at FROM operations WHERE id=101").fetchone()
+            op102_after_c = con.execute("SELECT state, job_id FROM operations WHERE id=102").fetchone()
+            op103_after_c = con.execute("SELECT state, job_id FROM operations WHERE id=103").fetchone()
+            # Seed an in-flight AnswerLoop `loop_active` row right before rollback to verify read-only
+            # inspection + clean writer-takeover recovery on Prior (`v0.6.0`).
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (104, 'answer', '700:loop-700', NULL, NULL, 'loop_active', '{}', ?, ?, ?, 1)""",
+                (t19 - 15, t19 - 15, ctrl_gen_19),
+            )
+            con.execute(
+                """INSERT INTO answerloop_run
+                   (operation_id, database_id, work_key, epoch, producer_revision, plan_json, plan_digest,
+                    rubric_digest, run_deadline_at, status, created_at, updated_at)
+                   VALUES (104, ?, '700:loop-700', 700, 'prod-rev-19', '{}', 'plan-d-19', 'rubric-d-19', ?, 'active', ?, ?)""",
+                (db_id_19, t19 + 3600, t19 - 15, t19 - 15),
+            )
+            con.execute("UPDATE operations SET next_at=0 WHERE id=101")
+            con.execute("UPDATE read_state SET local_next_at=0 WHERE operation_id=101")
+            con.execute("DELETE FROM schedule WHERE kind LIKE 'reconciliation:%'")
+            con.commit()
+            con.close()
+            check(op101_after_c == ("confirmed", t19 - 1000), f"case 19 candidate mutated op 101 updated_at/state: {op101_after_c}")
+            check(op102_after_c == ("queued", "job-hist-missing-2"), f"case 19 candidate mutated op 102: {op102_after_c}")
+            check(op103_after_c == ("queued", "job-cur-strict-700"), f"case 19 candidate mutated op 103: {op103_after_c}")
+
+            # Roll back to Prior: read-only commands keep live loop_active intact; writer takeover reconciles op 101
+            # on original deadline and cleanly recovers interrupted loop_active without mutating op 102/103.
+            for p_cmd in (
+                ["--config", str(c19_cfg), "status"],
+                ["--config", str(c19_cfg), "reads"],
+                ["--config", str(c19_cfg), "recover", "triage"],
+            ):
+                run_json(prior, p_cmd, expect_ok=True)
+            run_json(prior, ["--config", str(c19_cfg), "health", "--min-free-mib", "0"], expect_ok=None)
+            con = sqlite3.connect(c19_st / "state.sqlite3")
+            ro104 = con.execute("SELECT state FROM operations WHERE id=104").fetchone()
+            ro_al104 = con.execute("SELECT status FROM answerloop_run WHERE operation_id=104").fetchone()
+            con.close()
+            check(ro104 == ("loop_active",) and ro_al104 == ("active",), f"case 19 prior read-only CLI mutated loop_active: {ro104} {ro_al104}")
+
+            with c_lock:
+                r19_before_prior = c_state["receipt_hits"]
+            run_json(prior, ["--config", str(c19_cfg), "run", "--once"], expect_ok=True)
+            with c_lock:
+                r19_after_prior = c_state["receipt_hits"]
+            check(r19_after_prior > r19_before_prior, f"case 19 prior did not reconcile op 101 on original deadline ({r19_before_prior}->{r19_after_prior})")
+            con = sqlite3.connect(c19_st / "state.sqlite3")
+            op102_after_p = con.execute("SELECT state, job_id FROM operations WHERE id=102").fetchone()
+            op103_after_p = con.execute("SELECT state, job_id FROM operations WHERE id=103").fetchone()
+            op104_after_p = con.execute("SELECT state FROM operations WHERE id=104").fetchone()
+            al104_after_p = con.execute("SELECT status, stop_reason FROM answerloop_run WHERE operation_id=104").fetchone()
+            con.execute("UPDATE operations SET next_at=0 WHERE id=101")
+            con.execute("UPDATE read_state SET local_next_at=0 WHERE operation_id=101")
+            con.execute("DELETE FROM schedule WHERE kind LIKE 'reconciliation:%'")
+            con.commit()
+            con.close()
+            check(op102_after_p == ("queued", "job-hist-missing-2"), f"case 19 prior mutated op 102: {op102_after_p}")
+            check(op103_after_p == ("queued", "job-cur-strict-700"), f"case 19 prior mutated op 103: {op103_after_p}")
+            check(
+                op104_after_p == ("prelaunch_failed",) and al104_after_p == ("aborted_error", "interrupted_recovery"),
+                f"case 19 prior failed clean interrupted loop_active recovery: {op104_after_p} {al104_after_p}",
+            )
+
+            # Roll forward to Candidate: returns with empty runtime history cache (re-reads op 101 on original schedule).
+            with c_lock:
+                r19_before_rf = c_state["receipt_hits"]
+            run_json(cand, ["--config", str(c19_cfg), "run", "--once"], expect_ok=True)
+            with c_lock:
+                r19_after_rf = c_state["receipt_hits"]
+                check(c_state["post_hits"] == 0, f"case 19 unexpected POST replay: {c_state['post_hits']}")
+            check(r19_after_rf > r19_before_rf, f"case 19 candidate roll-forward did not start with empty history cache ({r19_before_rf}->{r19_after_rf})")
+            print(
+                f"PASS [19/20]: bidirectional {c_lbl}<->{p_lbl} historical open-receipt tier, missing-job streak 2, "
+                f"strict blocker & live loop_active preservation (0 replays, empty candidate history cache on roll-forward)"
+            )
+
+            # ------------------------------------------------------------------
+            # Case 20: Crash/pressure rollback (20a paired quiet grant poll>age + SIGKILL before wake,
+            # 20b header restriction + in-flight probe SIGKILL recovery, 20c v0.6.0 raw-text
+            # runtime_policy_digest fail-closed check on out-of-band sibling change).
+            # ------------------------------------------------------------------
+            c20_dir, c20_cfg, c20_st = init_c_fixture(
+                "c20-crash",
+                f"c20{run_tag[:8]}",
+                {
+                    "capabilities": {
+                        "answer": {
+                            "mode": "active",
+                            "schedule": {"poll_seconds": 210, "observation_max_age_seconds": 120, "jitter_seconds": 0},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "mine": {
+                            "mode": "active",
+                            "schedule": {"poll_seconds": 210, "observation_max_age_seconds": 120, "jitter_seconds": 0, "each_epoch": True},
+                            "timeouts": {"read_http_seconds": 5},
+                        },
+                        "judge": {"mode": "off"},
+                    }
+                },
+                with_origins=False,
+            )
+            # Seed epoch-700 completed Mine row before bootstrap `--once` so Mine never POSTs.
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            ctrl_gen_20 = con.execute("SELECT generation FROM control WHERE singleton=1").fetchone()[0]
+            t20_boot = int(time.time())
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (2002, 'mine', '700:bootstrap', ?, 'final', '{}', ?, ?, ?, 1)""",
+                ("0" * 60 + "2002", t20_boot - 15, t20_boot - 15, ctrl_gen_20),
+            )
+            con.commit()
+            con.close()
+            with c_lock:
+                c_state["mode_a"] = "ok"
+                c_state["challenge_epoch"] = 700
+                c_state["challenge_answered"] = True
+            run_json(cand, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            fp_20 = con.execute("SELECT fingerprint FROM lane_observations WHERE lane='answer'").fetchone()[0]
+            t20 = int(time.time())
+            con.execute("UPDATE operations SET work_key=? WHERE id=2002", (f"700:{fp_20}",))
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (2001, 'answer', ?, ?, 'final', '{}', ?, ?, ?, 1)""",
+                (f"700:{fp_20}", "0" * 60 + "2001", t20 - 15, t20 - 15, ctrl_gen_20),
+            )
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
+            con.execute("UPDATE read_state SET local_next_at=0 WHERE purpose='discovery'")
+            con.commit()
+            con.close()
+
+            # 20a: Start live candidate -> wait for paired quiet grant (wake_at > evidence_until) -> SIGKILL before wake.
+            c20_proc = subprocess.Popen(
+                [cand, "--config", str(c20_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                def c20_paired_grant():
+                    try:
+                        c_con = sqlite3.connect(c20_st / "state.sqlite3")
+                        row = c_con.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                        c_con.close()
+                    except sqlite3.Error:
+                        return None
+                    if not row or not row[0]:
+                        return None
+                    rs = (json.loads(row[0]) or {}).get("read_schedule") or {}
+                    lanes = {l["lane"]: l for l in rs.get("lanes", []) if isinstance(l, dict) and "lane" in l}
+                    ans = lanes.get("answer")
+                    mine = lanes.get("mine")
+                    if (
+                        ans and mine
+                        and ans.get("paired") is True and mine.get("paired") is True
+                        and ans.get("wake_at") is not None
+                        and ans["wake_at"] == mine.get("wake_at")
+                        and ans["wake_at"] > ans.get("evidence_until", 0)
+                    ):
+                        return ans
+                    return None
+
+                grant20 = wait_until(c20_paired_grant, 15.0, c20_proc, "case 20a paired quiet grant")
+            finally:
+                # Crash abruptly via SIGKILL before wake_at!
+                if c20_proc.poll() is None:
+                    c20_proc.kill()
+                    c20_proc.wait(timeout=5)
+
+            # Simulate expired evidence after crash before wake_at: neither binary grants stale scheduled_idle exemption.
+            t20_crash = int(time.time())
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            con.execute("UPDATE runtime_state SET observed_at=? WHERE singleton=1", (t20_crash - 200,))
+            con.execute("UPDATE lane_observations SET observed_at=?", (t20_crash - 200,))
+            durable_sched_before = con.execute("SELECT kind, next_at FROM schedule WHERE kind IN ('answer','mine') ORDER BY kind").fetchall()
+            con.commit()
+            con.close()
+            check(len(durable_sched_before) == 2 and all(r[1] > 0 for r in durable_sched_before), f"case 20a missing durable schedule: {durable_sched_before}")
+            c20_hl_c = run_json(cand, ["--config", str(c20_cfg), "health", "--min-free-mib", "0"], expect_ok=None)["data"]
+            c20_hl_p = run_json(prior, ["--config", str(c20_cfg), "health", "--min-free-mib", "0"], expect_ok=None)["data"]
+            check(
+                "scheduled_idle" not in c20_hl_c["components"]["answer"].get("reasons", [])
+                and c20_hl_c["work"]["answer"].get("observation_schedule") is None
+                and c20_hl_c["healthy"] is False,
+                f"case 20a candidate granted stale scheduled_idle after crash: {c20_hl_c['components']['answer']} {c20_hl_c['work']['answer'].get('observation_schedule')}",
+            )
+            check(c20_hl_p["healthy"] is False, f"case 20a prior reported healthy on crashed stale state: {c20_hl_p}")
+
+            # When legally due, both prior and candidate re-read cleanly with zero replay.
+            for bin_path, lbl in ((prior, "prior"), (cand, "cand")):
+                con = sqlite3.connect(c20_st / "state.sqlite3")
+                con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
+                con.execute("UPDATE read_state SET local_next_at=0 WHERE purpose='discovery'")
+                con.commit()
+                con.close()
+                with c_lock:
+                    ch_b = c_state["challenge_hits_a"]
+                run_json(bin_path, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+                with c_lock:
+                    check(c_state["challenge_hits_a"] > ch_b, f"case 20a {lbl} did not re-read when legally due")
+
+            # 20b: Header restriction ingestion + mid-flight probe SIGKILL recovery (no leaked ownership/cooldown).
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
+            con.execute("UPDATE read_state SET local_next_at=0 WHERE purpose='discovery'")
+            con.commit()
+            con.close()
+            with c_lock:
+                c_state["mode_a"] = "rate_limit_429"
+            run_json(cand, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            r20_rows = con.execute("SELECT not_before FROM request_restrictions").fetchall()
+            con.close()
+            check(r20_rows and max(r[0] for r in r20_rows) > int(time.time()) + 50, f"case 20b header 429 restriction not persisted: {r20_rows}")
+            with c_lock:
+                c_state["mode_a"] = "ok"
+                ch_b_rest = c_state["challenge_hits_a"]
+            run_json(prior, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+            with c_lock:
+                check(c_state["challenge_hits_a"] == ch_b_rest, "case 20b prior bypassed candidate-ingested 429 restriction")
+
+            # Clear restriction and SIGKILL candidate mid-flight while /challenge is held by barrier.
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            con.execute("DELETE FROM request_restrictions")
+            con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
+            con.execute("UPDATE read_state SET local_next_at=0, failures=0, last_failure_at=NULL WHERE purpose='discovery'")
+            con.commit()
+            con.close()
+            c_state["hold_entered"].clear()
+            c_state["hold_release"].clear()
+            with c_lock:
+                c_state["hold_challenge"] = True
+            c20_probe_proc = subprocess.Popen(
+                [cand, "--config", str(c20_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                check(c_state["hold_entered"].wait(timeout=10.0), "case 20b candidate did not enter held /challenge flight")
+            finally:
+                if c20_probe_proc.poll() is None:
+                    c20_probe_proc.kill()
+                    c20_probe_proc.wait(timeout=5)
+                with c_lock:
+                    c_state["hold_challenge"] = False
+                c_state["hold_release"].set()
+
+            # Both binaries recover cleanly with zero leaked locks or permanent cooldown.
+            for bin_path, lbl in ((prior, "prior"), (cand, "cand")):
+                con = sqlite3.connect(c20_st / "state.sqlite3")
+                con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
+                con.execute("UPDATE read_state SET local_next_at=0, failures=0, last_failure_at=NULL WHERE purpose='discovery'")
+                con.commit()
+                con.close()
+                with c_lock:
+                    ch_b = c_state["challenge_hits_a"]
+                run_json(bin_path, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+                with c_lock:
+                    check(c_state["challenge_hits_a"] > ch_b, f"case 20b {lbl} failed to recover after mid-flight SIGKILL")
+
+            # 20c: Confirm v0.6.0 raw-text runtime_policy_digest fails closed safely if out-of-band siblings change.
+            t20c = int(time.time())
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            con.execute(
+                """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, created_at, updated_at, generation, revision)
+                   VALUES (2099, 'mine', '500:unbound-hist', NULL, NULL, 'unknown', '{"solver": {"epoch": 500, "kind": "mine"}}', ?, ?, ?, 1)""",
+                (t20c - 86400, t20c - 86400, ctrl_gen_20),
+            )
+            pol20_row = con.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+            check(pol20_row is not None and pol20_row[0], "case 20c missing runtime_policy row")
+            pol20_obj = json.loads(pol20_row[0])
+            pol20_obj["read_schedule"] = {"schema": 1, "sampled_at": t20c - 5, "lanes": []}
+            con.execute("UPDATE runtime_policy SET policy=? WHERE singleton=1", (json.dumps(pol20_obj),))
+            con.commit()
+            con.close()
+            dry20 = run_json(
+                prior,
+                ["--config", str(c20_cfg), "recover", "ack", "--bucket", "historical_unbound_unacknowledged", "--dry-run"],
+                expect_ok=True,
+            )["data"]
+            check(dry20.get("selected_count", 0) >= 1, f"case 20c dry-run did not select historical unbound op: {dry20}")
+
+            # Hold exclusive flock on c20_dir so prior completes preselect (capturing raw runtime_policy_digest),
+            # then blocks on DirectoryLock while we mutate ONLY the out-of-band `read_schedule` sibling.
+            dir_fd = os.open(str(c20_dir), os.O_RDONLY)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                p20c = subprocess.Popen(
+                    [prior, "--json", "--config", str(c20_cfg), "recover", "ack", "--bucket", "historical_unbound_unacknowledged"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                time.sleep(0.8)
+                con = sqlite3.connect(c20_st / "state.sqlite3")
+                pol20_obj["read_schedule"] = {"schema": 1, "sampled_at": t20c, "lanes": []}
+                con.execute("UPDATE runtime_policy SET policy=? WHERE singleton=1", (json.dumps(pol20_obj),))
+                con.commit()
+                con.close()
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                os.close(dir_fd)
+
+            out20c, err20c = p20c.communicate(timeout=15)
+            env20c = json.loads((out20c.strip() or err20c.strip()))
+            check(
+                p20c.returncode != 0 and env20c.get("ok") is False,
+                f"case 20c prior recover ack did NOT fail closed on out-of-band runtime_policy sibling change: rc={p20c.returncode} env={env20c}",
+            )
+            con = sqlite3.connect(c20_st / "state.sqlite3")
+            ev20_after_fail = con.execute("SELECT policy FROM operation_evidence WHERE operation_id=2099").fetchone()
+            con.close()
+            check(
+                ev20_after_fail is None or (ev20_after_fail[0] is None) or ("operator_acknowledged_at" not in ev20_after_fail[0]),
+                f"case 20c failed-closed recover ack mutated op 2099: {ev20_after_fail}",
+            )
+
+            # Clean retry with no concurrent sibling change succeeds.
+            ack20_ok = run_json(
+                prior,
+                ["--config", str(c20_cfg), "recover", "ack", "--bucket", "historical_unbound_unacknowledged"],
+                expect_ok=True,
+            )["data"]
+            check(ack20_ok.get("applied", 0) >= 1, f"case 20c clean retry did not apply ack: {ack20_ok}")
+            with c_lock:
+                check(c_state["post_hits"] == 0, f"case 20 unexpected POST replay: {c_state['post_hits']}")
+            print(
+                f"PASS [20/20]: bidirectional {c_lbl}<->{p_lbl} crash/pressure rollback "
+                f"(paired quiet grant SIGKILL before wake, 429 restriction + mid-flight SIGKILL recovery, {p_lbl} raw-text runtime_policy_digest fail-closed verified)"
+            )
+        finally:
+            c_srv_a.shutdown()
+            c_srv_b.shutdown()
 
 
 if __name__ == "__main__":
