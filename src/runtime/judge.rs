@@ -93,7 +93,7 @@ impl Inventory {
         Ok(self.source(index))
     }
 
-    fn atomic_complete_snapshot(&self, services: &GradeServices<'_>) -> Result<bool> {
+    fn atomic_complete_snapshot(&self, host: &super::host::HostContext) -> Result<bool> {
         if !self.complete
             || !self.usable
             || self.pages != 1
@@ -105,7 +105,7 @@ impl Inventory {
         let mut has_source = false;
         for source in self.sources.iter().flatten() {
             has_source = true;
-            if !services.observation_current(&source.observation)? {
+            if !host.scoped_observation_current(LaneId::Judge, &source.observation)? {
                 return Ok(false);
             }
         }
@@ -187,36 +187,103 @@ impl JudgeLane {
         })
     }
     pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+        use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget, judge};
         if self.read.is_some()
             || host.discovery_backed_off(LaneId::Judge)?
             || !host.active(LaneId::Judge)?
         {
             return Ok(false);
         }
-        if let Some(inv) = self
-            .inventory
-            .as_ref()
-            .filter(|inv| inv.target.is_some() && inv.more)
-        {
-            for source in inv.sources.iter().flatten() {
-                if host.scoped_observation_current(LaneId::Judge, &source.observation)? {
-                    return Ok(true);
+        let mut targeted_handled = false;
+        if let Some(pending) = self.model.pending_work() {
+            let excluded = host.config().capabilities.judge.mode == Mode::Off
+                || pending
+                    .task
+                    .request()
+                    .assignment
+                    .as_deref()
+                    .is_some_and(|id| host.config().judging_assignment_excluded(id));
+            if excluded {
+                targeted_handled = true;
+            } else if self.selected.is_none() {
+                let key = pending.key;
+                let (matched, page, current, more) = match self.inventory.as_ref() {
+                    Some(inv)
+                        if matches!(
+                            inv.target.as_ref(),
+                            Some(Target::Pending(existing, _)) if existing == &key
+                        ) =>
+                    {
+                        let target = inv.target.as_ref().expect("matching pending target");
+                        let (page, current) = Self::classify_target_page_with(inv, target, host)?;
+                        (true, page, current, inv.more)
+                    }
+                    _ => (false, Page::None, false, false),
+                };
+                let due = host.can_fresh(
+                    LaneId::Judge,
+                    key.operation.operation_id,
+                    super::host::FreshTarget::Pending,
+                );
+                match judge(KTarget::Pending, page, current, due) {
+                    JudgeAction::Refresh => return Ok(true),
+                    JudgeAction::Pace => {
+                        if matched && more && current {
+                            return Ok(true);
+                        }
+                        targeted_handled = true;
+                    }
+                    JudgeAction::Consume | JudgeAction::ConfirmAbsent => {
+                        targeted_handled = true;
+                    }
+                    JudgeAction::Idle => {}
                 }
             }
         }
-        if self.selected.is_none()
-            && let Some(pending) = self.model.pending_work()
-            && host.can_fresh(
-                LaneId::Judge,
-                pending.key.operation.operation_id,
-                super::host::FreshTarget::Pending,
-            )
+        if !targeted_handled
+            && self.ready.is_none()
+            && let Some(op) = host.current_preparation_peek(LaneId::Judge)?
         {
-            return Ok(true);
+            let (matched, page, current, more) = match self.inventory.as_ref() {
+                Some(inv)
+                    if matches!(
+                        inv.target.as_ref(),
+                        Some(Target::Prepared(existing)) if existing.id == op.id
+                    ) =>
+                {
+                    let target = inv.target.as_ref().expect("matching prepared target");
+                    let (page, current) = Self::classify_target_page_with(inv, target, host)?;
+                    (true, page, current, inv.more)
+                }
+                _ => (false, Page::None, false, false),
+            };
+            let due = op.next_at <= host.deadline_now()
+                && host.can_fresh(LaneId::Judge, op.id, super::host::FreshTarget::Prepared);
+            match judge(KTarget::Prepared, page, current, due) {
+                JudgeAction::Refresh => return Ok(true),
+                JudgeAction::Pace => {
+                    if matched && more && current {
+                        return Ok(true);
+                    }
+                    targeted_handled = true;
+                }
+                JudgeAction::Consume | JudgeAction::ConfirmAbsent => {
+                    targeted_handled = true;
+                }
+                JudgeAction::Idle => {}
+            }
         }
-        Ok(self.ready.is_none()
-            && self.selected.is_none()
-            && host.prepared_target_ready(LaneId::Judge)?)
+        if !targeted_handled
+            && host.config().capabilities.judge.mode != Mode::Off
+            && let Some(inv) = self.inventory.as_ref()
+            && let Some(target) = inv.target.as_ref()
+        {
+            let (page, current) = Self::classify_target_page_with(inv, target, host)?;
+            if inv.more && current && page == Page::Partial {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub(super) fn ordinary_inventory_flight_launch_order(&self) -> Option<u64> {
         self.read.as_ref().and_then(|r| {
@@ -526,7 +593,7 @@ impl JudgeLane {
                     services.record_ordinary_discovery_applied()?;
                     let inventory_atomic_empty = match self.inventory.as_ref() {
                         Some(inv) if !inv.more && inv.ids.is_empty() => {
-                            inv.atomic_complete_snapshot(services)?
+                            inv.atomic_complete_snapshot(services.host())?
                         }
                         _ => false,
                     };
@@ -593,9 +660,12 @@ impl JudgeLane {
         }
         Ok(())
     }
-    fn inventory_any_current(inventory: &Inventory, services: &GradeServices<'_>) -> Result<bool> {
+    fn inventory_any_current_with(
+        inventory: &Inventory,
+        host: &super::host::HostContext,
+    ) -> Result<bool> {
         for source in inventory.sources.iter().flatten() {
-            if services.observation_current(&source.observation)? {
+            if host.scoped_observation_current(LaneId::Judge, &source.observation)? {
                 return Ok(true);
             }
         }
@@ -604,25 +674,26 @@ impl JudgeLane {
 
     fn inventory_current(&self, services: &GradeServices<'_>) -> Result<bool> {
         if let Some(inventory) = &self.inventory {
-            return Self::inventory_any_current(inventory, services);
+            return Self::inventory_any_current_with(inventory, services.host());
         }
         Ok(false)
     }
 
-    fn classify_target_page(
+    fn classify_target_page_with(
         inventory: &Inventory,
         target: &Target,
-        services: &GradeServices<'_>,
+        host: &super::host::HostContext,
     ) -> Result<(crate::decision::reconciliation::Page, bool)> {
         use crate::decision::reconciliation::Page;
         if !inventory.usable {
             return Ok((
                 Page::Invalid,
-                Self::inventory_any_current(inventory, services)?,
+                Self::inventory_any_current_with(inventory, host)?,
             ));
         }
         if let Some(index) = inventory.ids.iter().position(|id| id == target.id()) {
-            let current = services.observation_current(&inventory.source(index).observation)?;
+            let current = host
+                .scoped_observation_current(LaneId::Judge, &inventory.source(index).observation)?;
             if inventory.skipped_ungradable.contains(target.id()) {
                 return Ok((Page::Invalid, current));
             }
@@ -631,17 +702,25 @@ impl JudgeLane {
         if inventory.more {
             return Ok((
                 Page::Partial,
-                Self::inventory_any_current(inventory, services)?,
+                Self::inventory_any_current_with(inventory, host)?,
             ));
         }
-        if inventory.atomic_complete_snapshot(services)? {
+        if inventory.atomic_complete_snapshot(host)? {
             Ok((Page::CompleteAbsent, true))
         } else {
             Ok((
                 Page::Partial,
-                Self::inventory_any_current(inventory, services)?,
+                Self::inventory_any_current_with(inventory, host)?,
             ))
         }
+    }
+
+    fn classify_target_page(
+        inventory: &Inventory,
+        target: &Target,
+        services: &GradeServices<'_>,
+    ) -> Result<(crate::decision::reconciliation::Page, bool)> {
+        Self::classify_target_page_with(inventory, target, services.host())
     }
 
     fn continue_inventory_page(&mut self, services: &mut GradeServices<'_>) -> Result<bool> {
@@ -681,9 +760,7 @@ impl JudgeLane {
         };
         let targeted = target.is_some();
         if let Some(flight) = services.begin_discovery(Some(offset), targeted)? {
-            if target.is_none() {
-                services.discovered()?;
-            }
+            let ordinary = target.is_none();
             self.inventory = None;
             self.selected = None;
             self.read = Some(JudgeRead {
@@ -692,6 +769,9 @@ impl JudgeLane {
                 target,
                 targeted,
             });
+            if ordinary {
+                services.discovered()?;
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -1079,7 +1159,7 @@ impl JudgeLane {
                 .as_ref()
                 .context("inventory source missing")?,
         };
-        let complete = inventory.atomic_complete_snapshot(services)?;
+        let complete = inventory.atomic_complete_snapshot(services.host())?;
         let mut valid_until = source.observation.admit_before_unix;
         let mut observed_at = if candidate.is_none() {
             source.started_at.min(source.completed_at)

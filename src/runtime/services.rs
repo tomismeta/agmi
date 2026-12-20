@@ -310,6 +310,9 @@ impl AnswerServices<'_> {
     }
 }
 impl GradeServices<'_> {
+    pub(super) fn host(&self) -> &HostContext {
+        self.host
+    }
     pub(super) fn discovered(&mut self) -> Result<()> {
         self.host.discovered(LaneId::Judge)
     }

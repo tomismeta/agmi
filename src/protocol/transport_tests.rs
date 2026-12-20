@@ -2330,9 +2330,11 @@ mod authority_tests {
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.flush().await;
             drop(sock);
-            if let Ok((mut s2, _)) = listener.accept().await {
-                let _ = tokio::io::AsyncReadExt::read(&mut s2, &mut req).await;
-                drop(s2);
+            for _ in 0..2 {
+                if let Ok((mut s2, _)) = listener.accept().await {
+                    let _ = tokio::io::AsyncReadExt::read(&mut s2, &mut req).await;
+                    drop(s2);
+                }
             }
         });
 
@@ -2366,6 +2368,8 @@ mod authority_tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let gen_before_eof = proto.pressure_generation();
+        let aimd_before_eof = proto.effective_aimd_limit();
 
         let l1 = proto.reserve_read_lease(Endpoint::Job).unwrap();
         let err = proto
@@ -2386,6 +2390,22 @@ mod authority_tests {
             0,
             "F-08: stale/EOF pre-response socket failure must stay neutral"
         );
+        assert_eq!(
+            proto.pressure_generation(),
+            gen_before_eof,
+            "L-03: neutral pre-response socket EOF must not bump pressure or Suspect strike"
+        );
+        assert_eq!(
+            proto.effective_aimd_limit(),
+            aimd_before_eof,
+            "L-03: neutral pre-response socket EOF must preserve AIMD limit"
+        );
+        let l2 = proto.reserve_read_lease(Endpoint::Job);
+        assert!(
+            l2.is_some(),
+            "L-03: subsequent lease acquisition must remain immediately eligible after neutral EOF"
+        );
+        drop(l2);
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -8,6 +8,7 @@ import os
 import pwd
 import re
 import secrets
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -4783,24 +4784,28 @@ def _run_cases_17_20(
                     c_state["hold_challenge"] = False
                 c_state["hold_release"].set()
 
-            # First recover candidate directly after SIGKILL with ZERO SQLite tampering (same config,
-            # no lock or backoff edits) to prove durable backoff has already elapsed and no in-flight
-            # lock leaked; then expire only the ordinary schedule (preserving read_state) so prior
-            # also recovers cleanly before restoring the baseline config.
+            # Preserve an exact copy of the crash-produced state directory right after SIGKILL,
+            # run prior (v0.6.0) FIRST on the untouched canonical state_dir (zero SQLite or config
+            # edits), then restore the exact crash image at the canonical path and run candidate.
+            c20_st_crash_img = c20_dir / "state_crash_img"
+            shutil.copytree(c20_st, c20_st_crash_img)
             try:
-                for idx_rec, (bin_path, lbl) in enumerate(((cand, "cand"), (prior, "prior"))):
-                    if idx_rec > 0:
-                        con = sqlite3.connect(c20_st / "state.sqlite3")
-                        con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
-                        con.commit()
-                        con.close()
-                    with c_lock:
-                        ch_b = c_state["challenge_hits_a"]
-                    run_json(bin_path, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
-                    with c_lock:
-                        check(c_state["challenge_hits_a"] > ch_b, f"case 20b {lbl} failed to recover after mid-flight SIGKILL")
+                with c_lock:
+                    ch_b = c_state["challenge_hits_a"]
+                run_json(prior, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+                with c_lock:
+                    check(c_state["challenge_hits_a"] > ch_b, "case 20b prior failed to recover directly from untampered SIGKILL crash image")
+                shutil.rmtree(c20_st)
+                shutil.copytree(c20_st_crash_img, c20_st)
+                os.chmod(c20_st, 0o700)
+                with c_lock:
+                    ch_b = c_state["challenge_hits_a"]
+                run_json(cand, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+                with c_lock:
+                    check(c_state["challenge_hits_a"] > ch_b, "case 20b cand failed to recover directly from untampered SIGKILL crash image")
             finally:
                 c20_cfg.write_text(c20_raw_cfg)
+                shutil.rmtree(c20_st_crash_img, ignore_errors=True)
 
             # 20c: Confirm v0.6.0 raw-text runtime_policy_digest fails closed safely if out-of-band siblings change.
             t20c = int(time.time())

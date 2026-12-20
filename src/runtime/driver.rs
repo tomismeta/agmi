@@ -119,9 +119,10 @@ impl HostContext {
         Ok(!self.stopping() && self.can_persist_completed(kind)?)
     }
 
-    pub(in crate::runtime) fn heartbeat(&self) -> Result<()> {
+    pub(in crate::runtime) fn heartbeat(&mut self) -> Result<()> {
         if self.controller {
-            self.store.heartbeat()?;
+            self.store
+                .heartbeat_within_pass(&mut self.reconciliation_pass)?;
         }
         Ok(())
     }
@@ -570,6 +571,16 @@ impl HostContext {
             && self
                 .store
                 .operation_config_current(&self.config, &self.store.operation_binding(op)?)?)
+    }
+
+    pub(in crate::runtime) fn current_preparation_peek(
+        &self,
+        kind: LaneId,
+    ) -> Result<Option<Operation>> {
+        let Some(op) = self.store.preparation(kind)? else {
+            return Ok(None);
+        };
+        Ok(self.is_current_preparation(kind, &op)?.then_some(op))
     }
 
     pub(in crate::runtime) fn current_preparation(

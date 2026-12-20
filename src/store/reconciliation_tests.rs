@@ -2354,6 +2354,79 @@ fn decay_pass_external_commit_is_not_blessed_by_cursor_writes() {
 }
 
 #[test]
+fn peek_advance_empty_aborts_cursor_write_when_pass_invalidated_by_external_commit() {
+    let (_dir, config, store, _key, at) = mine_relevance_fixture();
+    let ctrl_gen = store.control().unwrap().generation;
+    aged_missing_provenance(&store, 1, at);
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO schedule(kind,next_at,cursor)
+             VALUES ('reconciliation:answer',?1,0),('reconciliation:fair:answer',?2,0),('reconciliation:missing:answer',?2,0)",
+            rusqlite::params![at - 60, at + 600],
+        )
+        .unwrap();
+    for id in 10..=75_i64 {
+        store
+            .db
+            .execute(
+                "INSERT INTO operations (id,kind,work_key,job_id,txid,state,request,next_at,created_at,updated_at,generation,revision,binding_revision)
+                 VALUES (?1,'answer',?2,NULL,?3,'confirmed','{\"solver\":{\"epoch\":1,\"kind\":\"answer\"}}',?4,?4,?4,?5,1,1)",
+                rusqlite::params![id, format!("1:closed-{id}"), format!("{id:064x}"), at - 10, ctrl_gen],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO read_state (owner,purpose,resource,operation_id,binding_revision,retired,failures,in_flight,started_at,finished_at,status,local_next_at,server_not_before,retained_conservative_floor)
+                 VALUES ('answer','receipt',?1,?2,1,0,0,0,?3,?3,200,?4,0,0)",
+                rusqlite::params![format!("{id}:1"), id, at - 10, at + 3600],
+            )
+            .unwrap();
+    }
+    let mut pass = crate::store::ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_selection_in(&config, LaneId::Mine, at, &mut pass)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pass.database_stamp.is_some());
+    let external = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    external
+        .execute(
+            "UPDATE lane_observations SET challenge=json_set(challenge,'$.ext_bump',1) WHERE lane='mine'",
+            [],
+        )
+        .unwrap();
+    let before_cursor: String = store
+        .db
+        .query_row(
+            "SELECT CAST(cursor AS TEXT) FROM schedule WHERE kind='reconciliation:answer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let offer = store
+        .recovery_head_offer(&config, LaneId::Answer, at, &mut pass, 0, None, None, None)
+        .unwrap();
+    assert!(offer.is_none());
+    assert!(pass.invalidated);
+    let after_cursor: String = store
+        .db
+        .query_row(
+            "SELECT CAST(cursor AS TEXT) FROM schedule WHERE kind='reconciliation:answer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_cursor, before_cursor,
+        "DS-M1: invalidated pass must abort PeekAdvanceEmpty cursor persistence"
+    );
+}
+
+#[test]
 fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin_2xx() {
     let (_dir, _config, store, key, at) = mine_relevance_fixture();
     let since = at - 15 * 86_400;

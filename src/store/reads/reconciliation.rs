@@ -489,6 +489,16 @@ impl Store {
         }
     }
 
+    pub(crate) fn heartbeat_within_pass(&self, pass: &mut ReconciliationPass) -> Result<()> {
+        if pass.database_stamp.is_some() {
+            self.recheck_reconciliation_database(pass)?;
+        }
+        let before = self.db.total_changes();
+        self.heartbeat()?;
+        self.reconciliation_own_writes(pass, before);
+        Ok(())
+    }
+
     fn reconciliation_source_stamp(&self, lane: LaneId) -> Result<String> {
         Ok(self.db.query_row(
             "SELECT json_array(
@@ -1051,11 +1061,21 @@ impl Store {
             && !partial_class
             && cursors.iter().any(|(_, c)| c.is_some())
         {
+            let snapshot_stamp = self.reconciliation_database_stamp()?;
             drop(tx);
             let write_tx =
                 rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+            if self.reconciliation_database_stamp()? != snapshot_stamp {
+                if pass.database_stamp.is_some() {
+                    pass.invalidated = true;
+                }
+                return Ok(candidates);
+            }
             if pass.database_stamp.is_some() {
                 self.recheck_reconciliation_database(pass)?;
+                if pass.invalidated {
+                    return Ok(candidates);
+                }
             }
             self.write_reconciliation_cursors(pass, cursors)?;
             write_tx.commit()?;

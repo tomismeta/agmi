@@ -1105,6 +1105,18 @@ impl Store {
         admission_open: bool,
         lane_revision: Option<&str>,
     ) -> Result<RemoteWorkContext> {
+        self.remote_observation_context_inner(config, kind, at, admission_open, lane_revision, None)
+    }
+
+    fn remote_observation_context_inner(
+        &self,
+        config: &Config,
+        kind: LaneId,
+        at: i64,
+        admission_open: bool,
+        lane_revision: Option<&str>,
+        accounting: Option<&accounting::AccountingReadSnapshot>,
+    ) -> Result<RemoteWorkContext> {
         #[cfg(test)]
         REMOTE_CONTEXT_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         let observation = self.lane_observation(kind)?;
@@ -1191,13 +1203,88 @@ impl Store {
         } else {
             epoch
         };
+        let original = if kind == LaneId::Answer {
+            epoch
+                .map(|epoch| self.uncertain_answer(epoch))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let retry_blocker = if let Some(original) = &original {
+            if let Some(retry_epoch) = original
+                .strict_epoch
+                .filter(|ep| original.key.starts_with(&format!("{ep}:")))
+            {
+                if let Some(reason) =
+                    Self::answer_retry_policy_blocker(&self.db, config, retry_epoch, None)?
+                {
+                    Some((reason, None))
+                } else {
+                    let totals = match accounting {
+                        Some(accounting) => accounting.accounting(
+                            &self.db,
+                            config,
+                            kind,
+                            None,
+                            Some(original.id),
+                        )?,
+                        None => Self::uncertainty_accounting(
+                            &self.db,
+                            config,
+                            kind,
+                            None,
+                            Some(original.id),
+                            false,
+                        )?,
+                    };
+                    self.uncertainty_blocker_with(config, kind, Some(retry_epoch), &totals)?
+                }
+            } else {
+                Some(("account_uncertainty", None))
+            }
+        } else {
+            None
+        };
+        let completion_valid_until = (kind == LaneId::Mine
+            && config.mode(kind) == Mode::Active
+            && !config.capabilities.mine.schedule.each_epoch)
+            .then(|| self.participation_next_at(kind))
+            .transpose()?;
+        let completed_mine = if kind == LaneId::Mine
+            && config.mode(kind) == Mode::Active
+            && (config.capabilities.mine.schedule.each_epoch
+                || completion_valid_until.is_some_and(|deadline| deadline > at))
+            && let Some(epoch) = epoch
+        {
+            self.latest_completed_mine_id_for_epoch(epoch)?
+        } else {
+            None
+        };
+        let scope = RemoteWorkScope {
+            admission_open,
+            epoch,
+            independent: match kind {
+                LaneId::Judge => false,
+                LaneId::Mine => {
+                    !config.capabilities.mine.schedule.each_epoch
+                        && completion_valid_until.is_some_and(|deadline| deadline <= at)
+                }
+                LaneId::Answer => false,
+            },
+            completed: completed_mine.is_some()
+                || (kind == LaneId::Answer
+                    && observation
+                        .as_ref()
+                        .is_some_and(|row| row["answered"] == true)),
+            retry_epoch: original
+                .as_ref()
+                .filter(|_| retry_blocker.is_none())
+                .and_then(|original| original.strict_epoch),
+        };
         Ok(RemoteWorkContext {
             kind,
-            scope: RemoteWorkScope {
-                admission_open,
-                epoch,
-                ..RemoteWorkScope::default()
-            },
+            scope,
             strict_release_blocked: false,
             observation,
             assessment,
@@ -1205,10 +1292,10 @@ impl Store {
             decay_provenance,
             monotone_epoch,
             at,
-            original: None,
-            retry_blocker: None,
-            completion_valid_until: None,
-            completed_mine: None,
+            original,
+            retry_blocker,
+            completion_valid_until,
+            completed_mine,
         })
     }
 
@@ -1236,63 +1323,18 @@ impl Store {
         accounting: &accounting::AccountingReadSnapshot,
         lane_revision: Option<&str>,
     ) -> Result<RemoteWorkContext> {
-        let base =
-            self.remote_observation_context_with_revision(config, kind, at, false, lane_revision)?;
-        let RemoteWorkContext {
-            observation,
-            assessment,
-            fresh,
-            decay_provenance,
-            monotone_epoch,
-            ..
-        } = base;
-        let epoch = observation.as_ref().and_then(|o| o["epoch"].as_u64());
+        let mut context = self.remote_observation_context_inner(
+            config,
+            kind,
+            at,
+            false,
+            lane_revision,
+            Some(accounting),
+        )?;
+        let epoch = context.scope.epoch;
         let lane_admission = self
             .admission_projection_with(config, kind, epoch, None, accounting)?
             .value;
-        let original = if kind == LaneId::Answer {
-            epoch
-                .map(|epoch| self.uncertain_answer(epoch))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        };
-        let retry_blocker = if let Some(original) = &original {
-            if let Some(retry_epoch) = original
-                .strict_epoch
-                .filter(|ep| original.key.starts_with(&format!("{ep}:")))
-            {
-                if let Some(reason) =
-                    Self::answer_retry_policy_blocker(&self.db, config, retry_epoch, None)?
-                {
-                    Some((reason, None))
-                } else {
-                    let totals =
-                        accounting.accounting(&self.db, config, kind, None, Some(original.id))?;
-                    self.uncertainty_blocker_with(config, kind, Some(retry_epoch), &totals)?
-                }
-            } else {
-                Some(("account_uncertainty", None))
-            }
-        } else {
-            None
-        };
-        let completion_valid_until = (kind == LaneId::Mine
-            && config.mode(kind) == Mode::Active
-            && !config.capabilities.mine.schedule.each_epoch)
-            .then(|| self.participation_next_at(kind))
-            .transpose()?;
-        let completed_mine = if kind == LaneId::Mine
-            && config.mode(kind) == Mode::Active
-            && (config.capabilities.mine.schedule.each_epoch
-                || completion_valid_until.is_some_and(|deadline| deadline > at))
-            && let Some(epoch) = epoch
-        {
-            self.latest_completed_mine_id_for_epoch(epoch)?
-        } else {
-            None
-        };
         let structural_admission_open = if lane_admission["allowed"] == true {
             true
         } else if lane_admission["reason"] == "effect_in_flight" {
@@ -1302,44 +1344,10 @@ impl Store {
         } else {
             false
         };
-        let scope = RemoteWorkScope {
-            admission_open: structural_admission_open,
-            epoch,
-            independent: match kind {
-                LaneId::Judge => false,
-                LaneId::Mine => {
-                    !config.capabilities.mine.schedule.each_epoch
-                        && completion_valid_until.is_some_and(|deadline| deadline <= at)
-                }
-                LaneId::Answer => false,
-            },
-            completed: completed_mine.is_some()
-                || (kind == LaneId::Answer
-                    && observation
-                        .as_ref()
-                        .is_some_and(|row| row["answered"] == true)),
-            retry_epoch: original
-                .as_ref()
-                .filter(|_| retry_blocker.is_none())
-                .and_then(|original| original.strict_epoch),
-        };
-        let strict_release_blocked =
+        context.scope.admission_open = structural_admission_open;
+        context.strict_release_blocked =
             self.account_strict_release_blocked_with(config, Some(accounting))?;
-        Ok(RemoteWorkContext {
-            kind,
-            scope,
-            strict_release_blocked,
-            observation,
-            assessment,
-            original,
-            retry_blocker,
-            completion_valid_until,
-            completed_mine,
-            fresh,
-            decay_provenance,
-            monotone_epoch,
-            at,
-        })
+        Ok(context)
     }
 
     fn lane_participation_projection(
