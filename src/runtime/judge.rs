@@ -47,6 +47,7 @@ struct InventorySource {
     observation: Observation,
     started_at: i64,
     completed_at: i64,
+    sequence: u64,
     rows: std::ops::Range<usize>,
 }
 #[derive(Default)]
@@ -189,6 +190,12 @@ impl JudgeLane {
 
     pub(super) fn has_read(&self) -> bool {
         self.read.is_some()
+    }
+    pub(super) fn ordinary_inventory_flight_started_at(&self) -> Option<i64> {
+        self.read.as_ref().and_then(|r| {
+            (matches!(r.kind, JudgeReadKind::Page { .. }) && r.target.is_none())
+                .then_some(r.flight.started_at)
+        })
     }
     pub(super) fn collect(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
         services.collect_reconciliation()?;
@@ -375,6 +382,7 @@ impl JudgeLane {
                         observation,
                         started_at: read.flight.started_at,
                         completed_at: read.flight.completed_at,
+                        sequence: read.flight.sequence,
                         rows: end - added..end,
                     });
                     inventory.pages += 1;
@@ -424,6 +432,7 @@ impl JudgeLane {
                                 observation,
                                 started_at: read.flight.started_at,
                                 completed_at: read.flight.completed_at,
+                                sequence: read.flight.sequence,
                                 rows: 0..rows_len,
                             }),
                             None,
@@ -506,7 +515,26 @@ impl JudgeLane {
                         && self.target_cursor.is_none()
                         && services.inventory_offset()? == 0
                         && inventory_atomic_empty;
-                    services.evaluate_and_apply_judge_idle_extension(atomic_empty)?;
+                    let judge_source = self
+                        .inventory
+                        .as_ref()
+                        .and_then(|inv| inv.sources[0].as_ref())
+                        .map(|src| {
+                            (
+                                src.started_at,
+                                src.completed_at,
+                                src.observation.admit_before_unix,
+                                src.observation.stamp.clone(),
+                            )
+                        });
+                    services.evaluate_and_apply_judge_idle_extension(
+                        atomic_empty,
+                        judge_source
+                            .as_ref()
+                            .map(|(started, completed, valid_until, stamp)| {
+                                (*started, *completed, *valid_until, stamp)
+                            }),
+                    )?;
                 } else if active_target.is_some() && !rows_empty {
                     // Targeted read observing work withdraws any active ordinary idle extension.
                     services.withdraw_ordinary_idle_extension()?;
@@ -1190,6 +1218,15 @@ impl JudgeLane {
             }
         };
         services.evaluate_assignment(id, true)?;
+        let source_completed_at = source.completed_at;
+        let source_sequence = source.sequence;
+        let source_stamp = source.observation.stamp.clone();
+        services.on_validated_assignment_observed(
+            &assignment,
+            source_completed_at,
+            source_sequence,
+            &source_stamp,
+        );
         if let Some(target) = inventory.target.clone() {
             match target {
                 Target::Prepared(op) => {

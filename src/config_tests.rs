@@ -2015,3 +2015,93 @@ dir = "stage-spool"
     );
     assert!(Config::parse_bytes(&bad_cfg_path, stage_toml.as_bytes(), false).is_err());
 }
+
+#[test]
+fn wave6_idle_extension_none_vs_some_opt_out_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+
+    // Raw omitted `idle_extension_seconds = None` allows C6 elective scheduled idle
+    // while keeping the legacy 15s effective idle extension.
+    let default_cfg = Config::parse_bytes(&cfg_path, b"", false).unwrap();
+    assert_eq!(
+        default_cfg
+            .capabilities
+            .answer
+            .schedule
+            .idle_extension_seconds,
+        None
+    );
+    assert_eq!(
+        default_cfg
+            .capabilities
+            .judge
+            .schedule
+            .idle_extension_seconds,
+        None
+    );
+    assert_eq!(
+        default_cfg
+            .capabilities
+            .mine
+            .schedule
+            .idle_extension_seconds,
+        None
+    );
+    for lane in LaneId::ALL {
+        assert!(default_cfg.lane_allows_elective_scheduled_idle(lane));
+        assert_eq!(
+            default_cfg
+                .schedule(lane)
+                .effective_idle_extension_seconds(),
+            15
+        );
+    }
+
+    // Explicit `idle_extension_seconds = 15` opts OUT of C6 elective scheduled idle
+    // while preserving the exact legacy 15s extension; `0` also opts out.
+    let explicit_toml = r#"
+[capabilities.answer.schedule]
+idle_extension_seconds = 15
+
+[capabilities.judge.schedule]
+idle_extension_seconds = 0
+
+[capabilities.mine.schedule]
+idle_extension_seconds = 15
+"#;
+    let opt_out = Config::parse_bytes(&cfg_path, explicit_toml.as_bytes(), false).unwrap();
+    assert_eq!(
+        opt_out.capabilities.answer.schedule.idle_extension_seconds,
+        Some(15)
+    );
+    assert_eq!(
+        opt_out.capabilities.judge.schedule.idle_extension_seconds,
+        Some(0)
+    );
+    assert_eq!(
+        opt_out.capabilities.mine.schedule.idle_extension_seconds,
+        Some(15)
+    );
+    assert!(!opt_out.lane_allows_elective_scheduled_idle(LaneId::Answer));
+    assert!(!opt_out.lane_allows_elective_scheduled_idle(LaneId::Judge));
+    assert!(!opt_out.lane_allows_elective_scheduled_idle(LaneId::Mine));
+    assert_eq!(
+        opt_out
+            .schedule(LaneId::Answer)
+            .effective_idle_extension_seconds(),
+        15
+    );
+    assert_eq!(
+        opt_out
+            .schedule(LaneId::Judge)
+            .effective_idle_extension_seconds(),
+        0
+    );
+    assert_eq!(
+        opt_out
+            .schedule(LaneId::Mine)
+            .effective_idle_extension_seconds(),
+        15
+    );
+}

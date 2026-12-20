@@ -1259,6 +1259,12 @@ impl Schedule {
         self.idle_extension_seconds
             .unwrap_or(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS)
     }
+
+    /// Raw `idle_extension_seconds = None` allows the runtime-only C6 elective
+    /// scheduled-idle overlay; any explicit `Some(v)` (including `Some(15)`) opts out.
+    pub(crate) fn allows_elective_scheduled_idle(&self) -> bool {
+        self.idle_extension_seconds.is_none()
+    }
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -3051,6 +3057,10 @@ impl Config {
         let max_delay = self.ordinary_discovery_cadence(kind, 0).max_delay;
         let max_ext = self.ordinary_idle_extension_cap(kind, max_delay, None);
         max_delay.saturating_add(max_ext)
+    }
+
+    pub(crate) fn lane_allows_elective_scheduled_idle(&self, kind: LaneId) -> bool {
+        self.schedule(kind).allows_elective_scheduled_idle()
     }
     pub(crate) fn preparation(&self, kind: LaneId) -> Option<Preparation> {
         match kind {

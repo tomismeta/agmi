@@ -182,7 +182,7 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.Pacing.extension_respects_all_caps",
     "Agmi.Pacing.extension_bounded_by_policy_ceiling",
     "Agmi.Pacing.discovery_failure_base_exact",
-    # ReadDemand (9)
+    # ReadDemand (12)
     "Agmi.ReadDemand.live_requires_current",
     "Agmi.ReadDemand.live_respects_floor",
     "Agmi.ReadDemand.join_requires_joinable_guard",
@@ -192,6 +192,9 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.ReadDemand.fair_commit_mask",
     "Agmi.ReadDemand.history_requires_all_guards",
     "Agmi.ReadDemand.history_tiers_exact",
+    "Agmi.ReadDemand.grant_requires_live_eligibility",
+    "Agmi.ReadDemand.grant_never_renews_evidence",
+    "Agmi.ReadDemand.wake_cannot_lower_floor",
     # CircuitBreaker (9)
     "Agmi.CircuitBreaker.ignored_event_preserves_generation",
     "Agmi.CircuitBreaker.open_has_bounded_delay",
@@ -276,11 +279,12 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::pacing::kani_proofs::p_durable_deadline_floors_and_clamp",
         "decision::pacing::kani_proofs::p_extension_caps_and_policy_ceiling",
         "decision::pacing::kani_proofs::p_discovery_failure_base",
-        # read_demand (4)
+        # read_demand (5)
         "decision::read_demand::kani_proofs::d_admission",
         "decision::read_demand::kani_proofs::d_join_probe",
         "decision::read_demand::kani_proofs::d_fair_commit",
         "decision::read_demand::kani_proofs::d_history",
+        "decision::read_demand::kani_proofs::d_idle_wake",
         # circuit_breaker (6)
         "decision::circuit_breaker::kani_proofs::c_open",
         "decision::circuit_breaker::kani_proofs::c_owner",
@@ -294,7 +298,7 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
 # Exact number of Kani harnesses containing `kani::cover!` statements (all kernels except
 # `origin_routing` and `rebind`). Kani 0.68.0 `--output-format terse` emits one
 # `** X of Y cover properties satisfied` line per harness that declares cover properties.
-EXPECTED_KANI_COVER_SUMMARIES = 58
+EXPECTED_KANI_COVER_SUMMARIES = 59
 KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 

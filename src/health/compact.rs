@@ -753,6 +753,13 @@ pub fn compact_diagnostics(data: &mut Value) {
             &source["work"][lane]["background_recovery"]["next_actions"],
             &mut truncated,
         );
+        if source["work"][lane]["observation_schedule"].is_object() {
+            out["work"][lane]["observation_schedule"] = fields(
+                &source["work"][lane]["observation_schedule"],
+                "state,reason,wake_at,evidence_until,evidence_expired,no_dispatch_authority,ordinary_at,next_ordinary_at,paired,historical_count,earliest_historical_recheck_at",
+                &mut truncated,
+            );
+        }
         out["work"][lane]["admission"] =
             admission(&source["work"][lane]["admission"], &mut truncated);
         scoped_work(

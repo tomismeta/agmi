@@ -69,14 +69,15 @@ pub(crate) use projection::{JudgeInventory, judge_inventory};
 mod reads;
 mod schema;
 pub(crate) mod state;
-#[cfg(test)]
-pub(crate) use reads::MAX_HISTORICAL_RECEIPT_WITNESSES;
 pub(crate) use reads::{
     ChallengeBatchCandidate, DiscoverySource, HistoricalReceiptTimestamps,
     HistoricalReceiptWitnessKey, HistoricalReceiptWitnessRing, LaneObservation,
-    LaneObservationStamp, ReadKey, ReconciliationPass, ReconciliationReadCompletion,
-    ReconciliationSelectionMeta, ReconciliationService,
+    LaneObservationStamp, READ_SCHEDULE_SCHEMA, ReadKey, ReadScheduleLane, ReadScheduleSnapshot,
+    ReconciliationPass, ReconciliationReadCompletion, ReconciliationSelectionMeta,
+    ReconciliationService,
 };
+#[cfg(test)]
+pub(crate) use reads::{MAX_HISTORICAL_RECEIPT_WITNESSES, MAX_READ_SCHEDULE_BYTES};
 
 use schema::initialize_schema;
 pub(crate) use state::OperationState;
@@ -3826,6 +3827,7 @@ impl Store {
             origin_delivery,
             origin_delivery_windows,
             None,
+            None,
         )
     }
 
@@ -3839,6 +3841,7 @@ impl Store {
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
         origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
         request_activity: Option<&crate::net::traffic::RequestActivitySnapshot>,
+        read_schedule: Option<&ReadScheduleSnapshot>,
     ) -> Result<()> {
         self.continuity()?;
         // Reserve the writer before reading metadata that concurrent lane controls can change.
@@ -3876,6 +3879,9 @@ impl Store {
         }
         if let Some(activity) = request_activity {
             policy["request_activity"] = serde_json::to_value(activity)?;
+        }
+        if let Some(schedule) = read_schedule.filter(|s| s.validate()) {
+            policy["read_schedule"] = serde_json::to_value(schedule)?;
         }
         let mut revisions = serde_json::Map::new();
         for lane in LaneId::ALL {
@@ -3922,7 +3928,7 @@ impl Store {
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
         origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
     ) -> Result<()> {
-        self.heartbeat_with_diagnostics(origin_delivery, origin_delivery_windows, None)
+        self.heartbeat_with_diagnostics(origin_delivery, origin_delivery_windows, None, None)
     }
 
     pub(crate) fn heartbeat_with_diagnostics(
@@ -3930,11 +3936,13 @@ impl Store {
         origin_delivery: Option<&crate::net::origins::OriginDeliverySnapshot>,
         origin_delivery_windows: Option<&crate::net::origins::OriginDeliveryWindowsSnapshot>,
         request_activity: Option<&crate::net::traffic::RequestActivitySnapshot>,
+        read_schedule: Option<Option<&ReadScheduleSnapshot>>,
     ) -> Result<()> {
         self.continuity()?;
         if origin_delivery.is_none()
             && origin_delivery_windows.is_none()
             && request_activity.is_none()
+            && read_schedule.is_none()
         {
             self.db.execute(
                 "UPDATE runtime_state SET observed_at=?1 WHERE singleton=1 AND observed_at<?1",
@@ -3969,6 +3977,16 @@ impl Store {
             if let Some(activity) = request_activity {
                 obj.insert("request_activity".into(), serde_json::to_value(activity)?);
             }
+            if let Some(schedule_opt) = read_schedule {
+                match schedule_opt.filter(|s| s.validate()) {
+                    Some(schedule) => {
+                        obj.insert("read_schedule".into(), serde_json::to_value(schedule)?);
+                    }
+                    None => {
+                        obj.remove("read_schedule");
+                    }
+                }
+            }
             tx.execute(
                 "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
                 [serde_json::to_string(&policy)?],
@@ -3976,6 +3994,86 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Out-of-band update of ONLY the disposable `runtime_policy.read_schedule` sibling (C6).
+    /// Strictly leaves `origin_delivery`, `origin_delivery_windows`, `request_activity`, and
+    /// `runtime_state.observed_at` untouched, and refuses writes on instance/epoch/generation
+    /// mismatch or when the controller is stopped.
+    pub(crate) fn update_read_schedule_only(
+        &self,
+        instance: &str,
+        authority_epoch: u64,
+        control_generation: i64,
+        read_schedule: Option<&ReadScheduleSnapshot>,
+    ) -> Result<bool> {
+        self.continuity()?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let Some((stopped, stored_instance, stored_epoch, stored_generation)): Option<(
+            bool,
+            Option<String>,
+            Option<u64>,
+            i64,
+        )> = tx
+            .query_row(
+                "SELECT COALESCE(r.controller_stopped,0),
+                        r.runtime_instance,
+                        (SELECT authority_epoch FROM runtime_authority WHERE singleton=1),
+                        c.generation
+                 FROM runtime_state r, control c
+                 WHERE r.singleton=1 AND c.singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        if stopped
+            || stored_instance.as_deref() != Some(instance)
+            || stored_epoch != Some(authority_epoch)
+            || stored_generation != control_generation
+        {
+            return Ok(false);
+        }
+        let Some(raw_policy) = tx
+            .query_row(
+                "SELECT policy FROM runtime_policy WHERE singleton=1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let Ok(mut policy) = serde_json::from_str::<Value>(&raw_policy) else {
+            return Ok(false);
+        };
+        let Some(obj) = policy.as_object_mut() else {
+            return Ok(false);
+        };
+        let next_value = read_schedule
+            .filter(|sched| sched.validate())
+            .map(serde_json::to_value)
+            .transpose()?;
+        let changed = obj.get("read_schedule") != next_value.as_ref();
+        if !changed {
+            return Ok(true);
+        }
+        match next_value {
+            Some(value) => {
+                obj.insert("read_schedule".into(), value);
+            }
+            None => {
+                obj.remove("read_schedule");
+            }
+        }
+        tx.execute(
+            "UPDATE runtime_policy SET policy=?1 WHERE singleton=1",
+            [serde_json::to_string(&policy)?],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Persist the completed read, identity evidence and retry floor together.

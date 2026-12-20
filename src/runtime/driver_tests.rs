@@ -2053,3 +2053,404 @@ async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.mine.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.answer.schedule.poll_seconds = 300;
+    cfg.capabilities.mine.schedule.poll_seconds = 300;
+    cfg.capabilities.judge.schedule.poll_seconds = 300;
+    cfg.capabilities.answer.schedule.jitter_seconds = 0;
+    cfg.capabilities.mine.schedule.jitter_seconds = 0;
+    cfg.capabilities.mine.schedule.each_epoch = true;
+    cfg.capabilities.judge.schedule.jitter_seconds = 0;
+    let (_temp, mut runtime, _stop) = fixture_with(cfg);
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let auth_epoch = runtime.ctx.authority_epoch;
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("UPDATE lane_control SET paused=0", []).unwrap();
+
+    // Serve paired ordinary /challenge response with epoch=223, answered=true.
+    let body = json!({
+        "epoch": 223,
+        "answered": true,
+        "words": ["alpha", "beta", "gamma"],
+        "min_chars": 10,
+        "max_chars": 200
+    });
+    let fp_223 = crate::protocol::parse_challenge(&Response {
+        status: 200,
+        body: body.clone(),
+        retry_after_seconds: None,
+        read_failure: None,
+    })
+    .unwrap()
+    .fingerprint;
+    let wk_223 = format!("223:{fp_223}");
+    let mine_tx = format!("{:064x}", 801);
+    // Seed completed Mine op for epoch 223 with exact matching work_key and txid so paired Answer+Mine are both settled/quiet.
+    let t0 = now();
+    let ctrl_gen = runtime.ctx.store.control().unwrap().generation;
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+         VALUES (801, 'mine', ?3, ?4, 'confirmed', '{}', ?1, ?1, ?2, 1)",
+        rusqlite::params![t0 - 10, ctrl_gen, wk_223, mine_tx],
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _req) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+            .await
+            .unwrap();
+        reply(stream, 200, None, body).await;
+    });
+
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    runtime
+        .ctx
+        .store
+        .defer_until(LaneId::Judge, t0 + 500)
+        .unwrap();
+    runtime.ctx.stage_ordinary_challenge(LaneId::Answer);
+    runtime.ctx.stage_ordinary_challenge(LaneId::Mine);
+    runtime.flush_staged_ordinary_challenge().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.await.unwrap();
+
+    // Paired scheduled-idle grant must be installed for BOTH Answer and Mine with wake_at > ordinary_at.
+    let ans_idx = crate::runtime::registry::lane_index(LaneId::Answer);
+    let min_idx = crate::runtime::registry::lane_index(LaneId::Mine);
+    let ans_grant = runtime.ctx.scheduled_idle[ans_idx]
+        .as_ref()
+        .expect("Answer paired scheduled_idle grant");
+    let min_grant = runtime.ctx.scheduled_idle[min_idx]
+        .as_ref()
+        .expect("Mine paired scheduled_idle grant");
+    assert!(ans_grant.paired && min_grant.paired);
+    assert_eq!(ans_grant.wake_at, min_grant.wake_at);
+    assert!(ans_grant.wake_at > ans_grant.ordinary_at);
+    // Initial startup baseline challenge acceptance must NOT fire a Judge causal wake.
+    assert!(
+        runtime.ctx.pending_wakes.is_empty(),
+        "initial startup challenge baseline must not fire a causal wake"
+    );
+
+    // Signal 2 (Causal Wake): validated selected assignment with answer_epoch > 223 enqueues
+    // a Challenge wake, revokes Answer+Mine scheduled_idle, and shortens ordinary schedule.next_at.
+    let judge_stamp = crate::store::AdmissionStampSnapshot {
+        account_generation: ctrl_gen,
+        lane_control_revision: runtime
+            .ctx
+            .store
+            .lane_control(LaneId::Judge)
+            .unwrap()
+            .control_revision,
+        authority_epoch: auth_epoch,
+        lane_config_revision: runtime.ctx.config.lane_revision(LaneId::Judge).unwrap(),
+    };
+    let assign_224 = crate::protocol::Assignment {
+        id: "tx-224".into(),
+        epoch: 224,
+        answer: "answer".into(),
+        words: vec!["alpha".into()],
+        author: None,
+        author_prior: Default::default(),
+    };
+    runtime
+        .ctx
+        .on_validated_assignment_observed(&assign_224, t0 + 1, 10, &judge_stamp);
+    assert_eq!(runtime.ctx.pending_wakes.len(), 1);
+    runtime.apply_pending_causal_wakes().unwrap();
+    assert!(
+        runtime.ctx.scheduled_idle[ans_idx].is_none(),
+        "causal wake must revoke Answer scheduled_idle"
+    );
+    assert!(
+        runtime.ctx.scheduled_idle[min_idx].is_none(),
+        "causal wake must revoke Mine scheduled_idle"
+    );
+    assert!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap() <= now() + 1,
+        "causal wake must pull ordinary schedule earlier without hard floors"
+    );
+    // Rate limit: a second assignment wake within 30s must NOT trigger another extra launch.
+    runtime
+        .ctx
+        .store
+        .defer_until(LaneId::Answer, now() + 120)
+        .unwrap();
+    let assign_225 = crate::protocol::Assignment {
+        id: "tx-225".into(),
+        epoch: 225,
+        answer: "answer".into(),
+        words: vec!["alpha".into()],
+        author: None,
+        author_prior: Default::default(),
+    };
+    runtime
+        .ctx
+        .on_validated_assignment_observed(&assign_225, now(), 11, &judge_stamp);
+    runtime.apply_pending_causal_wakes().unwrap();
+    assert!(
+        runtime.ctx.store.next_at(LaneId::Answer).unwrap() >= now() + 100,
+        "causal wake rate limit (1 per 30s per destination) must prevent immediate second acceleration"
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
+    // Regression test for Epoch 223 live anomaly:
+    // After an Answer is confirmed for epoch 223 and /challenge initially returns `answered: true`
+    // (installing a paired scheduled-idle grant), a subsequent poll on the SAME epoch returning
+    // `answered: false` MUST:
+    //  1. Never replay or create a duplicate Answer operation,
+    //  2. Revoke the scheduled-idle grant (and paired sibling Mine) with no new idle grant,
+    //  3. Preserve all existing floors and operation history untouched,
+    //  4. Record truthful freshness (`answered = false`, updated `observed_at`) in `lane_observations`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    cfg.capabilities.answer.mode = Mode::Active;
+    cfg.capabilities.mine.mode = Mode::Active;
+    cfg.capabilities.judge.mode = Mode::Off;
+    cfg.capabilities.answer.schedule.poll_seconds = 300;
+    cfg.capabilities.mine.schedule.poll_seconds = 300;
+    cfg.capabilities.answer.schedule.jitter_seconds = 0;
+    cfg.capabilities.mine.schedule.jitter_seconds = 0;
+    cfg.capabilities.mine.schedule.each_epoch = true;
+    let (_temp, mut runtime, _stop) = fixture_with(cfg);
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let auth_epoch = runtime.ctx.authority_epoch;
+    db.execute("UPDATE control SET paused=0", []).unwrap();
+    db.execute("UPDATE lane_control SET paused=0", []).unwrap();
+
+    let t0 = now();
+    let ctrl_gen = runtime.ctx.store.control().unwrap().generation;
+    let body_true = json!({
+        "epoch": 223,
+        "answered": true,
+        "words": ["alpha", "beta", "gamma"],
+        "min_chars": 10,
+        "max_chars": 200
+    });
+    let body_false = json!({
+        "epoch": 223,
+        "answered": false,
+        "words": ["alpha", "beta", "gamma"],
+        "min_chars": 10,
+        "max_chars": 200
+    });
+    let fp_223 = crate::protocol::parse_challenge(&Response {
+        status: 200,
+        body: body_true.clone(),
+        retry_after_seconds: None,
+        read_failure: None,
+    })
+    .unwrap()
+    .fingerprint;
+    let wk_223 = format!("223:{fp_223}");
+    let ans_tx = format!("{:064x}", 901);
+    let mine_tx = format!("{:064x}", 902);
+    // Seed exact confirmed Answer AND confirmed Mine for epoch 223 plus a server floor on a separate read row.
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+         VALUES (901, 'answer', ?3, ?4, 'confirmed', '{}', ?1, ?1, ?2, 1),
+                (902, 'mine', ?3, ?5, 'confirmed', '{}', ?1, ?1, ?2, 1)",
+        rusqlite::params![t0 - 20, ctrl_gen, wk_223, ans_tx, mine_tx],
+    )
+    .unwrap();
+    // Arbitrary/mismatched confirmed fingerprint MUST be rejected by Section 8.2 clear check!
+    assert!(
+        !runtime
+            .ctx
+            .store
+            .lane_scheduled_idle_operations_clear(
+                &runtime.ctx.config,
+                LaneId::Answer,
+                Some((223, "wrong-fingerprint")),
+                t0
+            )
+            .unwrap()
+    );
+    db.execute(
+        "INSERT INTO read_state (owner, purpose, resource, retired, server_not_before, retained_conservative_floor)
+         VALUES ('answer', 'receipt', 'tx-901', 0, ?1, ?2)",
+        rusqlite::params![t0 + 500, t0 + 400],
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        // Flight 1: paired ordinary discovery -> answered: true
+        let (s1, _r1) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+            .await
+            .unwrap();
+        reply(s1, 200, None, body_true).await;
+        // Flight 2: paired ordinary discovery on same epoch -> answered: false
+        let (s2, _r2) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+            .await
+            .unwrap();
+        reply(s2, 200, None, body_false).await;
+    });
+
+    // Flight 1: installs paired scheduled-idle grant.
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    runtime.ctx.stage_ordinary_challenge(LaneId::Answer);
+    runtime.ctx.stage_ordinary_challenge(LaneId::Mine);
+    runtime.flush_staged_ordinary_challenge().unwrap();
+    let deadline1 = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline1 {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ans_idx = crate::runtime::registry::lane_index(LaneId::Answer);
+    let min_idx = crate::runtime::registry::lane_index(LaneId::Mine);
+    assert!(runtime.ctx.scheduled_idle[ans_idx].is_some());
+    assert!(runtime.ctx.scheduled_idle[min_idx].is_some());
+    let (obs1_answered, obs1_seq): (bool, u64) = db
+        .query_row(
+            "SELECT answered, request_sequence FROM lane_observations WHERE lane='answer'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(obs1_answered);
+
+    // Flight 2: paired scheduled-idle grant reaches its wake time and same epoch 223 flips `answered: true -> false`.
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
+    if let Some(g) = runtime.ctx.scheduled_idle[ans_idx].as_mut() {
+        g.wake_at = now() - 1;
+    }
+    if let Some(g) = runtime.ctx.scheduled_idle[min_idx].as_mut() {
+        g.wake_at = now() - 1;
+    }
+    runtime.ctx.stage_ordinary_challenge(LaneId::Answer);
+    runtime.ctx.stage_ordinary_challenge(LaneId::Mine);
+    runtime.flush_staged_ordinary_challenge().unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while !runtime.ctx.physical_challenges.is_empty() && Instant::now() < deadline2 {
+        runtime.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.await.unwrap();
+
+    // 1. Both Answer and paired Mine scheduled-idle grants must be revoked with NO new idle grant.
+    assert!(
+        runtime.ctx.scheduled_idle[ans_idx].is_none(),
+        "same-epoch answered=false must revoke Answer scheduled_idle and issue no new grant"
+    );
+    assert!(
+        runtime.ctx.scheduled_idle[min_idx].is_none(),
+        "same-epoch answered=false must revoke paired Mine scheduled_idle"
+    );
+
+    // 2. Plan pass must NOT replay or create a duplicate Answer operation.
+    runtime.plan().unwrap();
+    let answer_ops: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM operations WHERE kind='answer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        answer_ops, 1,
+        "must NOT replay or duplicate already-confirmed epoch 223 answer"
+    );
+
+    // 3. Existing floors and confirmed operation history must be preserved intact.
+    let (snb, rcf): (i64, i64) = db
+        .query_row(
+            "SELECT server_not_before, retained_conservative_floor FROM read_state
+             WHERE owner='answer' AND purpose='receipt' AND resource='tx-901'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(snb, t0 + 500);
+    assert_eq!(rcf, t0 + 400);
+
+    // 4. Truthful freshness recorded (`answered = false`, strictly newer `request_sequence`).
+    let (obs2_answered, obs2_seq): (bool, u64) = db
+        .query_row(
+            "SELECT answered, request_sequence FROM lane_observations WHERE lane='answer'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        !obs2_answered,
+        "lane_observations must truthfully reflect answered=false"
+    );
+    assert!(
+        obs2_seq > obs1_seq,
+        "freshness request_sequence must advance on accepted flight 2"
+    );
+
+    // 5. Targeted-path Epoch-223 check: if a paired scheduled-idle grant is active and a
+    // targeted challenge read withdraws idle on `answered=false`, BOTH Answer and paired Mine
+    // grants must be revoked cleanly without disturbing existing floors or history.
+    runtime.ctx.scheduled_idle[ans_idx] = Some(crate::runtime::host::ScheduledIdleGrant {
+        wake_at: now() + 180,
+        ordinary_at: now() + 60,
+        evidence_until: now() + 120,
+        source_observed_at: now(),
+        source_sequence: Some(obs2_seq),
+        source_epoch: Some(223),
+        source_fingerprint: Some(fp_223.clone()),
+        authority_epoch: auth_epoch,
+        control_generation: ctrl_gen,
+        lane_control_revision: runtime
+            .ctx
+            .store
+            .lane_control(LaneId::Answer)
+            .unwrap()
+            .control_revision,
+        lane_revision: runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
+        origin_digest_generation: runtime.ctx.origin_digest_generation,
+        paired: true,
+        participation_limit_at: None,
+    });
+    runtime.ctx.scheduled_idle[min_idx] = Some(crate::runtime::host::ScheduledIdleGrant {
+        wake_at: now() + 180,
+        ordinary_at: now() + 60,
+        evidence_until: now() + 120,
+        source_observed_at: now(),
+        source_sequence: Some(obs2_seq),
+        source_epoch: Some(223),
+        source_fingerprint: Some(fp_223.clone()),
+        authority_epoch: auth_epoch,
+        control_generation: ctrl_gen,
+        lane_control_revision: runtime
+            .ctx
+            .store
+            .lane_control(LaneId::Mine)
+            .unwrap()
+            .control_revision,
+        lane_revision: runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
+        origin_digest_generation: runtime.ctx.origin_digest_generation,
+        paired: true,
+        participation_limit_at: None,
+    });
+    runtime
+        .ctx
+        .withdraw_ordinary_idle_extension(LaneId::Answer)
+        .unwrap();
+    assert!(runtime.ctx.scheduled_idle[ans_idx].is_none());
+    assert!(runtime.ctx.scheduled_idle[min_idx].is_none());
+
+    runtime.shutdown().await.unwrap();
+}

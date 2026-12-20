@@ -30,6 +30,15 @@ impl LaneId {
         }
     }
 
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "answer" => Some(Self::Answer),
+            "judge" => Some(Self::Judge),
+            "mine" => Some(Self::Mine),
+            _ => None,
+        }
+    }
+
     pub fn descriptor(self) -> &'static LaneDescriptor {
         &DESCRIPTORS[self as usize]
     }

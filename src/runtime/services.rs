@@ -179,6 +179,15 @@ impl AnswerServices<'_> {
             model_or_loop_occupied,
         )
     }
+    pub(super) fn evaluate_answer_elective_idle(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        model_or_loop_occupied: bool,
+    ) -> Result<bool> {
+        self.host
+            .evaluate_answer_elective_idle(challenge, observation, model_or_loop_occupied)
+    }
     pub(super) fn emit_ready(
         &self,
         intent: crate::protocol::AnswerIntent,
@@ -313,8 +322,23 @@ impl GradeServices<'_> {
             "judge:poll",
         )
     }
-    pub(super) fn evaluate_and_apply_judge_idle_extension(&mut self, eligible: bool) -> Result<()> {
-        self.host.evaluate_and_apply_judge_idle_extension(eligible)
+    pub(super) fn evaluate_and_apply_judge_idle_extension(
+        &mut self,
+        eligible: bool,
+        source: Option<(i64, i64, i64, &AdmissionStampSnapshot)>,
+    ) -> Result<()> {
+        self.host
+            .evaluate_and_apply_judge_idle_extension(eligible, source)
+    }
+    pub(super) fn on_validated_assignment_observed(
+        &mut self,
+        assignment: &Assignment,
+        completed_at: i64,
+        sequence: u64,
+        stamp: &AdmissionStampSnapshot,
+    ) {
+        self.host
+            .on_validated_assignment_observed(assignment, completed_at, sequence, stamp);
     }
     pub(super) fn pace_fresh(&mut self, id: i64, target: crate::runtime::host::FreshTarget) {
         self.host.pace_fresh(LaneId::Judge, id, target)
@@ -498,6 +522,15 @@ impl MineServices<'_> {
         };
         self.host
             .evaluate_mine_idle_extension(challenge, observation, phase, completed_at)
+    }
+    pub(super) fn evaluate_mine_elective_idle(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        completed_at: i64,
+    ) -> Result<(bool, Option<i64>)> {
+        self.host
+            .evaluate_mine_elective_idle(challenge, observation, completed_at)
     }
     pub(super) fn emit_ready(
         &self,

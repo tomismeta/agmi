@@ -73,6 +73,7 @@ pub(crate) const DIAGNOSTIC_REASONS: &[&str] = &[
     "read_outcome_overdue",
     "read_in_flight",
     "read_backoff",
+    "scheduled_idle",
     "completion_evidence_stale",
     "challenge_observation_stale",
     "capability_read_only",

@@ -1082,6 +1082,20 @@ fn lane<'a>(
     if matches!(phase, Some("answered" | "completed" | "included")) {
         match lane_observation_fresh(status, name, at, stale) {
             Some(false) => {
+                if let Some(wake_at) = super::scheduled_idle_wake(status, name, at) {
+                    return Finding {
+                        progress: "idle",
+                        status: "automatic_recovery",
+                        reason: "scheduled_idle",
+                        action: if name == "judge" {
+                            "observe_assignments"
+                        } else {
+                            "observe_challenge"
+                        },
+                        next_at: Some(wake_at),
+                        detail: json!({}),
+                    };
+                }
                 return Finding::automatic(
                     "completion_evidence_stale",
                     if name == "judge" {
@@ -1103,6 +1117,20 @@ fn lane<'a>(
             reason: "capability_read_only",
             action,
             next_at: next,
+            detail: json!({}),
+        };
+    }
+    if name == "judge"
+        && phase == Some("observing")
+        && !super::judge_inventory_fresh(status, at, stale)
+        && let Some(wake_at) = super::scheduled_idle_wake(status, name, at)
+    {
+        return Finding {
+            progress: "idle",
+            status: "automatic_recovery",
+            reason: "scheduled_idle",
+            action: "observe_assignments",
+            next_at: Some(wake_at),
             detail: json!({}),
         };
     }

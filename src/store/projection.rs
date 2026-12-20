@@ -1937,6 +1937,12 @@ impl Store {
                 facts_snapshot.authority_epoch,
                 facts_snapshot.at,
             )?;
+        let read_schedule = self.diagnostic_read_schedule(
+            policy.as_ref(),
+            effective_config.as_ref(),
+            facts_snapshot.authority_epoch,
+            facts_snapshot.at,
+        )?;
         let default_cfg = Config::default();
         let operational_disposition = self.operational_disposition_in_tx(
             effective_config.as_ref().unwrap_or(&default_cfg),
@@ -1957,6 +1963,14 @@ impl Store {
         }
         if let Some(activity) = request_activity {
             out["request_activity"] = activity;
+        }
+        if !read_schedule.is_empty() {
+            out["read_schedule"] = Value::Array(
+                read_schedule
+                    .iter()
+                    .map(crate::store::reads::QualifiedReadScheduleLane::reads_view)
+                    .collect(),
+            );
         }
         Ok(out)
     }
@@ -2693,6 +2707,310 @@ impl Store {
             None
         };
         Ok((delivery, windows, activity))
+    }
+
+    /// Validate disposable `runtime_policy.read_schedule` against live SQLite continuity,
+    /// heartbeat (`<=30s`), lane controls/revisions, `lane_observations` / `judge_assessment`
+    /// proof stamps, active-work absence, and objective gap bounds (Section 8.3).
+    /// Returns only lanes currently inside `[source_at, wake_at)` (at `at == wake_at`
+    /// returns empty, restoring exact original projection/health behavior).
+    pub(super) fn diagnostic_read_schedule(
+        &self,
+        policy: Option<&Value>,
+        effective_config: Option<&Config>,
+        authority_epoch: Option<u64>,
+        at: i64,
+    ) -> Result<Vec<crate::store::reads::QualifiedReadScheduleLane>> {
+        const MAX_SCHEDULE_AGE_SECONDS: i64 = 30;
+        let (Some(policy), Some(config), Some(epoch)) = (policy, effective_config, authority_epoch)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(raw) = policy.get("read_schedule").filter(|v| v.is_object()) else {
+            return Ok(Vec::new());
+        };
+        let Ok(snapshot) =
+            serde_json::from_value::<crate::store::ReadScheduleSnapshot>(raw.clone())
+        else {
+            return Ok(Vec::new());
+        };
+        if !snapshot.validate()
+            || snapshot.sampled_at > at
+            || at.saturating_sub(snapshot.sampled_at) > MAX_SCHEDULE_AGE_SECONDS
+            || !self.has_table("runtime_state")?
+        {
+            return Ok(Vec::new());
+        }
+        let Some((stopped, reload_blocked, runtime_instance, observed_at)): Option<(
+            bool,
+            bool,
+            Option<String>,
+            i64,
+        )> = self
+            .db
+            .query_row(
+                "SELECT COALESCE(controller_stopped,0), reload_blocked, runtime_instance, observed_at
+                 FROM runtime_state WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        if stopped
+            || reload_blocked
+            || observed_at > at.saturating_add(60)
+            || at.saturating_sub(observed_at) > MAX_SCHEDULE_AGE_SECONDS
+        {
+            return Ok(Vec::new());
+        }
+        let Some(instance) = runtime_instance.filter(|value| !value.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let control = self.control()?;
+        if control.paused {
+            return Ok(Vec::new());
+        }
+        let recorded = &policy["process"];
+        if recorded["run_mode"].as_str() != Some("continuous")
+            || recorded["runtime_instance"].as_str() != Some(instance.as_str())
+            || recorded["authority_epoch"].as_u64() != Some(epoch)
+            || recorded["account_generation"].as_i64() != Some(control.generation)
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut qualified = Vec::with_capacity(snapshot.lanes.len());
+        let mut paired_failed = false;
+        for entry in &snapshot.lanes {
+            let Some(kind) = LaneId::parse(&entry.lane) else {
+                continue;
+            };
+            if let Some(q) = self.qualify_read_schedule_lane(
+                policy,
+                config,
+                epoch,
+                control.generation,
+                at,
+                kind,
+                entry,
+            )? {
+                qualified.push(q);
+            } else if entry.paired {
+                paired_failed = true;
+            }
+        }
+        if paired_failed {
+            qualified.retain(|entry| !entry.paired);
+        }
+        Ok(qualified)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qualify_read_schedule_lane(
+        &self,
+        policy: &Value,
+        config: &Config,
+        authority_epoch: u64,
+        control_generation: i64,
+        at: i64,
+        kind: LaneId,
+        entry: &crate::store::ReadScheduleLane,
+    ) -> Result<Option<crate::store::reads::QualifiedReadScheduleLane>> {
+        if config.mode(kind) != Mode::Active || !config.lane_allows_elective_scheduled_idle(kind) {
+            return Ok(None);
+        }
+        // Only proof-bearing reasons ("settled" / "empty") with a future `wake_at` qualify.
+        if !matches!(entry.reason.as_str(), "settled" | "empty") {
+            return Ok(None);
+        }
+        let Some(wake_at) = entry.wake_at else {
+            return Ok(None);
+        };
+        // Strict half-open interval: `at == wake_at` restores exact original behavior.
+        if entry.source_at > at || at >= wake_at || wake_at <= entry.ordinary_at {
+            return Ok(None);
+        }
+        let lane_rev = config.lane_revision(kind)?;
+        if entry.config_revision != lane_rev
+            || policy["lane_revisions"][kind.as_str()].as_str() != Some(lane_rev.as_str())
+        {
+            return Ok(None);
+        }
+        let Some((lane_paused, lane_control_rev)): Option<(bool, i64)> = self
+            .db
+            .query_row(
+                "SELECT paused, control_revision FROM lane_control WHERE lane=?1",
+                [kind.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if lane_paused || lane_control_rev != entry.control_revision {
+            return Ok(None);
+        }
+        // Exact Section 8.3 objective gap bound: `wake_at <= source_at + min(poll, objective) + 1`.
+        let sched_cfg = config.schedule(kind);
+        let obj = crate::store::ReadScheduleSnapshot::objective_seconds_for(kind);
+        let max_gap = sched_cfg.poll_seconds.min(obj).saturating_add(1);
+        let max_wake = entry
+            .source_at
+            .saturating_add(i64::try_from(max_gap).unwrap_or(i64::MAX));
+        let max_evidence = entry.source_at.saturating_add(
+            i64::try_from(sched_cfg.observation_max_age_seconds).unwrap_or(i64::MAX),
+        );
+        if wake_at > max_wake || entry.evidence_until > max_evidence {
+            return Ok(None);
+        }
+        // Discovery read must not be in-flight, failing, or carrying a later floor.
+        let discovery_row: Option<(bool, u32, i64)> = self
+            .db
+            .query_row(
+                "SELECT in_flight, failures, MAX(local_next_at, server_not_before, retained_conservative_floor)
+                 FROM read_state
+                 WHERE owner=?1 AND purpose='discovery' AND resource='' AND retired=0",
+                [kind.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((in_flight, failures, next_at)) = discovery_row
+            && (in_flight || failures > 0 || next_at > wake_at)
+        {
+            return Ok(None);
+        }
+        let proof_ok = match kind {
+            LaneId::Answer | LaneId::Mine => {
+                let Some(expected_seq) = entry.source_seq else {
+                    return Ok(None);
+                };
+                let Some((obs_auth, obs_gen, obs_seq, obs_at, obs_epoch, obs_answered, obs_fp)):
+                    Option<(u64, i64, u64, i64, u64, bool, String)> = self
+                    .db
+                    .query_row(
+                        "SELECT authority_epoch, generation, request_sequence, observed_at, epoch, answered, fingerprint
+                         FROM lane_observations WHERE lane=?1",
+                        [kind.as_str()],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                if obs_auth != authority_epoch
+                    || obs_gen != control_generation
+                    || obs_seq != expected_seq
+                    || obs_at != entry.source_at
+                {
+                    return Ok(None);
+                }
+                if !self.lane_scheduled_idle_operations_clear(
+                    config,
+                    kind,
+                    Some((obs_epoch, &obs_fp)),
+                    at,
+                )? {
+                    return Ok(None);
+                }
+                if kind == LaneId::Answer && !obs_answered {
+                    return Ok(None);
+                }
+                if kind == LaneId::Mine {
+                    let key_prefix = format!("{obs_epoch}:");
+                    let completed_current: bool = self.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM operations
+                         WHERE kind='mine' AND state IN ('confirmed','final','completed')
+                         AND work_key LIKE ?1)",
+                        [format!("{key_prefix}%")],
+                        |r| r.get(0),
+                    )?;
+                    if !completed_current {
+                        if config.capabilities.mine.schedule.each_epoch {
+                            return Ok(None);
+                        }
+                        let last_completed: Option<i64> = self.db.query_row(
+                            "SELECT MAX(created_at) FROM operations
+                             WHERE kind='mine' AND state IN ('confirmed','final','completed')",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        let interval =
+                            i64::try_from(config.capabilities.mine.schedule.interval_seconds)
+                                .unwrap_or(i64::MAX);
+                        if last_completed.is_none_or(|ts| ts.saturating_add(interval) <= at) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                true
+            }
+            LaneId::Judge => {
+                if entry.source_seq.is_some() {
+                    return Ok(None);
+                }
+                if !self.lane_scheduled_idle_operations_clear(config, LaneId::Judge, None, at)? {
+                    return Ok(None);
+                }
+                let raw: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT json_extract(lane_participation, '$.judge')
+                         FROM runtime_state WHERE singleton=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let Some(raw) = raw else {
+                    return Ok(None);
+                };
+                let Ok(record) = serde_json::from_str::<Value>(&raw) else {
+                    return Ok(None);
+                };
+                let Ok(stamp) = serde_json::from_value::<crate::store::AdmissionStampSnapshot>(
+                    record["stamp"].clone(),
+                ) else {
+                    return Ok(None);
+                };
+                if !Self::observation_stamp_matches(&self.db, LaneId::Judge, &stamp)? {
+                    return Ok(None);
+                }
+                let assessment = &record["assessment"];
+                assessment["observed_at"].as_i64() == Some(entry.source_at)
+                    && assessment["completeness"].as_str() == Some("complete")
+                    && assessment["observed_opportunities"].as_u64() == Some(0)
+                    && assessment["valid_until"]
+                        .as_i64()
+                        .is_some_and(|vu| entry.evidence_until <= vu)
+            }
+        };
+        if !proof_ok {
+            return Ok(None);
+        }
+        Ok(Some(crate::store::reads::QualifiedReadScheduleLane {
+            lane: entry.lane.clone(),
+            reason: entry.reason.clone(),
+            wake_at,
+            evidence_until: entry.evidence_until,
+            evidence_expired: at >= entry.evidence_until,
+            ordinary_at: entry.ordinary_at,
+            next_ordinary_at: Some(wake_at),
+            paired: entry.paired,
+            historical_count: entry.historical_count,
+            earliest_historical_recheck_at: entry.earliest_historical_recheck_at,
+        }))
     }
 
     pub(super) fn diagnostic_applied_config(
@@ -3674,6 +3992,27 @@ impl Store {
         }
         if let Some(activity) = request_activity {
             status["request_activity"] = activity;
+        }
+        let read_schedule = self.diagnostic_read_schedule(
+            policy.as_ref(),
+            effective_config.as_ref(),
+            authority_epoch,
+            status_at,
+        )?;
+        for entry in &read_schedule {
+            if let Some(lane_obj) = status["work"]
+                .get_mut(&entry.lane)
+                .and_then(Value::as_object_mut)
+            {
+                // Do not attach scheduled_idle when admission is blocked on the lane.
+                let allowed = lane_obj
+                    .get("admission")
+                    .and_then(|a| a.get("allowed"))
+                    .and_then(Value::as_bool);
+                if allowed == Some(true) {
+                    lane_obj.insert("observation_schedule".into(), entry.status_view());
+                }
+            }
         }
         status["process_identity"] = json!("not_assessed");
         status["evidence"] = json!("local_only");

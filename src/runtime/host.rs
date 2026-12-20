@@ -921,6 +921,59 @@ pub(super) struct HostContext {
     pub(in crate::runtime) staged_challenges: Vec<StagedChallenge>,
     physical_challenges: Vec<PhysicalChallengeFlight>,
     next_physical_challenge_id: u64,
+    pub(in crate::runtime) scheduled_idle: [Option<ScheduledIdleGrant>; LaneId::COUNT],
+    pub(in crate::runtime) accepted_challenge_epoch: Option<u64>,
+    pub(in crate::runtime) pending_wakes: Vec<PendingWake>,
+    pub(in crate::runtime) causal_recheck: [Option<PendingWake>; 2],
+    pub(in crate::runtime) last_causal_accel_at: [Option<i64>; 2],
+    pub(in crate::runtime) suppressed_challenge_wake_epoch: Option<(u64, i64)>,
+    pub(in crate::runtime) last_read_schedule_json: Option<String>,
+}
+
+/// Runtime-only C6 elective scheduled-idle overlay (Section 8.2 / 8.3).
+/// Never persists to `schedule.next_at` or `read_state`; revoked on restart, reload,
+/// drift, failure, work arrival, or paired sibling disqualification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct ScheduledIdleGrant {
+    pub wake_at: i64,
+    pub ordinary_at: i64,
+    pub evidence_until: i64,
+    pub source_observed_at: i64,
+    pub source_sequence: Option<u64>,
+    pub source_epoch: Option<u64>,
+    pub source_fingerprint: Option<String>,
+    pub authority_epoch: u64,
+    pub control_generation: i64,
+    pub lane_control_revision: i64,
+    pub lane_revision: String,
+    pub origin_digest_generation: u64,
+    pub paired: bool,
+    pub participation_limit_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum WakeDestination {
+    Judge = 0,
+    Challenge = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum WakeReason {
+    NewSourceVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct PendingWake {
+    pub destination: WakeDestination,
+    pub reason: WakeReason,
+    pub source_version: u64,
+    pub observed_at: i64,
+    pub authority_epoch: u64,
+    pub control_generation: i64,
+    pub origin_digest_generation: u64,
+    pub source_lane_revision: String,
+    pub dest_lane_revision: String,
+    pub source_sequence: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -953,6 +1006,7 @@ impl HostContext {
         self.planner.reset_for_generation();
         self.historical_receipts.clear();
         self.last_discovery_failure = [None; LaneId::COUNT];
+        self.clear_runtime_schedule_overlays();
         self.last_activity_telemetry_revision = None;
     }
 

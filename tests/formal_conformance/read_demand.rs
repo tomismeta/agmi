@@ -1,6 +1,6 @@
 use crate::decision::read_demand::{
-    Admission, HistoryInput, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Urgency, admit_read,
-    fair_commit_mask, history_elective_deadline,
+    Admission, HistoryInput, IdlePollInput, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Urgency,
+    admit_read, apply_causal_wake, eval_idle_poll, fair_commit_mask, history_elective_deadline,
 };
 use crate::{
     Rng, VectorSink, encode_i64, encode_opt_i64, encode_opt_u8, encode_opt_u64, encode_u8,
@@ -34,6 +34,16 @@ pub(crate) struct Coverage {
     history_tier2: usize,
     history_tier3: usize,
     history_saturated: usize,
+    idle_stale: usize,
+    idle_ineligible: usize,
+    idle_invalidated: usize,
+    idle_elapsed: usize,
+    idle_no_extension: usize,
+    idle_fresh: usize,
+    idle_expired: usize,
+    wake_floor: usize,
+    wake_shortened: usize,
+    wake_unchanged: usize,
 }
 
 impl Coverage {
@@ -62,6 +72,16 @@ impl Coverage {
         assert!(self.history_tier2 > 0);
         assert!(self.history_tier3 > 0);
         assert!(self.history_saturated > 0);
+        assert!(self.idle_stale > 0);
+        assert!(self.idle_ineligible > 0);
+        assert!(self.idle_invalidated > 0);
+        assert!(self.idle_elapsed > 0);
+        assert!(self.idle_no_extension > 0);
+        assert!(self.idle_fresh > 0);
+        assert!(self.idle_expired > 0);
+        assert!(self.wake_floor > 0);
+        assert!(self.wake_shortened > 0);
+        assert!(self.wake_unchanged > 0);
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -89,6 +109,16 @@ impl Coverage {
             + self.history_tier2
             + self.history_tier3
             + self.history_saturated
+            + self.idle_stale
+            + self.idle_ineligible
+            + self.idle_invalidated
+            + self.idle_elapsed
+            + self.idle_no_extension
+            + self.idle_fresh
+            + self.idle_expired
+            + self.wake_floor
+            + self.wake_shortened
+            + self.wake_unchanged
     }
 
     fn record_plan(&mut self, now: u64, d: ReadDemand, a: Admission, plan: Plan) {
@@ -316,6 +346,8 @@ pub(crate) fn push_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Cover
     }
 
     push_history_vectors(sink, rng, cov);
+    push_idle_vectors(sink, rng, cov);
+    push_wake_vectors(sink, rng, cov);
 }
 
 fn push_history_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Coverage) {
@@ -412,5 +444,120 @@ fn push_history_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Coverage
             n => (n - 2) as u8,
         };
         push(guards, last, now, repeats);
+    }
+}
+
+fn push_idle_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Coverage) {
+    let mut seq = 0usize;
+    let mut push = |now, base, grant_until, evidence_until, guards: [bool; 3]| {
+        let [current, eligible, invalidated] = guards;
+        let view = eval_idle_poll(IdlePollInput {
+            now,
+            base,
+            grant_until,
+            evidence_until,
+            current,
+            eligible,
+            invalidated,
+        });
+        match view.scheduled {
+            false if !current => cov.idle_stale += 1,
+            false if !eligible => cov.idle_ineligible += 1,
+            false if invalidated => cov.idle_invalidated += 1,
+            false if grant_until <= now => cov.idle_elapsed += 1,
+            false => {
+                assert!(grant_until <= base);
+                cov.idle_no_extension += 1;
+            }
+            true if view.expired => cov.idle_expired += 1,
+            true => cov.idle_fresh += 1,
+        }
+        let id = format!("D.idle.{seq}");
+        seq += 1;
+        let req = json!([
+            1,
+            id,
+            "D.idle",
+            [
+                encode_u64(now),
+                encode_u64(base),
+                encode_u64(grant_until),
+                encode_u64(evidence_until),
+                current,
+                eligible,
+                invalidated
+            ]
+        ])
+        .to_string();
+        sink.push(
+            id,
+            req,
+            json!([encode_u64(view.due), view.scheduled, view.expired]),
+        );
+        (view.due, view.scheduled, view.expired)
+    };
+
+    let live = [true, true, false];
+    assert_eq!(push(10, 20, 30, 11, live), (30, true, false));
+    assert_eq!(push(10, 20, 30, 10, live), (30, true, true));
+    assert_eq!(push(10, 20, 30, 9, live), (30, true, true));
+    assert_eq!(push(30, 20, 30, 31, live), (20, false, false));
+    assert_eq!(push(31, 20, 30, 31, live), (20, false, true));
+    for grant in [19, 20] {
+        assert_eq!(push(10, 20, grant, 11, live), (20, false, false));
+    }
+    for i in 0..3 {
+        let mut guards = live;
+        guards[i] = !guards[i];
+        assert_eq!(push(10, 20, 30, 11, guards), (20, false, false));
+    }
+    assert_eq!(push(0, 0, u64::MAX, 0, live), (u64::MAX, true, true));
+
+    for _ in 0..256 {
+        push(
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64(),
+            std::array::from_fn(|_| rng.next_bool()),
+        );
+    }
+}
+
+fn push_wake_vectors(sink: &mut VectorSink, rng: &mut Rng, cov: &mut Coverage) {
+    let mut seq = 0usize;
+    let mut push = |floor, due, wake| {
+        let result = apply_causal_wake(floor, due, wake);
+        if result == floor {
+            cov.wake_floor += 1;
+        } else if result == due {
+            cov.wake_unchanged += 1;
+        } else {
+            assert_eq!(result, wake);
+            cov.wake_shortened += 1;
+        }
+        let id = format!("D.wake.{seq}");
+        seq += 1;
+        let req = json!([
+            1,
+            id,
+            "D.wake",
+            [encode_u64(floor), encode_u64(due), encode_u64(wake)]
+        ])
+        .to_string();
+        sink.push(id, req, encode_u64(result));
+        result
+    };
+
+    assert_eq!(push(10, 30, 20), 20);
+    assert_eq!(push(10, 30, 0), 10);
+    assert_eq!(push(30, 10, 20), 30);
+    assert_eq!(push(10, 20, 20), 20);
+    assert_eq!(push(10, 20, 30), 20);
+    assert_eq!(push(u64::MAX, 0, 0), u64::MAX);
+    assert_eq!(push(0, u64::MAX, 0), 0);
+
+    for _ in 0..256 {
+        push(rng.next_u64(), rng.next_u64(), rng.next_u64());
     }
 }

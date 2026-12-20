@@ -312,10 +312,29 @@ pub(super) struct ModelStateView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct ObservationScheduleView {
+    pub(super) lane: Option<String>,
+    pub(super) state: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) wake_at: Option<i64>,
+    pub(super) evidence_until: Option<i64>,
+    pub(super) evidence_expired: Option<bool>,
+    pub(super) ordinary_at: Option<i64>,
+    pub(super) next_ordinary_at: Option<i64>,
+    pub(super) paired: Option<bool>,
+    pub(super) historical_count: Option<u16>,
+    pub(super) earliest_historical_recheck_at: Option<i64>,
+    pub(super) no_dispatch_authority: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct LaneWorkView {
     pub(super) progress: Option<String>,
     pub(super) queue_oldest_pending_at: Option<i64>,
     pub(super) last_progress_at: Option<i64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) observation_schedule: Option<ObservationScheduleView>,
     #[serde(deserialize_with = "de_default")]
     pub(super) intent: LaneIntentView,
     #[serde(deserialize_with = "de_default")]
@@ -1399,6 +1418,8 @@ pub(super) struct ReadsView {
     pub(super) origin_delivery_windows: Option<OriginDeliveryWindowsView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) request_activity: Option<RequestActivityView>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) read_schedule: Vec<ObservationScheduleView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) operational_disposition: Option<OperationalDispositionView>,
     #[serde(deserialize_with = "de_vec")]

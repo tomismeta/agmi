@@ -2695,6 +2695,7 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
             None,
             None,
             Some(&snapshot),
+            None,
         )
         .unwrap();
 
@@ -2906,4 +2907,347 @@ fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
         .unwrap();
     assert_eq!(reopened.first().map(|(op, _)| op.id), Some(229));
     assert_eq!(eph.recent_continuation_cursor, 0);
+}
+
+#[test]
+fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::Config {
+        state_dir: dir.path().join("state"),
+        ..crate::config::Config::default()
+    };
+    cfg.capabilities.answer.mode = crate::config::Mode::Active;
+    cfg.capabilities.judge.mode = crate::config::Mode::Active;
+    cfg.capabilities.mine.mode = crate::config::Mode::Active;
+    cfg.capabilities.answer.schedule.poll_seconds = 300;
+    cfg.capabilities.judge.schedule.poll_seconds = 300;
+    cfg.capabilities.mine.schedule.poll_seconds = 300;
+    let store = Store::open(&cfg).unwrap();
+    store.set_authority_epoch(7).unwrap();
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+    store
+        .db
+        .execute("UPDATE lane_control SET paused=0", [])
+        .unwrap();
+    let control = store.control().unwrap();
+    let ans_lc = store.lane_control(LaneId::Answer).unwrap();
+    let jdg_lc = store.lane_control(LaneId::Judge).unwrap();
+    let min_lc = store.lane_control(LaneId::Mine).unwrap();
+    let ans_rev = cfg.lane_revision(LaneId::Answer).unwrap();
+    let jdg_rev = cfg.lane_revision(LaneId::Judge).unwrap();
+    let min_rev = cfg.lane_revision(LaneId::Mine).unwrap();
+
+    // Worst-case legal 3-lane ReadScheduleSnapshot must stay strictly <= 4 KiB (spec ~1,291 B).
+    let max_snap = crate::store::ReadScheduleSnapshot {
+        schema: crate::store::READ_SCHEDULE_SCHEMA,
+        sampled_at: i64::MAX,
+        lanes: vec![
+            crate::store::ReadScheduleLane {
+                lane: "answer".into(),
+                control_revision: i64::MAX,
+                config_revision: ans_rev.clone(),
+                source_seq: Some(u64::MAX),
+                source_at: i64::MAX - 200,
+                evidence_until: i64::MAX - 100,
+                ordinary_at: i64::MAX - 150,
+                wake_at: Some(i64::MAX - 10),
+                reason: "settled".into(),
+                paired: true,
+                historical_count: u16::MAX,
+                earliest_historical_recheck_at: Some(i64::MAX),
+            },
+            crate::store::ReadScheduleLane {
+                lane: "judge".into(),
+                control_revision: i64::MAX,
+                config_revision: jdg_rev.clone(),
+                source_seq: None,
+                source_at: i64::MAX - 200,
+                evidence_until: i64::MAX - 100,
+                ordinary_at: i64::MAX - 150,
+                wake_at: Some(i64::MAX - 10),
+                reason: "empty".into(),
+                paired: false,
+                historical_count: u16::MAX,
+                earliest_historical_recheck_at: Some(i64::MAX),
+            },
+            crate::store::ReadScheduleLane {
+                lane: "mine".into(),
+                control_revision: i64::MAX,
+                config_revision: min_rev.clone(),
+                source_seq: Some(u64::MAX),
+                source_at: i64::MAX - 200,
+                evidence_until: i64::MAX - 100,
+                ordinary_at: i64::MAX - 150,
+                wake_at: Some(i64::MAX - 10),
+                reason: "settled".into(),
+                paired: true,
+                historical_count: u16::MAX,
+                earliest_historical_recheck_at: Some(i64::MAX),
+            },
+        ],
+    };
+    assert!(max_snap.validate());
+    let encoded_len = serde_json::to_vec(&max_snap).unwrap().len();
+    assert!(
+        encoded_len <= crate::store::MAX_READ_SCHEDULE_BYTES,
+        "worst-case read_schedule {encoded_len} B must be <= 4096 B"
+    );
+
+    // M7 validation checks: Answer/Mine settled require non-null source_seq; Judge empty requires None;
+    // ordinary requires null source_seq / wake_at and zero source_at / evidence_until.
+    let mut bad_missing_seq = max_snap.clone();
+    bad_missing_seq.lanes[0].source_seq = None;
+    assert!(!bad_missing_seq.validate());
+    let mut bad_judge_seq = max_snap.clone();
+    bad_judge_seq.lanes[1].source_seq = Some(1);
+    assert!(!bad_judge_seq.validate());
+
+    // Seed initial runtime_state + origin_delivery marker, then verify out-of-band
+    // `update_read_schedule_only` updates `read_schedule` WITHOUT overwriting `origin_delivery`.
+    let delivery_marker = crate::net::origins::OriginDeliverySnapshot {
+        enabled: true,
+        policy_revision: "rev-preserve".into(),
+        configured_origins: 1,
+        preferred_index: 0,
+        last_switch_at: None,
+        preference_until: None,
+        last_switch_reason: None,
+        failover_count: 0,
+        last_failover_at: None,
+        logical_requests_attempting_fallback: 0,
+        usable_fallback_completions: 0,
+        origins: vec![crate::net::origins::OriginEndpointStatus {
+            index: 0,
+            role: crate::net::origins::OriginRole::Primary,
+            last_success_at: Some(now()),
+            last_failure_at: None,
+            last_failure_reason: None,
+            last_endpoint_class: None,
+            usable_completions: 1,
+        }],
+    };
+    store
+        .runtime_state_for_instance_with_diagnostics(
+            &cfg,
+            false,
+            false,
+            Some("inst-w6"),
+            Some(&delivery_marker),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Seed live observations matching Answer (answered=true), Mine (completed op), Judge (atomic empty).
+    let t0 = now();
+    let ans_stamp = crate::store::LaneObservationStamp {
+        authority_epoch: 7,
+        generation: control.generation,
+        request_sequence: 42,
+        started_at: t0 - 10,
+        completed_at: t0 - 10,
+    };
+    store
+        .seed_lane_observation_for_test(
+            LaneId::Answer,
+            ans_stamp,
+            crate::store::LaneObservation {
+                epoch: 223,
+                answered: true,
+                fingerprint: "fp-223",
+                challenge: &json!({"epoch": 223, "answered": true}),
+            },
+        )
+        .unwrap();
+    store
+        .seed_lane_observation_for_test(
+            LaneId::Mine,
+            ans_stamp,
+            crate::store::LaneObservation {
+                epoch: 223,
+                answered: true,
+                fingerprint: "fp-223",
+                challenge: &json!({"epoch": 223, "answered": true}),
+            },
+        )
+        .unwrap();
+    let mine_tx = format!("{:064x}", 77);
+    store
+        .db
+        .execute(
+            "INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
+             VALUES (77, 'mine', '223:fp-223', ?3, 'confirmed', '{}', ?1, ?1, ?2, 1)",
+            params![t0 - 15, control.generation, mine_tx],
+        )
+        .unwrap();
+    let jdg_adm = crate::store::AdmissionStampSnapshot {
+        account_generation: control.generation,
+        lane_control_revision: jdg_lc.control_revision,
+        authority_epoch: 7,
+        lane_config_revision: jdg_rev.clone(),
+    };
+    store
+        .record_lane_participation(
+            LaneId::Judge,
+            &jdg_adm,
+            &json!({
+                "observed_at": t0 - 10,
+                "valid_until": t0 + 110,
+                "completeness": "complete",
+                "observed_opportunities": 0,
+                "eligible_candidates": 0
+            }),
+        )
+        .unwrap();
+
+    let live_snap = crate::store::ReadScheduleSnapshot {
+        schema: crate::store::READ_SCHEDULE_SCHEMA,
+        sampled_at: t0,
+        lanes: vec![
+            crate::store::ReadScheduleLane {
+                lane: "answer".into(),
+                control_revision: ans_lc.control_revision,
+                config_revision: ans_rev.clone(),
+                source_seq: Some(42),
+                source_at: t0 - 10,
+                evidence_until: t0 + 110,
+                ordinary_at: t0 + 60,
+                wake_at: Some(t0 + 180),
+                reason: "settled".into(),
+                paired: true,
+                historical_count: 1,
+                earliest_historical_recheck_at: Some(t0 + 200),
+            },
+            crate::store::ReadScheduleLane {
+                lane: "judge".into(),
+                control_revision: jdg_lc.control_revision,
+                config_revision: jdg_rev.clone(),
+                source_seq: None,
+                source_at: t0 - 10,
+                evidence_until: t0 + 110,
+                ordinary_at: t0 + 40,
+                wake_at: Some(t0 + 85),
+                reason: "empty".into(),
+                paired: false,
+                historical_count: 0,
+                earliest_historical_recheck_at: None,
+            },
+            crate::store::ReadScheduleLane {
+                lane: "mine".into(),
+                control_revision: min_lc.control_revision,
+                config_revision: min_rev.clone(),
+                source_seq: Some(42),
+                source_at: t0 - 10,
+                evidence_until: t0 + 110,
+                ordinary_at: t0 + 60,
+                wake_at: Some(t0 + 180),
+                reason: "settled".into(),
+                paired: true,
+                historical_count: 0,
+                earliest_historical_recheck_at: None,
+            },
+        ],
+    };
+    assert!(live_snap.validate());
+
+    // Wrong authority/instance/generation must be rejected cleanly.
+    assert!(
+        !store
+            .update_read_schedule_only("wrong-inst", 7, control.generation, Some(&live_snap))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .update_read_schedule_only("inst-w6", 8, control.generation, Some(&live_snap))
+            .unwrap()
+    );
+    assert!(
+        store
+            .update_read_schedule_only("inst-w6", 7, control.generation, Some(&live_snap))
+            .unwrap()
+    );
+
+    // Raw `origin_delivery` must remain completely untouched by out-of-band `read_schedule` write!
+    let raw_pol: String = store
+        .db
+        .query_row(
+            "SELECT policy FROM runtime_policy WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pol_val: Value = serde_json::from_str(&raw_pol).unwrap();
+    assert_eq!(
+        pol_val["origin_delivery"]["policy_revision"],
+        "rev-preserve"
+    );
+    assert!(pol_val.get("read_schedule").is_some());
+
+    // Public `status` and `reads` project qualified scheduled_idle AND strip `read_schedule` from `effective_runtime.policy`.
+    let status = store.status(&cfg).unwrap();
+    assert!(
+        status["effective_runtime"]["policy"]
+            .get("read_schedule")
+            .is_none(),
+        "M5: effective_runtime.policy must strip read_schedule"
+    );
+    assert_eq!(
+        status["work"]["answer"]["observation_schedule"]["state"],
+        "scheduled_idle"
+    );
+    assert_eq!(
+        status["work"]["answer"]["observation_schedule"]["reason"],
+        "settled"
+    );
+    assert_eq!(
+        status["work"]["answer"]["observation_schedule"]["no_dispatch_authority"],
+        true
+    );
+    assert_eq!(
+        status["work"]["judge"]["observation_schedule"]["state"],
+        "scheduled_idle"
+    );
+    assert_eq!(
+        status["work"]["judge"]["observation_schedule"]["reason"],
+        "empty"
+    );
+    assert_eq!(
+        status["work"]["mine"]["observation_schedule"]["state"],
+        "scheduled_idle"
+    );
+
+    let reads = store.reads_projection().unwrap();
+    let rs_arr = reads["read_schedule"]
+        .as_array()
+        .expect("reads read_schedule array");
+    assert_eq!(rs_arr.len(), 3);
+    assert_eq!(rs_arr[0]["lane"], "answer");
+    assert_eq!(rs_arr[0]["historical_count"], 1);
+    assert_eq!(rs_arr[0]["paired"], true);
+
+    // Breaking Answer's proof (`answered=false`) must drop BOTH paired Answer and paired Mine while keeping solo Judge!
+    store
+        .db
+        .execute(
+            "UPDATE lane_observations SET answered=0 WHERE lane='answer'",
+            [],
+        )
+        .unwrap();
+    let status_after_unanswered = store.status(&cfg).unwrap();
+    assert!(
+        status_after_unanswered["work"]["answer"]
+            .get("observation_schedule")
+            .is_none()
+    );
+    assert!(
+        status_after_unanswered["work"]["mine"]
+            .get("observation_schedule")
+            .is_none(),
+        "paired Mine must drop when paired Answer fails qualification"
+    );
+    assert_eq!(
+        status_after_unanswered["work"]["judge"]["observation_schedule"]["state"],
+        "scheduled_idle"
+    );
 }

@@ -405,6 +405,56 @@ pub(crate) fn sanitize_request_activity_compact(
         .flatten()
 }
 
+/// Return `Some(wake_at)` when `status["work"][lane]["observation_schedule"]` is a
+/// validated, unexpired C6 `scheduled_idle` advisory (`at < wake_at`) and no controller/lane
+/// pause, reload block, future clock, or failed/in-flight discovery invalidates it.
+/// At `at == wake_at`, returns `None` so original health/intervention behavior restores.
+pub(super) fn scheduled_idle_wake(status: &Value, lane: &str, at: i64) -> Option<i64> {
+    if status["paused"] == true
+        || status["controller_stopped"] == true
+        || status["effective_runtime"]["reload_blocked"] == true
+        || lane_mode(status, lane) != Some("active")
+        || status["lane_controls"][lane]["authoritative_closure"]["state"] == "closed"
+        || status["work"][lane]["admission"]["allowed"] != true
+    {
+        return None;
+    }
+    let sched = status["work"][lane]["observation_schedule"].as_object()?;
+    let expected_reason = if lane == "judge" { "empty" } else { "settled" };
+    if sched.get("state").and_then(Value::as_str) != Some("scheduled_idle")
+        || sched.get("reason").and_then(Value::as_str) != Some(expected_reason)
+        || sched.get("no_dispatch_authority").and_then(Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    let wake_at = sched.get("wake_at").and_then(Value::as_i64)?;
+    let evidence_until = sched.get("evidence_until").and_then(Value::as_i64)?;
+    if wake_at <= 0 || evidence_until < 0 || at >= wake_at {
+        return None;
+    }
+    if lane == "judge" {
+        if status["work"]["judge"]["assessment"]["observed_at"]
+            .as_i64()
+            .is_some_and(|t| t > at)
+        {
+            return None;
+        }
+    } else if observation(status, lane)["observed_at"]
+        .as_i64()
+        .is_some_and(|t| t > at)
+    {
+        return None;
+    }
+    if let Some(row) = api::discovery(status, lane)
+        && (intervention::read_failed(row)
+            || row["in_flight"] == true
+            || row["state"] == "in_flight")
+    {
+        return None;
+    }
+    Some(wake_at)
+}
+
 /// Extract the store-validated top-level `request_activity` snapshot.
 /// Never falls back to `effective_runtime.policy.request_activity`.
 pub(crate) fn extract_request_activity(status: &Value) -> Option<Value> {
@@ -1188,7 +1238,11 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     if options.expect_participation && lane_mode(status, "answer") == Some("active") {
         match (observation_age, answer_fresh) {
             (None, _) => issues.push("challenge_unobserved"),
-            (_, Some(false)) => issues.push("challenge_observation_stale"),
+            (_, Some(false)) => {
+                if scheduled_idle_wake(status, "answer", at).is_none() {
+                    issues.push("challenge_observation_stale");
+                }
+            }
             (_, None) if !issues.contains(&"effective_policy_unavailable") => {
                 issues.push("effective_policy_unavailable");
             }
@@ -2823,6 +2877,14 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                     })
                 {
                     finding = ("degraded", "current_epoch_unanswered", observation);
+                }
+                if !read_only
+                    && admission == Some(false)
+                    && primary["state"] == "ok"
+                    && finding.1 == "work_evidence_unavailable"
+                    && scheduled_idle_wake(status, name, at).is_some()
+                {
+                    finding = ("ok", "scheduled_idle", observation);
                 }
             }
         }

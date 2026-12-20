@@ -4,6 +4,7 @@ use crate::endpoints::Endpoint;
 use crate::protocol::{
     BOUND_JOB_EXPIRY_CONFLICT, RestrictionBasis, RestrictionEvidence, RestrictionScope,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +94,185 @@ pub(crate) struct AdmittedChallenge {
 
 /// Runtime-only capacity bound for successful historical open-receipt witnesses (Section 7.1).
 pub(crate) const MAX_HISTORICAL_RECEIPT_WITNESSES: usize = 256;
+pub(crate) const READ_SCHEDULE_SCHEMA: u32 = 1;
+pub(crate) const MAX_READ_SCHEDULE_BYTES: usize = 4 * 1024;
+pub(crate) const SCHEDULED_IDLE_CHALLENGE_OBJECTIVE_SECONDS: u64 = 210;
+pub(crate) const SCHEDULED_IDLE_JUDGE_OBJECTIVE_SECONDS: u64 = 105;
+
+/// Disposable runtime diagnostic row inside `runtime_policy.read_schedule` (Section 8.3).
+/// Never admission, freshness, or retry authority; stripped from public `effective_runtime.policy`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadScheduleLane {
+    pub lane: String,
+    pub control_revision: i64,
+    pub config_revision: String,
+    #[serde(default)]
+    pub source_seq: Option<u64>,
+    pub source_at: i64,
+    pub evidence_until: i64,
+    pub ordinary_at: i64,
+    #[serde(default)]
+    pub wake_at: Option<i64>,
+    pub reason: String,
+    #[serde(default)]
+    pub paired: bool,
+    pub historical_count: u16,
+    #[serde(default)]
+    pub earliest_historical_recheck_at: Option<i64>,
+}
+
+/// Optional disposable `runtime_policy.read_schedule` root sibling (`<= 4 KiB`, Section 8.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadScheduleSnapshot {
+    pub schema: u32,
+    pub sampled_at: i64,
+    pub lanes: Vec<ReadScheduleLane>,
+}
+
+/// Qualified public projection view for a single lane's active scheduled-idle grant (Section 8.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QualifiedReadScheduleLane {
+    pub lane: String,
+    pub reason: String,
+    pub wake_at: i64,
+    pub evidence_until: i64,
+    pub evidence_expired: bool,
+    pub ordinary_at: i64,
+    pub next_ordinary_at: Option<i64>,
+    pub paired: bool,
+    pub historical_count: u16,
+    pub earliest_historical_recheck_at: Option<i64>,
+}
+
+impl QualifiedReadScheduleLane {
+    pub(crate) fn status_view(&self) -> Value {
+        json!({
+            "state": "scheduled_idle",
+            "reason": self.reason,
+            "wake_at": self.wake_at,
+            "evidence_until": self.evidence_until,
+            "evidence_expired": self.evidence_expired,
+            "no_dispatch_authority": true,
+        })
+    }
+
+    pub(crate) fn reads_view(&self) -> Value {
+        let mut obj = json!({
+            "lane": self.lane,
+            "state": "scheduled_idle",
+            "reason": self.reason,
+            "wake_at": self.wake_at,
+            "evidence_until": self.evidence_until,
+            "evidence_expired": self.evidence_expired,
+            "ordinary_at": self.ordinary_at,
+            "paired": self.paired,
+            "historical_count": self.historical_count,
+            "no_dispatch_authority": true,
+        });
+        if let Some(next) = self.next_ordinary_at {
+            obj["next_ordinary_at"] = json!(next);
+        }
+        if let Some(ts) = self.earliest_historical_recheck_at {
+            obj["earliest_historical_recheck_at"] = json!(ts);
+        }
+        obj
+    }
+}
+
+fn valid_lowerhex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl ReadScheduleSnapshot {
+    pub(crate) fn objective_seconds_for(kind: LaneId) -> u64 {
+        match kind {
+            LaneId::Answer | LaneId::Mine => SCHEDULED_IDLE_CHALLENGE_OBJECTIVE_SECONDS,
+            LaneId::Judge => SCHEDULED_IDLE_JUDGE_OBJECTIVE_SECONDS,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> bool {
+        if self.schema != READ_SCHEDULE_SCHEMA
+            || self.sampled_at < 0
+            || self.lanes.is_empty()
+            || self.lanes.len() > 3
+        {
+            return false;
+        }
+        let mut prev_lane: Option<&str> = None;
+        let mut answer_paired: Option<&ReadScheduleLane> = None;
+        let mut mine_paired: Option<&ReadScheduleLane> = None;
+        for row in &self.lanes {
+            let Some(kind) = LaneId::parse(&row.lane) else {
+                return false;
+            };
+            if prev_lane.is_some_and(|prev| prev >= row.lane.as_str()) {
+                return false;
+            }
+            prev_lane = Some(row.lane.as_str());
+            if row.control_revision < 0
+                || !valid_lowerhex_64(&row.config_revision)
+                || row.ordinary_at < 0
+                || row.earliest_historical_recheck_at.is_some_and(|ts| ts < 0)
+            {
+                return false;
+            }
+            match row.reason.as_str() {
+                "settled" | "empty" => {
+                    let Some(wake_at) = row.wake_at else {
+                        return false;
+                    };
+                    // M7: `source_seq` is mandatory (non-null, >0) for proof-bearing challenge
+                    // grants (`Answer`/`Mine`); Judge uses stamped assessment (`source_seq: None`).
+                    let seq_ok = match kind {
+                        LaneId::Answer | LaneId::Mine => {
+                            row.reason == "settled" && row.source_seq.is_some_and(|s| s > 0)
+                        }
+                        LaneId::Judge => row.reason == "empty" && row.source_seq.is_none(),
+                    };
+                    if !seq_ok
+                        || row.source_at < 0
+                        || row.evidence_until < row.source_at
+                        || wake_at <= row.source_at
+                        || wake_at <= row.ordinary_at
+                    {
+                        return false;
+                    }
+                }
+                "ordinary" | "ordinary_retry" | "pressure" => {
+                    // Non-proof entries carry null `source_seq`, zero source/expiry, and no wake_at.
+                    if row.source_seq.is_some()
+                        || row.source_at != 0
+                        || row.evidence_until != 0
+                        || row.wake_at.is_some()
+                        || row.paired
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            if row.paired {
+                match kind {
+                    LaneId::Answer => answer_paired = Some(row),
+                    LaneId::Mine => mine_paired = Some(row),
+                    LaneId::Judge => return false,
+                }
+            }
+        }
+        match (answer_paired, mine_paired) {
+            (None, None) => {}
+            (Some(a), Some(m))
+                if a.source_at == m.source_at
+                    && a.source_seq == m.source_seq
+                    && a.wake_at == m.wake_at => {}
+            _ => return false,
+        }
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_READ_SCHEDULE_BYTES)
+    }
+}
 
 /// Exact per-authority composite identity for a verified open-receipt witness.
 /// Never persisted or exposed in public diagnostics.
@@ -1180,6 +1360,99 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(exists)
+    }
+
+    /// Check whether `lane` has open admission and zero blocking non-terminal operations
+    /// for the C6 runtime-only elective scheduled-idle overlay (Section 8.2).
+    /// Unlike legacy idle extension (`lane_has_non_terminal_operations`), this new overlay
+    /// exempts:
+    ///  - proven unrelated historical nonblocking rows (older epoch `< current_epoch`), and
+    ///  - accepted current `confirmed` participation with exact matching `work_key` (`epoch:fingerprint`),
+    ///    non-empty `txid`, no conflicting live operation, and open admission.
+    ///
+    /// Arbitrary or mismatched `confirmed` rows and all active local/dispatching/retry/unknown
+    /// operations are rejected (fail closed).
+    pub(crate) fn lane_scheduled_idle_operations_clear(
+        &self,
+        config: &Config,
+        kind: LaneId,
+        current_work: Option<(u64, &str)>,
+        at: i64,
+    ) -> Result<bool> {
+        let current_epoch = current_work.map(|(epoch, _)| epoch);
+        let mut totals = Self::uncertainty_accounting(&self.db, config, kind, None, None, false)?;
+        if !self.fresh_lane_admission_open(config, kind, current_epoch, at, &mut totals)? {
+            return Ok(false);
+        }
+        let in_list = crate::store::state::OperationState::NON_TERMINAL_SQL_IN_LIST;
+        let sql = format!(
+            "SELECT state, work_key, txid FROM operations
+             WHERE kind=?1 AND state IN ({in_list})"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let rows = stmt
+            .query_map([kind.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let parse_work_key_epoch = |wk: &str| -> Option<u64> {
+            wk.split_once(':')
+                .and_then(|(ep, _)| ep.parse::<u64>().ok())
+        };
+        let exact_key = current_work.map(|(ep, fp)| format!("{ep}:{fp}"));
+        let mut current_confirmed = 0u32;
+        for (state, work_key, txid) in rows {
+            match state.as_str() {
+                "generating" | "loop_active" | "retry_model" | "model_unknown" | "generated"
+                | "prepared" | "retry" | "dispatching" => return Ok(false),
+                "queued" | "included_pending" | "unknown" => {
+                    // Only strictly historical non-current rows (already proven nonblocking by
+                    // `fresh_lane_admission_open`) are exempt.
+                    let strictly_historical = matches!(kind, LaneId::Answer | LaneId::Mine)
+                        && current_epoch.is_some_and(|cur| {
+                            parse_work_key_epoch(&work_key).is_some_and(|ep| ep < cur)
+                        });
+                    if !strictly_historical {
+                        return Ok(false);
+                    }
+                }
+                "confirmed" => {
+                    if txid.as_deref().is_none_or(|t| t.is_empty()) {
+                        return Ok(false);
+                    }
+                    match kind {
+                        LaneId::Answer | LaneId::Mine => {
+                            let Some(cur_epoch) = current_epoch else {
+                                return Ok(false);
+                            };
+                            if exact_key.as_deref() == Some(work_key.as_str()) {
+                                current_confirmed = current_confirmed.saturating_add(1);
+                                if current_confirmed > 1 {
+                                    return Ok(false);
+                                }
+                            } else if parse_work_key_epoch(&work_key)
+                                .is_some_and(|ep| ep < cur_epoch)
+                            {
+                                // Unrelated historical confirmed participation awaiting checkpoint finality.
+                            } else {
+                                // Reject arbitrary or mismatched confirmed rows.
+                                return Ok(false);
+                            }
+                        }
+                        LaneId::Judge => {
+                            // Accepted confirmed judgment with txid and open admission; Judge
+                            // also independently requires `observed_opportunities == 0`.
+                        }
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Return the latest Mine operation ID for `epoch` iff its state is completed/confirmed/final.

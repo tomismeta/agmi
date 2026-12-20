@@ -60,6 +60,12 @@ impl AnswerLane {
     pub(super) fn has_read(&self) -> bool {
         self.read.is_some()
     }
+    pub(super) fn ordinary_challenge_flight_id(&self) -> Option<u64> {
+        match self.read.as_ref() {
+            Some(ChallengeReadSlot::Ordinary(claim)) => Some(claim.flight_id),
+            _ => None,
+        }
+    }
 
     pub(super) fn install_ordinary_challenge(&mut self, claim: ChallengeClaim) {
         debug_assert!(self.read.is_none());
@@ -112,31 +118,52 @@ impl AnswerLane {
             let Some(ChallengeReadSlot::Ordinary(claim)) = self.read.take() else {
                 unreachable!("ordinary challenge slot");
             };
-            let extension_seconds = if let Some((challenge, observation)) =
+            let (
+                extension_seconds,
+                source_epoch,
+                source_fingerprint,
+                evidence_until,
+                elective_eligible,
+            ) = if let Some((challenge, observation)) =
                 services.finish_ordinary_challenge(&claim, &outcome)?
             {
                 if self.answerloop.occupied() {
                     services.observe_answerloop_challenge(&mut self.answerloop, &challenge)?;
                 }
+                let occupied = self.model.occupied() || self.answerloop.occupied();
                 let ext = services.evaluate_answer_idle_extension(
                     &challenge,
                     &observation,
                     claim.shared_phase_locked,
-                    self.model.occupied() || self.answerloop.occupied(),
+                    occupied,
                 )?;
+                let elective =
+                    services.evaluate_answer_elective_idle(&challenge, &observation, occupied)?;
+                let epoch = challenge.epoch;
+                let fp = challenge.fingerprint.clone();
+                let valid_until = observation.admit_before_unix;
                 self.observed = Some(CachedChallengeHint {
                     challenge,
                     observation,
                 });
-                ext
+                (ext, Some(epoch), Some(fp), valid_until, elective)
             } else {
                 services.withdraw_ordinary_idle_extension()?;
-                0
+                (0, None, None, 0, false)
             };
             return Ok(Some(OrdinaryIdleHint {
                 flight_id: claim.flight_id,
                 shared_phase_locked: claim.shared_phase_locked,
                 extension_seconds,
+                started_at: outcome.started_at,
+                completed_at: outcome.completed_at,
+                evidence_until,
+                source_epoch,
+                source_fingerprint,
+                source_sequence: claim.sequence,
+                observation_stamp: claim.lane_stamp,
+                elective_eligible,
+                participation_limit_at: None,
             }));
         }
         let Some(ChallengeReadSlot::Targeted { claim, .. }) = self.read.as_ref() else {

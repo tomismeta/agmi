@@ -880,6 +880,21 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
     if let Some(prog) = work.last_progress_at {
         let _ = write!(out, "; last_progress={}", ui.format_relative(prog));
     }
+    if let Some(sched) = work.observation_schedule.as_ref()
+        && sched.state.as_deref() == Some("scheduled_idle")
+        && let Some(wake_at) = sched.wake_at
+    {
+        let paired_note = if sched.paired == Some(true) {
+            ", paired"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "; scheduled_idle until {} (advisory{paired_note})",
+            ui.format_relative(wake_at)
+        );
+    }
     let primary = iv.next_observation.as_ref();
     let hist_missing = work
         .background_recovery

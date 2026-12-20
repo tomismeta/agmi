@@ -72,11 +72,20 @@ pub(in crate::runtime) struct PhysicalChallengeOutcome {
     pub class_settlement: Option<std::sync::Arc<crate::net::origins::ClassSettlement>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::runtime) struct OrdinaryIdleHint {
     pub flight_id: u64,
     pub shared_phase_locked: bool,
     pub extension_seconds: u64,
+    pub started_at: i64,
+    pub completed_at: i64,
+    pub evidence_until: i64,
+    pub source_epoch: Option<u64>,
+    pub source_fingerprint: Option<String>,
+    pub source_sequence: u64,
+    pub observation_stamp: AdmissionStampSnapshot,
+    pub elective_eligible: bool,
+    pub participation_limit_at: Option<i64>,
 }
 
 pub(in crate::runtime) struct ChallengeClaim {
@@ -132,6 +141,7 @@ pub(in crate::runtime) fn challenge_participation_assessment(
 pub(in crate::runtime) struct PhysicalChallengeFlight {
     pub id: u64,
     pub authority_epoch: u64,
+    pub started_at: i64,
     pub subscribers: Vec<LaneId>,
     pub task: tokio::task::JoinHandle<()>,
     pub completion: oneshot::Receiver<(Instant, Result<HostedResponse>)>,
@@ -1288,6 +1298,20 @@ impl HostContext {
         )?;
         // Valid JSON with a regressed epoch is NOT usable; apply conservative read backoff.
         self.evaluate_read_with_phase(key, applied, shared_retry_phase)?;
+        if applied {
+            self.record_accepted_challenge_version(
+                lane,
+                challenge.epoch,
+                stamp.completed_at,
+                stamp.request_sequence,
+                admission,
+            );
+            if lane == LaneId::Answer && !challenge.answered {
+                // Epoch-223 guardrail: fresh `answered: false` always revokes any scheduled-idle
+                // grant (and paired Mine grant if paired) without touching floors or history.
+                self.revoke_scheduled_idle(LaneId::Answer);
+            }
+        }
         Ok(applied.then_some(challenge))
     }
 
@@ -1371,6 +1395,7 @@ impl HostContext {
                 );
                 self.record_participation(lane, &observation, &assessment)?;
                 if ordinary {
+                    self.expire_challenge_wake_suppression(outcome.started_at);
                     let phase = if claim.shared_phase_locked {
                         "challenge:poll".to_owned()
                     } else {

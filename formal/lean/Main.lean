@@ -1650,6 +1650,27 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       repeats := ← parseU8 args[10]!
     }
     pure (encodeOption (fun n => Json.str (toString n)) (Agmi.ReadDemand.historyElectiveDeadline input))
+  | "D.idle" =>
+    if args.size != 7 then
+      throw "D.idle expects 7 arguments"
+    let input : Agmi.ReadDemand.IdlePollInput := {
+      now := ← parseU64 args[0]!
+      base := ← parseU64 args[1]!
+      grantUntil := ← parseU64 args[2]!
+      evidenceUntil := ← parseU64 args[3]!
+      current := ← parseBool args[4]!
+      eligible := ← parseBool args[5]!
+      invalidated := ← parseBool args[6]!
+    }
+    let view := Agmi.ReadDemand.evalIdlePoll input
+    pure (Json.arr #[encodeU64 view.due, Json.bool view.scheduled, Json.bool view.expired])
+  | "D.wake" =>
+    if args.size != 3 then
+      throw "D.wake expects 3 arguments"
+    let floor ← parseU64 args[0]!
+    let due ← parseU64 args[1]!
+    let wake ← parseU64 args[2]!
+    pure (encodeU64 (Agmi.ReadDemand.applyCausalWake floor due wake))
   | "C.event" =>
     if args.size != 8 then
       throw "C.event expects 8 arguments"

@@ -20,6 +20,7 @@ fn paged_inventory(runtime: &HostAccess, count: usize) -> Inventory {
             observation: tests::observation(runtime, LaneId::Judge),
             started_at: ts,
             completed_at: ts,
+            sequence: 1,
             rows: index..index + 1,
         });
     }
@@ -1935,6 +1936,7 @@ async fn prepared_judge_revalidation_requires_matching_payload_target() {
                     observation: tests::observation(rt, LaneId::Judge),
                     started_at: ts,
                     completed_at: ts,
+                    sequence: 1,
                     rows: 0..1,
                 }),
                 None,

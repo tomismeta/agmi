@@ -1348,3 +1348,71 @@ fn retired_background_job_is_excluded_from_automatic_next_observation_selection(
     );
     assert_eq!(bg["next_at"], 10_600);
 }
+
+#[test]
+fn wave6_scheduled_idle_health_intervention_and_wake_at_restoration() {
+    let (config, options, mut status) = fixture();
+    // Stale Answer observation (last observed at 9_700, > 120s max_age) during valid scheduled_idle until 10_150.
+    status["observations"]["answer"] = json!({
+        "epoch": 223,
+        "answered": true,
+        "observed_at": 9_700,
+        "fresh": false,
+        "freshness": "stale"
+    });
+    status["work"]["answer"]["observation_schedule"] = json!({
+        "state": "scheduled_idle",
+        "reason": "settled",
+        "wake_at": 10_150,
+        "evidence_until": 9_820,
+        "evidence_expired": true,
+        "no_dispatch_authority": true
+    });
+
+    // Strictly before `wake_at` (`at = 10_000 < 10_150`): Answer reports healthy scheduled_idle,
+    // automatic_recovery with next_at = wake_at, and zero stale observation warning/degradation.
+    let idle_report = evaluate(&config, options, &status, 10_000);
+    assert_eq!(idle_report["components"]["answer"]["state"], "ok");
+    assert_eq!(
+        idle_report["work"]["answer"]["intervention"]["status"],
+        "automatic_recovery"
+    );
+    assert_eq!(
+        idle_report["work"]["answer"]["intervention"]["reason"],
+        "scheduled_idle"
+    );
+    assert_eq!(
+        idle_report["work"]["answer"]["intervention"]["next_at"],
+        10_150
+    );
+    assert_eq!(
+        idle_report["work"]["answer"]["observation_schedule"]["state"],
+        "scheduled_idle"
+    );
+    let mut compact = idle_report.clone();
+    crate::health::compact::compact_diagnostics(&mut compact);
+    assert_eq!(
+        compact["work"]["answer"]["observation_schedule"]["state"],
+        "scheduled_idle"
+    );
+    assert_eq!(
+        compact["work"]["answer"]["observation_schedule"]["wake_at"],
+        10_150
+    );
+
+    // At `at == wake_at` (`10_150`): exact original behavior restored (scheduled_idle inactive, stale surfaces).
+    let at_wake = evaluate(&config, options, &status, 10_150);
+    assert_ne!(
+        at_wake["work"]["answer"]["intervention"]["reason"], "scheduled_idle",
+        "at == wake_at must restore exact original stale behavior"
+    );
+
+    // Higher severity always wins even while `at < wake_at` (e.g., global pause / reload_blocked).
+    let mut paused = status.clone();
+    paused["paused"] = json!(true);
+    let paused_report = evaluate(&config, options, &paused, 10_000);
+    assert_ne!(
+        paused_report["work"]["answer"]["intervention"]["reason"],
+        "scheduled_idle"
+    );
+}

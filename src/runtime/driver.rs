@@ -87,6 +87,13 @@ impl HostAccess {
                 staged_challenges: Vec::new(),
                 physical_challenges: Vec::new(),
                 next_physical_challenge_id: 1,
+                scheduled_idle: [None, None, None],
+                accepted_challenge_epoch: None,
+                pending_wakes: Vec::new(),
+                causal_recheck: [None, None],
+                last_causal_accel_at: [None, None],
+                suppressed_challenge_wake_epoch: None,
+                last_read_schedule_json: None,
             },
             lanes: NativeLanes::default(),
         })
@@ -264,6 +271,7 @@ impl HostContext {
                             self.ordinary_base_deadline[idx] = None;
                             self.last_discovery_failure[idx] = None;
                             self.historical_receipts.invalidate_lane(kind);
+                            self.revoke_scheduled_idle(kind);
                         }
                     }
                     if self.config.effective_answer_loop().is_some() {
@@ -293,6 +301,7 @@ impl HostContext {
                         .has_fallbacks()
                         .then(|| self.protocol.delivery_windows_snapshot());
                     let activity = self.request_activity_snapshot();
+                    let read_schedule = self.build_read_schedule_snapshot(now());
                     self.store.runtime_state_for_instance_with_diagnostics(
                         &self.config,
                         self.reload_blocked,
@@ -301,6 +310,7 @@ impl HostContext {
                         delivery.as_ref(),
                         windows.as_ref(),
                         activity.as_ref(),
+                        read_schedule.as_ref(),
                     )?;
                     self.last_runtime_state = None;
                 }
@@ -396,14 +406,21 @@ impl HostContext {
         kind: LaneId,
         backoff: &crate::store::ReadBackoff,
     ) -> Result<i64> {
+        let now_s = now();
         let jitter = self.ordinary_discovery_failure_jitter(kind, backoff);
-        self.store.ordinary_discovery_next_at_with_jitter(
+        let base = self.store.ordinary_discovery_next_at_with_jitter(
             &self.config,
             kind,
             backoff,
             jitter,
-            now(),
-        )
+            now_s,
+        )?;
+        if backoff.failures == 0
+            && let Some(wake_at) = self.active_scheduled_idle_wake_at(kind, base, now_s)?
+        {
+            return Ok(base.max(wake_at));
+        }
+        Ok(base)
     }
 
     pub(in crate::runtime) fn answer_mine_shared_retry_policy(&self) -> bool {
@@ -486,7 +503,12 @@ impl HostContext {
 
     /// Withdraw any active W3 idle extension back to the known unextended base deadline
     /// without lengthening an earlier persisted schedule and without rebasing from `now()`.
-    pub(in crate::runtime) fn withdraw_ordinary_idle_extension(&self, kind: LaneId) -> Result<()> {
+    /// Also revokes any active C6 runtime-only scheduled-idle overlay (with paired revocation).
+    pub(in crate::runtime) fn withdraw_ordinary_idle_extension(
+        &mut self,
+        kind: LaneId,
+    ) -> Result<()> {
+        self.revoke_scheduled_idle(kind);
         let idx = crate::runtime::registry::lane_index(kind);
         if let Some(base_deadline) = self.ordinary_base_deadline[idx]
             && self.store.next_at(kind)? > base_deadline
@@ -494,6 +516,728 @@ impl HostContext {
             self.store.defer_until(kind, base_deadline)?;
         }
         Ok(())
+    }
+
+    pub(in crate::runtime) fn clear_runtime_schedule_overlays(&mut self) {
+        self.scheduled_idle = [None, None, None];
+        self.pending_wakes.clear();
+        self.causal_recheck = [None, None];
+        self.last_causal_accel_at = [None, None];
+        self.suppressed_challenge_wake_epoch = None;
+        self.accepted_challenge_epoch = None;
+        self.last_read_schedule_json = None;
+    }
+
+    pub(in crate::runtime) fn revoke_scheduled_idle(&mut self, kind: LaneId) {
+        let idx = crate::runtime::registry::lane_index(kind);
+        let was_paired = self.scheduled_idle[idx].take().is_some_and(|g| g.paired);
+        if was_paired {
+            let peer = match kind {
+                LaneId::Answer => Some(LaneId::Mine),
+                LaneId::Mine => Some(LaneId::Answer),
+                LaneId::Judge => None,
+            };
+            if let Some(peer) = peer {
+                let p_idx = crate::runtime::registry::lane_index(peer);
+                if self.scheduled_idle[p_idx]
+                    .as_ref()
+                    .is_some_and(|g| g.paired)
+                {
+                    self.scheduled_idle[p_idx] = None;
+                }
+            }
+        }
+    }
+
+    /// Exact Section 8.2 scheduled-idle gap anchored at physical launch instant:
+    /// `target_gap = min(poll_seconds, objective)` (`210s` challenge, `105s` judge),
+    /// `spread = min(jitter_seconds, 5, target_gap / 8)`, `gap = target_gap - stagger(spread)`.
+    fn scheduled_idle_gap(&self, kind: LaneId, phase: &str) -> u64 {
+        let sched = self.config.schedule(kind);
+        let objective = crate::store::ReadScheduleSnapshot::objective_seconds_for(kind);
+        let target_gap = sched.poll_seconds.min(objective);
+        let spread = sched.jitter_seconds.min(5).min(target_gap / 8);
+        let sub = stagger(&self.config, spread, phase);
+        target_gap.saturating_sub(sub)
+    }
+
+    fn active_scheduled_idle_wake_at(
+        &self,
+        kind: LaneId,
+        base: i64,
+        now_s: i64,
+    ) -> Result<Option<i64>> {
+        let idx = crate::runtime::registry::lane_index(kind);
+        let Some(grant) = self.scheduled_idle[idx].as_ref() else {
+            return Ok(None);
+        };
+        let mut current =
+            self.controller
+                && !self.stopping()
+                && !self.reload_blocked
+                && self.once.is_none()
+                && self.config.mode(kind) == Mode::Active
+                && self.config.lane_allows_elective_scheduled_idle(kind)
+                && grant.authority_epoch == self.authority_epoch
+                && grant.origin_digest_generation == self.origin_digest_generation
+                && self
+                    .store
+                    .control()
+                    .ok()
+                    .is_some_and(|c| !c.paused && c.generation == grant.control_generation)
+                && self.store.lane_control(kind).ok().is_some_and(|lc| {
+                    !lc.paused && lc.control_revision == grant.lane_control_revision
+                })
+                && self
+                    .config
+                    .lane_revision(kind)
+                    .ok()
+                    .is_some_and(|rev| rev == grant.lane_revision);
+        if matches!(kind, LaneId::Answer | LaneId::Mine) && self.challenge_auth_denied {
+            current = false;
+        }
+        if grant.paired && !self.answer_mine_phase_locked() {
+            current = false;
+        }
+        let current_work = grant.source_epoch.zip(grant.source_fingerprint.as_deref());
+        let eligible = current
+            && !self.has_preparation(kind)?
+            && self.store.lane_scheduled_idle_operations_clear(
+                &self.config,
+                kind,
+                current_work,
+                now_s,
+            )?
+            && match kind {
+                LaneId::Mine => grant
+                    .participation_limit_at
+                    .is_none_or(|limit| grant.wake_at <= limit),
+                LaneId::Answer | LaneId::Judge => true,
+            };
+        let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
+        let view = crate::decision::read_demand::eval_idle_poll(
+            crate::decision::read_demand::IdlePollInput {
+                now: to_u64(now_s),
+                base: to_u64(base),
+                grant_until: to_u64(grant.wake_at),
+                evidence_until: to_u64(grant.evidence_until),
+                current,
+                eligible,
+                invalidated: !current || !eligible,
+            },
+        );
+        Ok(view
+            .scheduled
+            .then_some(crate::decision::pacing::sat_i64(view.due)))
+    }
+
+    pub(in crate::runtime) fn evaluate_answer_elective_idle(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        model_or_loop_occupied: bool,
+    ) -> Result<bool> {
+        if !self.controller
+            || self.once.is_some()
+            || self.reload_blocked
+            || self.config.mode(LaneId::Answer) != Mode::Active
+            || !self
+                .config
+                .lane_allows_elective_scheduled_idle(LaneId::Answer)
+            || self.challenge_auth_denied
+            || model_or_loop_occupied
+            || !challenge.answered
+            || self.store.control()?.paused
+            || self.store.lane_control(LaneId::Answer)?.paused
+        {
+            return Ok(false);
+        }
+        let backoff = self
+            .store
+            .read_backoff(&Self::discovery_key(LaneId::Answer))?;
+        if backoff.failures > 0
+            || self
+                .store
+                .discovery_last_success_at(LaneId::Answer)?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        Ok(
+            self.scoped_observation_current(LaneId::Answer, observation)?
+                && self
+                    .store
+                    .lane_participation_stamp_current(LaneId::Answer, &observation.stamp)?
+                && !self.has_preparation(LaneId::Answer)?
+                && self.store.lane_scheduled_idle_operations_clear(
+                    &self.config,
+                    LaneId::Answer,
+                    Some((challenge.epoch, &challenge.fingerprint)),
+                    now(),
+                )?,
+        )
+    }
+
+    pub(in crate::runtime) fn evaluate_mine_elective_idle(
+        &self,
+        challenge: &Challenge,
+        observation: &Observation,
+        completed_at: i64,
+    ) -> Result<(bool, Option<i64>)> {
+        if !self.controller
+            || self.once.is_some()
+            || self.reload_blocked
+            || self.config.mode(LaneId::Mine) != Mode::Active
+            || !self
+                .config
+                .lane_allows_elective_scheduled_idle(LaneId::Mine)
+            || self.challenge_auth_denied
+            || self.store.control()?.paused
+            || self.store.lane_control(LaneId::Mine)?.paused
+        {
+            return Ok((false, None));
+        }
+        let backoff = self
+            .store
+            .read_backoff(&Self::discovery_key(LaneId::Mine))?;
+        if backoff.failures > 0
+            || self
+                .store
+                .discovery_last_success_at(LaneId::Mine)?
+                .is_none()
+        {
+            return Ok((false, None));
+        }
+        let limit_at = if self.config.capabilities.mine.schedule.each_epoch {
+            None
+        } else {
+            let next_participation = self.store.participation_next_at(LaneId::Mine)?;
+            if next_participation <= completed_at.max(now()) {
+                return Ok((false, None));
+            }
+            Some(next_participation)
+        };
+        let epoch_or_interval_settled = self
+            .store
+            .latest_completed_mine_id_for_epoch(challenge.epoch)?
+            .is_some()
+            || (!self.config.capabilities.mine.schedule.each_epoch && limit_at.is_some());
+        let eligible = self.scoped_observation_current(LaneId::Mine, observation)?
+            && self
+                .store
+                .lane_participation_stamp_current(LaneId::Mine, &observation.stamp)?
+            && !self.has_preparation(LaneId::Mine)?
+            && epoch_or_interval_settled
+            && self.store.lane_scheduled_idle_operations_clear(
+                &self.config,
+                LaneId::Mine,
+                Some((challenge.epoch, &challenge.fingerprint)),
+                now(),
+            )?;
+        Ok((eligible, limit_at))
+    }
+
+    fn compute_lane_scheduled_idle_candidate(
+        &self,
+        kind: LaneId,
+        started_at: i64,
+        completed_at: i64,
+        phase: &str,
+        participation_limit_at: Option<i64>,
+    ) -> Result<Option<(i64, i64)>> {
+        let now_s = now();
+        let gap = self.scheduled_idle_gap(kind, phase);
+        if gap == 0 {
+            return Ok(None);
+        }
+        let sched = self.config.schedule(kind);
+        let obj = crate::store::ReadScheduleSnapshot::objective_seconds_for(kind);
+        let max_from_source = completed_at.saturating_add(crate::decision::pacing::sat_i64(
+            sched.poll_seconds.min(obj).saturating_add(1),
+        ));
+        let mut wake_at = started_at
+            .saturating_add(crate::decision::pacing::sat_i64(gap))
+            .min(max_from_source);
+        if let Some(limit) = participation_limit_at {
+            wake_at = wake_at.min(limit);
+        }
+        let backoff = self.store.read_backoff(&Self::discovery_key(kind))?;
+        let ordinary_at = self.store.ordinary_discovery_next_at_with_jitter(
+            &self.config,
+            kind,
+            &backoff,
+            0,
+            now_s,
+        )?;
+        if wake_at <= ordinary_at || wake_at <= now_s || wake_at <= completed_at {
+            return Ok(None);
+        }
+        Ok(Some((wake_at, ordinary_at)))
+    }
+
+    pub(in crate::runtime) fn install_scheduled_idle_single(
+        &mut self,
+        kind: LaneId,
+        hint: &OrdinaryIdleHint,
+    ) -> Result<()> {
+        if !hint.elective_eligible {
+            self.revoke_scheduled_idle(kind);
+            return Ok(());
+        }
+        // When Answer and Mine are phase-locked and both active, a solo lane never grants
+        // scheduled idle unilaterally (paired grant requires both siblings on one flight).
+        if matches!(kind, LaneId::Answer | LaneId::Mine) && self.answer_mine_phase_locked() {
+            let peer = if kind == LaneId::Answer {
+                LaneId::Mine
+            } else {
+                LaneId::Answer
+            };
+            if self.config.mode(peer) != Mode::Off {
+                self.revoke_scheduled_idle(kind);
+                return Ok(());
+            }
+        }
+        let phase = format!("{}:idle", kind.as_str());
+        let Some((wake_at, ordinary_at)) = self.compute_lane_scheduled_idle_candidate(
+            kind,
+            hint.started_at,
+            hint.completed_at,
+            &phase,
+            hint.participation_limit_at,
+        )?
+        else {
+            self.revoke_scheduled_idle(kind);
+            return Ok(());
+        };
+        let idx = crate::runtime::registry::lane_index(kind);
+        self.scheduled_idle[idx] = Some(ScheduledIdleGrant {
+            wake_at,
+            ordinary_at,
+            evidence_until: hint.evidence_until,
+            source_observed_at: hint.completed_at,
+            source_sequence: Some(hint.source_sequence),
+            source_epoch: hint.source_epoch,
+            source_fingerprint: hint.source_fingerprint.clone(),
+            authority_epoch: hint.observation_stamp.authority_epoch,
+            control_generation: hint.observation_stamp.account_generation,
+            lane_control_revision: hint.observation_stamp.lane_control_revision,
+            lane_revision: hint.observation_stamp.lane_config_revision.clone(),
+            origin_digest_generation: self.origin_digest_generation,
+            paired: false,
+            participation_limit_at: hint.participation_limit_at,
+        });
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn install_scheduled_idle_pair(
+        &mut self,
+        answer: &OrdinaryIdleHint,
+        mine: &OrdinaryIdleHint,
+    ) -> Result<()> {
+        if !answer.elective_eligible || !mine.elective_eligible || !self.answer_mine_phase_locked()
+        {
+            self.revoke_scheduled_idle(LaneId::Answer);
+            self.revoke_scheduled_idle(LaneId::Mine);
+            return Ok(());
+        }
+        let Some((a_wake, a_ord)) = self.compute_lane_scheduled_idle_candidate(
+            LaneId::Answer,
+            answer.started_at,
+            answer.completed_at,
+            "challenge:idle",
+            None,
+        )?
+        else {
+            self.revoke_scheduled_idle(LaneId::Answer);
+            self.revoke_scheduled_idle(LaneId::Mine);
+            return Ok(());
+        };
+        let Some((m_wake, m_ord)) = self.compute_lane_scheduled_idle_candidate(
+            LaneId::Mine,
+            mine.started_at,
+            mine.completed_at,
+            "challenge:idle",
+            mine.participation_limit_at,
+        )?
+        else {
+            self.revoke_scheduled_idle(LaneId::Answer);
+            self.revoke_scheduled_idle(LaneId::Mine);
+            return Ok(());
+        };
+        let shared_wake = a_wake.min(m_wake);
+        let now_s = now();
+        if shared_wake <= a_ord.max(m_ord)
+            || shared_wake <= now_s
+            || shared_wake <= answer.completed_at.max(mine.completed_at)
+        {
+            self.revoke_scheduled_idle(LaneId::Answer);
+            self.revoke_scheduled_idle(LaneId::Mine);
+            return Ok(());
+        }
+        let a_idx = crate::runtime::registry::lane_index(LaneId::Answer);
+        let m_idx = crate::runtime::registry::lane_index(LaneId::Mine);
+        self.scheduled_idle[a_idx] = Some(ScheduledIdleGrant {
+            wake_at: shared_wake,
+            ordinary_at: a_ord,
+            evidence_until: answer.evidence_until,
+            source_observed_at: answer.completed_at,
+            source_sequence: Some(answer.source_sequence),
+            source_epoch: answer.source_epoch,
+            source_fingerprint: answer.source_fingerprint.clone(),
+            authority_epoch: answer.observation_stamp.authority_epoch,
+            control_generation: answer.observation_stamp.account_generation,
+            lane_control_revision: answer.observation_stamp.lane_control_revision,
+            lane_revision: answer.observation_stamp.lane_config_revision.clone(),
+            origin_digest_generation: self.origin_digest_generation,
+            paired: true,
+            participation_limit_at: None,
+        });
+        self.scheduled_idle[m_idx] = Some(ScheduledIdleGrant {
+            wake_at: shared_wake,
+            ordinary_at: m_ord,
+            evidence_until: mine.evidence_until,
+            source_observed_at: mine.completed_at,
+            source_sequence: Some(mine.source_sequence),
+            source_epoch: mine.source_epoch,
+            source_fingerprint: mine.source_fingerprint.clone(),
+            authority_epoch: mine.observation_stamp.authority_epoch,
+            control_generation: mine.observation_stamp.account_generation,
+            lane_control_revision: mine.observation_stamp.lane_control_revision,
+            lane_revision: mine.observation_stamp.lane_config_revision.clone(),
+            origin_digest_generation: self.origin_digest_generation,
+            paired: true,
+            participation_limit_at: mine.participation_limit_at,
+        });
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn record_accepted_challenge_version(
+        &mut self,
+        _lane: LaneId,
+        epoch: u64,
+        completed_at: i64,
+        sequence: u64,
+        stamp: &AdmissionStampSnapshot,
+    ) {
+        let Some(prev) = self.accepted_challenge_epoch else {
+            // Section 8.1: initial startup baseline alone is NOT an advance.
+            self.accepted_challenge_epoch = Some(epoch);
+            return;
+        };
+        if epoch <= prev {
+            return;
+        }
+        self.accepted_challenge_epoch = Some(epoch);
+        if self
+            .suppressed_challenge_wake_epoch
+            .is_some_and(|(sup_epoch, _)| sup_epoch <= epoch)
+        {
+            self.suppressed_challenge_wake_epoch = None;
+        }
+        // Challenge epoch advanced: invalidate any prior-epoch Answer/Mine scheduled idle.
+        self.revoke_scheduled_idle(LaneId::Answer);
+        self.revoke_scheduled_idle(LaneId::Mine);
+        // Signal 1: accepted challenge epoch advance -> request Judge inventory check.
+        let Ok(dest_rev) = self.config.lane_revision(LaneId::Judge) else {
+            return;
+        };
+        self.enqueue_pending_wake(PendingWake {
+            destination: WakeDestination::Judge,
+            reason: WakeReason::NewSourceVersion,
+            source_version: epoch,
+            observed_at: completed_at,
+            authority_epoch: stamp.authority_epoch,
+            control_generation: stamp.account_generation,
+            origin_digest_generation: self.origin_digest_generation,
+            source_lane_revision: stamp.lane_config_revision.clone(),
+            dest_lane_revision: dest_rev,
+            source_sequence: sequence,
+        });
+    }
+
+    pub(in crate::runtime) fn on_validated_assignment_observed(
+        &mut self,
+        assignment: &Assignment,
+        completed_at: i64,
+        sequence: u64,
+        stamp: &AdmissionStampSnapshot,
+    ) {
+        // Section 8.1 Signal 2: validated selected assignment with bound answer epoch strictly
+        // greater than last accepted challenge version requests one shared challenge observation.
+        // Never set `accepted_challenge_epoch` from assignment.
+        let Some(accepted_epoch) = self.accepted_challenge_epoch else {
+            return;
+        };
+        if assignment.epoch <= accepted_epoch {
+            return;
+        }
+        if self
+            .suppressed_challenge_wake_epoch
+            .is_some_and(|(sup_epoch, _)| assignment.epoch <= sup_epoch)
+        {
+            return;
+        }
+        let dest_lane = if self.config.mode(LaneId::Answer) != Mode::Off {
+            LaneId::Answer
+        } else if self.config.mode(LaneId::Mine) != Mode::Off {
+            LaneId::Mine
+        } else {
+            return;
+        };
+        let Ok(dest_rev) = self.config.lane_revision(dest_lane) else {
+            return;
+        };
+        self.suppressed_challenge_wake_epoch = Some((assignment.epoch, now()));
+        self.enqueue_pending_wake(PendingWake {
+            destination: WakeDestination::Challenge,
+            reason: WakeReason::NewSourceVersion,
+            source_version: assignment.epoch,
+            observed_at: completed_at,
+            authority_epoch: stamp.authority_epoch,
+            control_generation: stamp.account_generation,
+            origin_digest_generation: self.origin_digest_generation,
+            source_lane_revision: stamp.lane_config_revision.clone(),
+            dest_lane_revision: dest_rev,
+            source_sequence: sequence,
+        });
+    }
+
+    pub(in crate::runtime) fn expire_challenge_wake_suppression(&mut self, started_at: i64) {
+        if self
+            .suppressed_challenge_wake_epoch
+            .is_some_and(|(_, suppressed_at)| suppressed_at <= started_at)
+        {
+            self.suppressed_challenge_wake_epoch = None;
+        }
+    }
+
+    fn enqueue_pending_wake(&mut self, wake: PendingWake) {
+        if let Some(existing) = self
+            .pending_wakes
+            .iter_mut()
+            .find(|w| w.destination == wake.destination && w.reason == wake.reason)
+        {
+            if wake.source_version > existing.source_version
+                || (wake.source_version == existing.source_version
+                    && wake.observed_at > existing.observed_at)
+            {
+                *existing = wake;
+            }
+        } else {
+            self.pending_wakes.push(wake);
+        }
+    }
+
+    fn wake_valid_for_current_state(&self, wake: &PendingWake) -> Result<bool> {
+        if !self.controller || self.stopping() || self.reload_blocked || self.once.is_some() {
+            return Ok(false);
+        }
+        if wake.authority_epoch != self.authority_epoch
+            || wake.origin_digest_generation != self.origin_digest_generation
+        {
+            return Ok(false);
+        }
+        let control = self.store.control()?;
+        if control.paused || control.generation != wake.control_generation {
+            return Ok(false);
+        }
+        match wake.destination {
+            WakeDestination::Judge => {
+                if self.config.mode(LaneId::Judge) == Mode::Off
+                    || self.store.lane_control(LaneId::Judge)?.paused
+                {
+                    return Ok(false);
+                }
+                if self.config.lane_revision(LaneId::Judge)? != wake.dest_lane_revision {
+                    return Ok(false);
+                }
+            }
+            WakeDestination::Challenge => {
+                let any_active = [LaneId::Answer, LaneId::Mine].into_iter().any(|l| {
+                    self.config.mode(l) != Mode::Off
+                        && self.store.lane_control(l).ok().is_some_and(|lc| !lc.paused)
+                });
+                if !any_active {
+                    return Ok(false);
+                }
+                if self
+                    .accepted_challenge_epoch
+                    .is_some_and(|e| e >= wake.source_version)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn accelerate_lane_ordinary_schedule(&mut self, lane: LaneId, now_s: i64) -> Result<bool> {
+        if self.config.mode(lane) == Mode::Off || self.store.lane_control(lane)?.paused {
+            return Ok(false);
+        }
+        self.revoke_scheduled_idle(lane);
+        let key = Self::discovery_key(lane);
+        let backoff = self.store.read_backoff(&key)?;
+        let endpoint = if lane == LaneId::Judge {
+            Endpoint::Assignments
+        } else {
+            Endpoint::Challenge
+        };
+        let endpoint_floor = self
+            .store
+            .request_not_before(&self.config, endpoint, None)?;
+        let failure_overlay = self
+            .store
+            .ordinary_discovery_failure_overlay(
+                &self.config,
+                lane,
+                &backoff,
+                self.ordinary_discovery_failure_jitter(lane, &backoff),
+                now_s,
+            )
+            .unwrap_or(0);
+        let hard_floor = backoff.next_at.max(endpoint_floor).max(failure_overlay);
+        let current_schedule = self.store.next_at(lane)?;
+        let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
+        let accelerated =
+            crate::decision::pacing::sat_i64(crate::decision::read_demand::apply_causal_wake(
+                to_u64(hard_floor),
+                to_u64(current_schedule),
+                to_u64(now_s),
+            ));
+        if accelerated < current_schedule {
+            self.store.defer_until(lane, accelerated)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(in crate::runtime) fn build_read_schedule_snapshot(
+        &self,
+        now_s: i64,
+    ) -> Option<crate::store::ReadScheduleSnapshot> {
+        let mut lanes = Vec::new();
+        for lane in LaneId::ALL {
+            let idx = crate::runtime::registry::lane_index(lane);
+            let backoff = self.store.read_backoff(&Self::discovery_key(lane)).ok();
+            let base = backoff
+                .as_ref()
+                .and_then(|b| {
+                    self.store
+                        .ordinary_discovery_next_at_with_jitter(&self.config, lane, b, 0, now_s)
+                        .ok()
+                })
+                .unwrap_or(0)
+                .max(0);
+            let (hist_count_u32, earliest_historical_recheck_at) =
+                self.historical_receipts.lane_summary(lane, now_s);
+            let historical_count = u16::try_from(hist_count_u32).unwrap_or(u16::MAX);
+            let Ok(config_revision) = self.config.lane_revision(lane) else {
+                continue;
+            };
+            let Ok(lc) = self.store.lane_control(lane) else {
+                continue;
+            };
+            if let Some(grant) = self.scheduled_idle[idx].as_ref()
+                && backoff.as_ref().is_some_and(|b| b.failures == 0)
+                && self
+                    .active_scheduled_idle_wake_at(lane, base, now_s)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                let reason = if lane == LaneId::Judge {
+                    "empty"
+                } else {
+                    "settled"
+                };
+                lanes.push(crate::store::ReadScheduleLane {
+                    lane: lane.as_str().to_owned(),
+                    control_revision: grant.lane_control_revision,
+                    config_revision,
+                    source_seq: grant.source_sequence,
+                    source_at: grant.source_observed_at,
+                    evidence_until: grant.evidence_until,
+                    ordinary_at: grant.ordinary_at.max(0),
+                    wake_at: Some(grant.wake_at),
+                    reason: reason.to_owned(),
+                    paired: grant.paired,
+                    historical_count,
+                    earliest_historical_recheck_at,
+                });
+            } else if historical_count > 0 {
+                // Non-proof ordinary row carrying only bounded historical witness summary (M7).
+                lanes.push(crate::store::ReadScheduleLane {
+                    lane: lane.as_str().to_owned(),
+                    control_revision: lc.control_revision,
+                    config_revision,
+                    source_seq: None,
+                    source_at: 0,
+                    evidence_until: 0,
+                    ordinary_at: base,
+                    wake_at: None,
+                    reason: "ordinary".to_owned(),
+                    paired: false,
+                    historical_count,
+                    earliest_historical_recheck_at,
+                });
+            }
+        }
+        if lanes.is_empty() {
+            return None;
+        }
+        let snap = crate::store::ReadScheduleSnapshot {
+            schema: crate::store::READ_SCHEDULE_SCHEMA,
+            sampled_at: now_s.max(0),
+            lanes,
+        };
+        snap.validate().then_some(snap)
+    }
+
+    pub(in crate::runtime) fn publish_read_schedule_out_of_band(&mut self) -> Result<()> {
+        if !self.controller || self.stopping() || self.reload_blocked || self.once.is_some() {
+            return Ok(());
+        }
+        let now_s = now();
+        let snap = self.build_read_schedule_snapshot(now_s);
+        let control_generation = self.store.control().map(|c| c.generation).unwrap_or(0);
+        let semantic_key = match snap.as_ref() {
+            Some(s) => {
+                serde_json::to_string(&(self.authority_epoch, control_generation, &s.lanes))?
+            }
+            None => String::new(),
+        };
+        if self.last_read_schedule_json.as_deref() == Some(semantic_key.as_str()) {
+            return Ok(());
+        }
+        if self.store.update_read_schedule_only(
+            &self.authority_instance,
+            self.authority_epoch,
+            control_generation,
+            snap.as_ref(),
+        )? {
+            self.last_read_schedule_json = Some(semantic_key);
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn earliest_runtime_wake_at(&self, now_s: i64) -> Option<i64> {
+        let mut earliest: Option<i64> = None;
+        for lane in LaneId::ALL {
+            let idx = crate::runtime::registry::lane_index(lane);
+            if let Some(grant) = self.scheduled_idle[idx].as_ref()
+                && grant.wake_at > now_s
+            {
+                earliest = Some(earliest.map_or(grant.wake_at, |p| p.min(grant.wake_at)));
+            }
+            let (_, hist_at) = self.historical_receipts.lane_summary(lane, now_s);
+            if let Some(ts) = hist_at
+                && ts > now_s
+            {
+                earliest = Some(earliest.map_or(ts, |p| p.min(ts)));
+            }
+        }
+        earliest
     }
 
     /// Compute the eligible W3 optional idle extension (0..=15s) for `kind` using strictly
@@ -658,16 +1402,77 @@ impl HostContext {
 
     pub(in crate::runtime) fn evaluate_and_apply_judge_idle_extension(
         &mut self,
-        eligible: bool,
+        raw_eligible: bool,
+        source: Option<(i64, i64, i64, &AdmissionStampSnapshot)>,
     ) -> Result<()> {
-        let eligible = eligible
+        let legacy_eligible = raw_eligible
             && !self
                 .store
                 .lane_has_non_terminal_operations(LaneId::Judge, None)?;
         let base_delay = self.ordinary_discovery_delay(LaneId::Judge, "judge:poll");
         let ext =
-            self.compute_ordinary_idle_extension(LaneId::Judge, base_delay, None, eligible)?;
-        self.apply_ordinary_idle_extension(LaneId::Judge, ext)
+            self.compute_ordinary_idle_extension(LaneId::Judge, base_delay, None, legacy_eligible)?;
+        self.apply_ordinary_idle_extension(LaneId::Judge, ext)?;
+        let elective_ok = raw_eligible
+            && self.controller
+            && self.once.is_none()
+            && !self.reload_blocked
+            && self.config.mode(LaneId::Judge) == Mode::Active
+            && self
+                .config
+                .lane_allows_elective_scheduled_idle(LaneId::Judge)
+            && !self.store.control()?.paused
+            && !self.store.lane_control(LaneId::Judge)?.paused
+            && !self.has_preparation(LaneId::Judge)?
+            && self.store.lane_scheduled_idle_operations_clear(
+                &self.config,
+                LaneId::Judge,
+                None,
+                now(),
+            )?
+            && self
+                .store
+                .read_backoff(&Self::discovery_key(LaneId::Judge))?
+                .failures
+                == 0
+            && self
+                .store
+                .discovery_last_success_at(LaneId::Judge)?
+                .is_some();
+        if elective_ok
+            && let Some((started_at, completed_at, evidence_until, stamp)) = source
+            && self
+                .store
+                .lane_participation_stamp_current(LaneId::Judge, stamp)?
+            && let Some((wake_at, ordinary_at)) = self.compute_lane_scheduled_idle_candidate(
+                LaneId::Judge,
+                started_at,
+                completed_at,
+                "judge:idle",
+                None,
+            )?
+        {
+            let idx = crate::runtime::registry::lane_index(LaneId::Judge);
+            self.scheduled_idle[idx] = Some(ScheduledIdleGrant {
+                wake_at,
+                ordinary_at,
+                evidence_until,
+                source_observed_at: completed_at,
+                source_sequence: None,
+                source_epoch: None,
+                source_fingerprint: None,
+                authority_epoch: stamp.authority_epoch,
+                control_generation: stamp.account_generation,
+                lane_control_revision: stamp.lane_control_revision,
+                lane_revision: stamp.lane_config_revision.clone(),
+                origin_digest_generation: self.origin_digest_generation,
+                paired: false,
+                participation_limit_at: None,
+            });
+        } else {
+            self.revoke_scheduled_idle(LaneId::Judge);
+        }
+        Ok(())
     }
 
     pub(in crate::runtime) fn has_staged_challenge(&self, kind: LaneId) -> bool {
@@ -984,11 +1789,14 @@ impl HostAccess {
                     .apply_ordinary_idle_extension(LaneId::Answer, shared_ext)?;
                 self.ctx
                     .apply_ordinary_idle_extension(LaneId::Mine, shared_ext)?;
+                self.ctx.install_scheduled_idle_pair(&a, &m)?;
             }
             (answer, mine) => {
                 if let Some(hint) = answer {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Answer, hint.extension_seconds)?;
+                    self.ctx
+                        .install_scheduled_idle_single(LaneId::Answer, &hint)?;
                     if hint.shared_phase_locked && !self.lanes.mine.has_read() {
                         self.ctx
                             .converge_phase_locked_challenge_deadline(LaneId::Answer)?;
@@ -997,11 +1805,95 @@ impl HostAccess {
                 if let Some(hint) = mine {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Mine, hint.extension_seconds)?;
+                    self.ctx
+                        .install_scheduled_idle_single(LaneId::Mine, &hint)?;
                     if hint.shared_phase_locked && !self.lanes.answer.has_read() {
                         self.ctx
                             .converge_phase_locked_challenge_deadline(LaneId::Mine)?;
                     }
                 }
+            }
+        }
+        // If a retained causal recheck was waiting for an in-flight ordinary read to complete,
+        // promote it back to `pending_wakes` once the in-flight read has cleared.
+        if self
+            .lanes
+            .judge
+            .ordinary_inventory_flight_started_at()
+            .is_none()
+            && let Some(recheck) = self.ctx.causal_recheck[WakeDestination::Judge as usize].take()
+        {
+            self.ctx.enqueue_pending_wake(recheck);
+        }
+        if self.lanes.answer.ordinary_challenge_flight_id().is_none()
+            && self.lanes.mine.ordinary_challenge_flight_id().is_none()
+            && let Some(recheck) =
+                self.ctx.causal_recheck[WakeDestination::Challenge as usize].take()
+        {
+            self.ctx.enqueue_pending_wake(recheck);
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn apply_pending_causal_wakes(&mut self) -> Result<()> {
+        if self.ctx.pending_wakes.is_empty() {
+            return Ok(());
+        }
+        let wakes = std::mem::take(&mut self.ctx.pending_wakes);
+        let now_s = now();
+        let judge_flight_started = self.lanes.judge.ordinary_inventory_flight_started_at();
+        let challenge_flight_started = self
+            .lanes
+            .answer
+            .ordinary_challenge_flight_id()
+            .or_else(|| self.lanes.mine.ordinary_challenge_flight_id())
+            .and_then(|fid| {
+                self.ctx
+                    .physical_challenges
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .map(|f| f.started_at)
+            });
+        for wake in wakes {
+            if !self.ctx.wake_valid_for_current_state(&wake)? {
+                continue;
+            }
+            let dest_idx = wake.destination as usize;
+            let in_flight_started = match wake.destination {
+                WakeDestination::Judge => judge_flight_started,
+                WakeDestination::Challenge => challenge_flight_started,
+            };
+            if let Some(started_at) = in_flight_started {
+                if started_at >= wake.observed_at {
+                    // Existing ordinary flight already satisfies the causal boundary: consume.
+                    continue;
+                }
+                // Ordinary flight started before the causal boundary: retain one recheck.
+                self.ctx.causal_recheck[dest_idx] = Some(wake);
+                continue;
+            }
+            // Rate-limit causal acceleration to at most 1 extra launch per destination per 30s.
+            if self.ctx.last_causal_accel_at[dest_idx]
+                .is_some_and(|last| now_s.saturating_sub(last) < 30)
+            {
+                continue;
+            }
+            let accelerated = match wake.destination {
+                WakeDestination::Judge => self
+                    .ctx
+                    .accelerate_lane_ordinary_schedule(LaneId::Judge, now_s)?,
+                WakeDestination::Challenge => {
+                    let a = self
+                        .ctx
+                        .accelerate_lane_ordinary_schedule(LaneId::Answer, now_s)?;
+                    let m = self
+                        .ctx
+                        .accelerate_lane_ordinary_schedule(LaneId::Mine, now_s)?;
+                    a || m
+                }
+            };
+            if accelerated {
+                self.ctx.last_causal_accel_at[dest_idx] = Some(now_s);
             }
         }
         Ok(())
@@ -1473,6 +2365,7 @@ impl HostAccess {
             self.ctx.physical_challenges.push(PhysicalChallengeFlight {
                 id: flight_id,
                 authority_epoch: self.ctx.authority_epoch,
+                started_at: launch_at,
                 subscribers,
                 task,
                 completion,
@@ -1517,6 +2410,14 @@ impl HostAccess {
             self.ctx.store.prune_retained_observation_tables(now())?;
             self.ctx.last_table_prune_at = Some(Instant::now());
         }
+        // Sample clock drift before Pass 1 and apply any pending causal wakes so valid
+        // accelerations pull ordinary local schedule earlier before discovery eligibility checks.
+        let pre_sample = self.ctx.planner.sample_clock();
+        if pre_sample.drift_detected {
+            self.ctx.historical_receipts.clear();
+            self.ctx.clear_runtime_schedule_overlays();
+        }
+        self.apply_pending_causal_wakes()?;
         // Pass 1: foreground discovery, preflight & model scheduling across all lanes
         // completes before background reconciliation opens a shared pass stamp, preventing
         // cross-lane foreground writes from invalidating historical decay/retirement checks.
@@ -1539,6 +2440,7 @@ impl HostAccess {
         let sample = self.ctx.planner.sample_clock();
         if sample.drift_detected {
             self.ctx.historical_receipts.clear();
+            self.ctx.clear_runtime_schedule_overlays();
         }
         let mut remaining = [true; LaneId::COUNT];
         let mut result: Result<()> = Ok(());
@@ -1585,7 +2487,36 @@ impl HostAccess {
         self.ctx.reconciliation_pass = Default::default();
         result?;
         self.ctx.record_admission_observations(&self.lanes)?;
-        self.arbitrate()
+        self.arbitrate()?;
+        // Expire any scheduled-idle grant whose deadline or eligibility has elapsed and
+        // publish `read_schedule` out-of-band without flushing `origin_delivery`.
+        let now_s = now();
+        for lane in LaneId::ALL {
+            let idx = crate::runtime::registry::lane_index(lane);
+            if self.ctx.scheduled_idle[idx].is_some() {
+                let backoff = self
+                    .ctx
+                    .store
+                    .read_backoff(&HostContext::discovery_key(lane))?;
+                let base = self.ctx.store.ordinary_discovery_next_at_with_jitter(
+                    &self.ctx.config,
+                    lane,
+                    &backoff,
+                    0,
+                    now_s,
+                )?;
+                if backoff.failures > 0
+                    || self
+                        .ctx
+                        .active_scheduled_idle_wake_at(lane, base, now_s)?
+                        .is_none()
+                {
+                    self.ctx.revoke_scheduled_idle(lane);
+                }
+            }
+        }
+        self.ctx.publish_read_schedule_out_of_band()?;
+        Ok(())
     }
 
     pub(super) fn refresh_runtime_state(&mut self, once: bool) -> Result<()> {
@@ -1613,77 +2544,24 @@ impl HostAccess {
             traffic_generation: self.ctx.traffic_generation(),
         };
         let now_instant = Instant::now();
-        match &mut self.ctx.last_runtime_state {
-            Some((last_key, last_written)) if *last_key == key => {
-                if now_instant.duration_since(*last_written) >= heartbeat_refresh {
-                    let current_rev = self.ctx.protocol.origin_router().telemetry_revision();
-                    let updated_delivery = if self.ctx.protocol.origin_plan().has_fallbacks()
-                        && self.ctx.last_delivery_telemetry_revision != Some(current_rev)
-                    {
-                        Some(self.ctx.protocol.delivery_snapshot())
-                    } else {
-                        None
-                    };
-                    let win_rev = self
-                        .ctx
-                        .protocol
-                        .origin_router()
-                        .window_telemetry_revision();
-                    let cur_expl = self
-                        .ctx
-                        .protocol
-                        .origin_router()
-                        .current_preference_explanation();
-                    let now_minute = now().max(0) / 60;
-                    let windows_need_refresh = match self.ctx.last_window_telemetry_revision {
-                        None => true,
-                        Some((prev_rev, prev_min, prev_active, prev_expl)) => {
-                            prev_rev != win_rev
-                                || prev_expl != cur_expl
-                                || (prev_active && prev_min != now_minute)
-                        }
-                    };
-                    let updated_windows =
-                        windows_need_refresh.then(|| self.ctx.protocol.delivery_windows_snapshot());
-                    let act_rev = self.ctx.traffic.revision();
-                    let activity_needs_refresh = match self.ctx.last_activity_telemetry_revision {
-                        None => true,
-                        Some((prev_rev, prev_min, prev_active)) => {
-                            prev_rev != act_rev || (prev_active && prev_min != now_minute)
-                        }
-                    };
-                    let updated_activity = if activity_needs_refresh {
-                        self.ctx.traffic.snapshot(
-                            now(),
-                            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
-                            &crate::protocol::ACTIVITY_KIND_NAMES,
-                            crate::net::traffic::PressureView::healthy(0),
-                        )
-                    } else {
-                        None
-                    };
-                    self.ctx.store.heartbeat_with_diagnostics(
-                        updated_delivery.as_ref(),
-                        updated_windows.as_ref(),
-                        updated_activity.as_ref(),
-                    )?;
-                    if updated_delivery.is_some() {
-                        self.ctx.last_delivery_telemetry_revision = Some(current_rev);
-                    }
-                    if let Some(win) = &updated_windows {
-                        self.ctx.last_window_telemetry_revision =
-                            Some((win_rev, win.sampled_at / 60, win.has_activity(), cur_expl));
-                    }
-                    if let Some(act) = &updated_activity {
-                        self.ctx.last_activity_telemetry_revision =
-                            Some((act_rev, act.sampled_at / 60, act.has_activity()));
-                    }
-                    *last_written = now_instant;
-                }
-            }
-            _ => {
-                let delivery_rev = self.ctx.protocol.origin_router().telemetry_revision();
-                let delivery = self.ctx.protocol.delivery_snapshot();
+        let same_key = matches!(
+            &self.ctx.last_runtime_state,
+            Some((last_key, _)) if *last_key == key
+        );
+        if same_key {
+            let heartbeat_due = matches!(
+                &self.ctx.last_runtime_state,
+                Some((_, last_written)) if now_instant.duration_since(*last_written) >= heartbeat_refresh
+            );
+            if heartbeat_due {
+                let current_rev = self.ctx.protocol.origin_router().telemetry_revision();
+                let updated_delivery = if self.ctx.protocol.origin_plan().has_fallbacks()
+                    && self.ctx.last_delivery_telemetry_revision != Some(current_rev)
+                {
+                    Some(self.ctx.protocol.delivery_snapshot())
+                } else {
+                    None
+                };
                 let win_rev = self
                     .ctx
                     .protocol
@@ -1694,31 +2572,103 @@ impl HostAccess {
                     .protocol
                     .origin_router()
                     .current_preference_explanation();
-                let windows = self.ctx.protocol.delivery_windows_snapshot();
+                let now_minute = now().max(0) / 60;
+                let windows_need_refresh = match self.ctx.last_window_telemetry_revision {
+                    None => true,
+                    Some((prev_rev, prev_min, prev_active, prev_expl)) => {
+                        prev_rev != win_rev
+                            || prev_expl != cur_expl
+                            || (prev_active && prev_min != now_minute)
+                    }
+                };
+                let updated_windows =
+                    windows_need_refresh.then(|| self.ctx.protocol.delivery_windows_snapshot());
                 let act_rev = self.ctx.traffic.revision();
-                let activity = self.ctx.request_activity_snapshot();
-                self.ctx.store.runtime_state_for_instance_with_diagnostics(
-                    &self.ctx.config,
-                    self.ctx.reload_blocked,
-                    once,
-                    Some(&self.ctx.authority_instance),
-                    Some(&delivery),
-                    Some(&windows),
-                    activity.as_ref(),
+                let activity_needs_refresh = match self.ctx.last_activity_telemetry_revision {
+                    None => true,
+                    Some((prev_rev, prev_min, prev_active)) => {
+                        prev_rev != act_rev || (prev_active && prev_min != now_minute)
+                    }
+                };
+                let updated_activity = if activity_needs_refresh {
+                    self.ctx.request_activity_snapshot()
+                } else {
+                    None
+                };
+                let hb_schedule = self.ctx.build_read_schedule_snapshot(now());
+                let had_schedule = self
+                    .ctx
+                    .last_read_schedule_json
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+                let schedule_update = if hb_schedule.is_some() || had_schedule {
+                    Some(hb_schedule.as_ref())
+                } else {
+                    None
+                };
+                self.ctx.store.heartbeat_with_diagnostics(
+                    updated_delivery.as_ref(),
+                    updated_windows.as_ref(),
+                    updated_activity.as_ref(),
+                    schedule_update,
                 )?;
-                self.ctx.last_runtime_state = Some((key, now_instant));
-                self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
-                self.ctx.last_window_telemetry_revision = Some((
-                    win_rev,
-                    windows.sampled_at / 60,
-                    windows.has_activity(),
-                    cur_expl,
-                ));
-                self.ctx.last_activity_telemetry_revision = activity
-                    .as_ref()
-                    .map(|act| (act_rev, act.sampled_at / 60, act.has_activity()));
-                self.ctx.last_admission_observations = std::array::from_fn(|_| None);
+                if hb_schedule.is_none() && had_schedule {
+                    self.ctx.last_read_schedule_json = Some(String::new());
+                }
+                if updated_delivery.is_some() {
+                    self.ctx.last_delivery_telemetry_revision = Some(current_rev);
+                }
+                if let Some(win) = &updated_windows {
+                    self.ctx.last_window_telemetry_revision =
+                        Some((win_rev, win.sampled_at / 60, win.has_activity(), cur_expl));
+                }
+                if let Some(act) = &updated_activity {
+                    self.ctx.last_activity_telemetry_revision =
+                        Some((act_rev, act.sampled_at / 60, act.has_activity()));
+                }
+                if let Some((_, last_written)) = &mut self.ctx.last_runtime_state {
+                    *last_written = now_instant;
+                }
             }
+        } else {
+            let delivery_rev = self.ctx.protocol.origin_router().telemetry_revision();
+            let delivery = self.ctx.protocol.delivery_snapshot();
+            let win_rev = self
+                .ctx
+                .protocol
+                .origin_router()
+                .window_telemetry_revision();
+            let cur_expl = self
+                .ctx
+                .protocol
+                .origin_router()
+                .current_preference_explanation();
+            let windows = self.ctx.protocol.delivery_windows_snapshot();
+            let act_rev = self.ctx.traffic.revision();
+            let activity = self.ctx.request_activity_snapshot();
+            let read_schedule = self.ctx.build_read_schedule_snapshot(now());
+            self.ctx.store.runtime_state_for_instance_with_diagnostics(
+                &self.ctx.config,
+                self.ctx.reload_blocked,
+                once,
+                Some(&self.ctx.authority_instance),
+                Some(&delivery),
+                Some(&windows),
+                activity.as_ref(),
+                read_schedule.as_ref(),
+            )?;
+            self.ctx.last_runtime_state = Some((key, now_instant));
+            self.ctx.last_delivery_telemetry_revision = Some(delivery_rev);
+            self.ctx.last_window_telemetry_revision = Some((
+                win_rev,
+                windows.sampled_at / 60,
+                windows.has_activity(),
+                cur_expl,
+            ));
+            self.ctx.last_activity_telemetry_revision = activity
+                .as_ref()
+                .map(|act| (act_rev, act.sampled_at / 60, act.has_activity()));
+            self.ctx.last_admission_observations = std::array::from_fn(|_| None);
         }
         Ok(())
     }
@@ -1782,7 +2732,15 @@ impl HostAccess {
                 let seconds = if once {
                     1
                 } else {
-                    self.store.wake_delay(&self.config, idle_fallback)?.max(1)
+                    let store_delay = self.store.wake_delay(&self.config, idle_fallback)?;
+                    let now_s = now();
+                    let runtime_delay = self
+                        .ctx
+                        .earliest_runtime_wake_at(now_s)
+                        .map(|ts| ts.saturating_sub(now_s).max(1) as u64);
+                    runtime_delay
+                        .map_or(store_delay, |rt| store_delay.min(rt))
+                        .max(1)
                 };
                 tokio::select! {
                     biased;
@@ -1796,6 +2754,7 @@ impl HostAccess {
         .await;
         // Always drain/cancel child processes and record effect outcomes even when the loop errored.
         let shutdown_result = self.shutdown().await;
+        self.ctx.clear_runtime_schedule_overlays();
         let stopped_result = self.store.event("runtime_stopped", None);
         self.last_runtime_state = None;
         self.last_delivery_telemetry_revision = None;

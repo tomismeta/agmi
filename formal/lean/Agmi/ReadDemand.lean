@@ -241,4 +241,50 @@ theorem history_tiers_exact (input : HistoryInput) :
   · intro h
     rw [ite_eq_right h]
 
+structure IdlePollInput where
+  now : U64
+  base : U64
+  grantUntil : U64
+  evidenceUntil : U64
+  current : Bool
+  eligible : Bool
+  invalidated : Bool
+  deriving DecidableEq, Repr
+
+structure IdlePollView where
+  due : U64
+  scheduled : Bool
+  expired : Bool
+  deriving DecidableEq, Repr
+
+def evalIdlePoll (input : IdlePollInput) : IdlePollView :=
+  let scheduled := input.current && input.eligible && !input.invalidated &&
+    decide (input.grantUntil > input.now) && decide (input.grantUntil > input.base)
+  { due := if scheduled then input.grantUntil else input.base
+    scheduled := scheduled
+    expired := decide (input.now ≥ input.evidenceUntil) }
+
+def applyCausalWake (floor due wake : U64) : U64 :=
+  max floor (min due wake)
+
+theorem grant_requires_live_eligibility (input : IdlePollInput) :
+    (evalIdlePoll input).scheduled = true ↔
+      input.current = true ∧ input.eligible = true ∧ input.invalidated = false ∧
+      input.grantUntil > input.now ∧ input.grantUntil > input.base := by
+  simp [evalIdlePoll, and_assoc]
+
+theorem grant_never_renews_evidence (input : IdlePollInput) :
+    let view := evalIdlePoll input
+    (view.expired = true ↔ input.now ≥ input.evidenceUntil) ∧
+    view.due = (if view.scheduled then input.grantUntil else input.base) := by
+  constructor
+  · simp [evalIdlePoll]
+  · rfl
+
+theorem wake_cannot_lower_floor (floor due wake : U64) :
+    floor ≤ applyCausalWake floor due wake ∧
+    applyCausalWake floor due wake ≤ max floor due := by
+  simp only [applyCausalWake, Fin.le_def, Fin.val_max, Fin.val_min]
+  omega
+
 end Agmi.ReadDemand

@@ -215,6 +215,39 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     if let Some(activity) = &view.request_activity {
         render_request_activity(out, activity, ui);
     }
+    if !view.read_schedule.is_empty() {
+        let parts: Vec<String> = view
+            .read_schedule
+            .iter()
+            .filter_map(|row| {
+                let lane = row.lane.as_deref()?;
+                let wake_at = row.wake_at?;
+                let paired = if row.paired == Some(true) {
+                    " paired"
+                } else {
+                    ""
+                };
+                let hist = row
+                    .historical_count
+                    .filter(|&n| n > 0)
+                    .map(|n| format!(" hist={n}"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "{lane} until {}{paired}{hist}",
+                    ui.format_relative(wake_at)
+                ))
+            })
+            .collect();
+        if !parts.is_empty() {
+            let _ = writeln!(
+                out,
+                "{} {} {}",
+                ui.bold("Scheduled idle:"),
+                parts.join(" · "),
+                ui.dim("(advisory)")
+            );
+        }
+    }
     if let Some(disp) = view
         .operational_disposition
         .as_ref()

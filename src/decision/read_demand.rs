@@ -12,6 +12,62 @@ pub(crate) const HISTORY_TIER1_SECONDS: i64 = 300;
 pub(crate) const HISTORY_TIER2_SECONDS: i64 = 900;
 pub(crate) const HISTORY_TIER3_SECONDS: i64 = 1_800;
 
+/// Pure inputs for runtime-only elective scheduled idle evaluation (`D.idle`, C6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdlePollInput {
+    pub now: Tick,
+    pub base: Tick,
+    pub grant_until: Tick,
+    pub evidence_until: Tick,
+    pub current: bool,
+    pub eligible: bool,
+    pub invalidated: bool,
+}
+
+/// Pure outcome of scheduled idle evaluation (`D.idle`, C6).
+///
+/// `expired` is strictly `now >= evidence_until` and NEVER depends on `grant_until`
+/// or `scheduled` (Section 8.2 / `grant_never_renews_evidence`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdlePollView {
+    pub due: Tick,
+    pub scheduled: bool,
+    pub expired: bool,
+}
+
+/// Evaluate an optional runtime-only scheduled idle overlay (`D.idle`, Section 8.2).
+///
+/// A grant is active (`scheduled == true`) iff `current && eligible && !invalidated
+/// && grant_until > now && grant_until > base`. Equality `now == grant_until`
+/// immediately restores `base` (`scheduled == false`).
+pub(crate) const fn eval_idle_poll(input: IdlePollInput) -> IdlePollView {
+    let scheduled = input.current
+        && input.eligible
+        && !input.invalidated
+        && input.grant_until > input.now
+        && input.grant_until > input.base;
+    let due = if scheduled {
+        input.grant_until
+    } else {
+        input.base
+    };
+    let expired = input.now >= input.evidence_until;
+    IdlePollView {
+        due,
+        scheduled,
+        expired,
+    }
+}
+
+/// Apply a causal wake signal to an ordinary discretionary schedule (`D.wake`, Section 8.1).
+///
+/// Returns `max(floor, min(due, wake))`: never lowers any mandatory floor, and never
+/// delays an already earlier pre-wake effective due `max(floor, due)`.
+pub(crate) const fn apply_causal_wake(floor: Tick, due: Tick, wake: Tick) -> Tick {
+    let shortened = if wake < due { wake } else { due };
+    if floor > shortened { floor } else { shortened }
+}
+
 /// Pure inputs for reversible historical open-receipt elective service (`D.history`, C5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryInput {
@@ -202,8 +258,8 @@ pub(crate) fn tick_to_bid(
 mod kani_proofs {
     use super::{
         Admission, HISTORY_TIER1_SECONDS, HISTORY_TIER2_SECONDS, HISTORY_TIER3_SECONDS,
-        HistoryInput, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Tick, Urgency, admit_read,
-        fair_commit_mask, history_elective_deadline,
+        HistoryInput, IdlePollInput, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Tick, Urgency,
+        admit_read, apply_causal_wake, eval_idle_poll, fair_commit_mask, history_elective_deadline,
     };
 
     fn any_urgency() -> Urgency {
@@ -487,6 +543,66 @@ mod kani_proofs {
                 && out.is_none()
         );
     }
+
+    #[kani::proof]
+    fn d_idle_wake() {
+        let input = IdlePollInput {
+            now: kani::any(),
+            base: kani::any(),
+            grant_until: kani::any(),
+            evidence_until: kani::any(),
+            current: kani::any(),
+            eligible: kani::any(),
+            invalidated: kani::any(),
+        };
+        let view = eval_idle_poll(input);
+        let expected_scheduled = input.current
+            && input.eligible
+            && !input.invalidated
+            && input.grant_until > input.now
+            && input.grant_until > input.base;
+        assert_eq!(view.scheduled, expected_scheduled);
+        assert_eq!(view.expired, input.now >= input.evidence_until);
+        assert_eq!(
+            view.due,
+            if expected_scheduled {
+                input.grant_until
+            } else {
+                input.base
+            }
+        );
+
+        let floor: Tick = kani::any();
+        let due: Tick = kani::any();
+        let wake: Tick = kani::any();
+        let woken = apply_causal_wake(floor, due, wake);
+        let pre_wake = floor.max(due);
+        assert!(woken >= floor);
+        assert!(woken <= pre_wake);
+        assert_eq!(woken, floor.max(due.min(wake)));
+
+        // Required covers: granted fresh, granted expired, equality at wake,
+        // invalidation, floor dominates acceleration.
+        kani::cover!(view.scheduled && !view.expired);
+        kani::cover!(view.scheduled && view.expired);
+        kani::cover!(
+            input.current
+                && input.eligible
+                && !input.invalidated
+                && input.grant_until == input.now
+                && input.grant_until > input.base
+                && !view.scheduled
+        );
+        kani::cover!(
+            input.current
+                && input.eligible
+                && input.invalidated
+                && input.grant_until > input.now
+                && input.grant_until > input.base
+                && !view.scheduled
+        );
+        kani::cover!(wake < floor && woken == floor && floor > 0);
+    }
 }
 
 #[cfg(test)]
@@ -698,5 +814,81 @@ mod tests {
         ] {
             assert_eq!(history_elective_deadline(denied), None);
         }
+    }
+
+    #[test]
+    fn eval_idle_poll_and_apply_causal_wake_exact_boundaries() {
+        let fresh = eval_idle_poll(IdlePollInput {
+            now: 100,
+            base: 150,
+            grant_until: 210,
+            evidence_until: 180,
+            current: true,
+            eligible: true,
+            invalidated: false,
+        });
+        assert_eq!(
+            fresh,
+            IdlePollView {
+                due: 210,
+                scheduled: true,
+                expired: false,
+            }
+        );
+        let expired = eval_idle_poll(IdlePollInput {
+            now: 180,
+            base: 150,
+            grant_until: 210,
+            evidence_until: 180,
+            current: true,
+            eligible: true,
+            invalidated: false,
+        });
+        assert_eq!(
+            expired,
+            IdlePollView {
+                due: 210,
+                scheduled: true,
+                expired: true,
+            }
+        );
+        let at_wake = eval_idle_poll(IdlePollInput {
+            now: 210,
+            base: 150,
+            grant_until: 210,
+            evidence_until: 180,
+            current: true,
+            eligible: true,
+            invalidated: false,
+        });
+        assert_eq!(
+            at_wake,
+            IdlePollView {
+                due: 150,
+                scheduled: false,
+                expired: true,
+            }
+        );
+        let inv = eval_idle_poll(IdlePollInput {
+            now: 100,
+            base: 150,
+            grant_until: 210,
+            evidence_until: 180,
+            current: true,
+            eligible: true,
+            invalidated: true,
+        });
+        assert_eq!(
+            inv,
+            IdlePollView {
+                due: 150,
+                scheduled: false,
+                expired: false,
+            }
+        );
+        assert_eq!(apply_causal_wake(100, 200, 50), 100);
+        assert_eq!(apply_causal_wake(100, 200, 140), 140);
+        assert_eq!(apply_causal_wake(100, 200, 260), 200);
+        assert_eq!(apply_causal_wake(u64::MAX, 200, 50), u64::MAX);
     }
 }
