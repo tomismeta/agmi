@@ -1335,7 +1335,9 @@ def managed_health_exit(binary, home):
             pid = property_value('agmi.service', 'MainPID')
             assert pid.isdigit() and int(pid) > 0, f'agmi.service MainPID unavailable ({stage}): {pid}'
             metrics = {}
-            for line in Path(f'/proc/{pid}/status').read_text(encoding='utf-8').splitlines():
+            with open(f'/proc/{pid}/status', encoding='utf-8') as status_fh:
+                status_lines = status_fh.read().splitlines()
+            for line in status_lines:
                 for key in ('VmRSS', 'VmHWM', 'RssAnon', 'RssFile', 'Threads'):
                     if line.startswith(f'{key}:'):
                         metrics[key] = int(line.split()[1])

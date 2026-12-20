@@ -975,14 +975,32 @@ jobs:
         env:
           FIXTURE_IMAGE_ID: ${{ needs.acceptance-fixture.outputs.image_id }}
         run: |
+          set -euo pipefail
+          log_inst="$RUNNER_TEMP/systemd-installer-smoke.log"
+          log_sysd="$RUNNER_TEMP/systemd-lifecycle-smoke.log"
+          tools/run-systemd-fixture.sh \
+            --name "agmi-installer-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --image "$FIXTURE_IMAGE_ID" \
+            --binary "$RUNNER_TEMP/musl-bin/agmi" \
+            --wait-user-systemd \
+            --as-fixture-user \
+            -- python3 -B -u /src/tests/installer_smoke.py /input/agmi --isolated-home >"$log_inst" 2>&1 &
+          pid_inst=$!
           tools/run-systemd-fixture.sh \
             --name "agmi-systemd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --image "$FIXTURE_IMAGE_ID" \
             --binary "$RUNNER_TEMP/musl-bin/agmi" \
             --wait-user-systemd \
             --as-fixture-user \
-            -- python3 -B -u /src/tests/installer_smoke.py /input/agmi --isolated-home \
-            --then python3 -B -u /src/tests/systemd_smoke.py /input/agmi
+            -- python3 -B -u /src/tests/systemd_smoke.py /input/agmi >"$log_sysd" 2>&1 &
+          pid_sysd=$!
+          rc_inst=0; wait "$pid_inst" || rc_inst=$?
+          rc_sysd=0; wait "$pid_sysd" || rc_sysd=$?
+          echo "=== installer_smoke.py (--isolated-home) ==="
+          cat "$log_inst"
+          echo "=== systemd_smoke.py (default lifecycle) ==="
+          cat "$log_sysd"
+          test "$rc_inst" -eq 0 && test "$rc_sysd" -eq 0
 
   acceptance-systemd-managed-health:
     name: Acceptance — systemd managed health
@@ -1546,40 +1564,45 @@ jobs:
           sudo install -m 0644 "$PWD/tools/rollback-drill.py" "$stage/rollback-drill.py"
           n1_user_a="agmi-n1a-${GITHUB_RUN_ID}"
           n1_user_b="agmi-n1b-${GITHUB_RUN_ID}"
+          n1_user_c="agmi-n1c-${GITHUB_RUN_ID}"
           sudo useradd -m -s /bin/bash "$n1_user_a"
           sudo useradd -m -s /bin/bash "$n1_user_b"
-          trap 'sudo userdel -r "$n1_user_a" >/dev/null 2>&1 || true; sudo userdel -r "$n1_user_b" >/dev/null 2>&1 || true; sudo rm -rf "$stage"' EXIT
+          sudo useradd -m -s /bin/bash "$n1_user_c"
+          trap 'sudo userdel -r "$n1_user_a" >/dev/null 2>&1 || true; sudo userdel -r "$n1_user_b" >/dev/null 2>&1 || true; sudo userdel -r "$n1_user_c" >/dev/null 2>&1 || true; sudo rm -rf "$stage"' EXIT
           log_a="$RUNNER_TEMP/rollback-core.log"
-          log_b="$RUNNER_TEMP/rollback-extended.log"
-          sudo runuser -u "$n1_user_a" -- env \
-            HOME="/home/$n1_user_a" \
-            AGMI_ROLLBACK_ISOLATED_UID=1 \
-            AGMI_PRIOR_BIN="$stage/prior-agmi" \
-            python3 -B "$stage/rollback-drill.py" \
-              --group core \
-              --prior v0.6.0 \
-              --candidate "$stage/cand-agmi" \
-              --candidate-sha256 "$CAND_SHA256" \
-              --expected-candidate-commit "$GITHUB_SHA" >"$log_a" 2>&1 &
-          pid_a=$!
-          sudo runuser -u "$n1_user_b" -- env \
-            HOME="/home/$n1_user_b" \
-            AGMI_ROLLBACK_ISOLATED_UID=1 \
-            AGMI_PRIOR_BIN="$stage/prior-agmi" \
-            python3 -B "$stage/rollback-drill.py" \
-              --group extended \
-              --prior v0.6.0 \
-              --candidate "$stage/cand-agmi" \
-              --candidate-sha256 "$CAND_SHA256" \
-              --expected-candidate-commit "$GITHUB_SHA" >"$log_b" 2>&1 &
-          pid_b=$!
+          log_b="$RUNNER_TEMP/rollback-ext1.log"
+          log_c="$RUNNER_TEMP/rollback-ext2.log"
+          run_group() {
+            local user="$1" grp="$2" log="$3"
+            local t0 t1 rc=0
+            t0=$(date +%s)
+            sudo runuser -u "$user" -- env \
+              HOME="/home/$user" \
+              AGMI_ROLLBACK_ISOLATED_UID=1 \
+              AGMI_PRIOR_BIN="$stage/prior-agmi" \
+              python3 -B "$stage/rollback-drill.py" \
+                --group "$grp" \
+                --prior v0.6.0 \
+                --candidate "$stage/cand-agmi" \
+                --candidate-sha256 "$CAND_SHA256" \
+                --expected-candidate-commit "$GITHUB_SHA" >"$log" 2>&1 || rc=$?
+            t1=$(date +%s)
+            printf 'GROUP_ELAPSED group=%s seconds=%d rc=%d\n' "$grp" "$((t1-t0))" "$rc" >> "$log"
+            return "$rc"
+          }
+          run_group "$n1_user_a" core "$log_a" & pid_a=$!
+          run_group "$n1_user_b" ext1 "$log_b" & pid_b=$!
+          run_group "$n1_user_c" ext2 "$log_c" & pid_c=$!
           rc_a=0; wait "$pid_a" || rc_a=$?
           rc_b=0; wait "$pid_b" || rc_b=$?
+          rc_c=0; wait "$pid_c" || rc_c=$?
           echo "=== Rollback Drill Core Group (Cases 1-13) ==="
           cat "$log_a"
-          echo "=== Rollback Drill Extended Group (Cases 14-20) ==="
+          echo "=== Rollback Drill Extended Group 1 (Cases 14-18) ==="
           cat "$log_b"
-          test "$rc_a" -eq 0 && test "$rc_b" -eq 0
+          echo "=== Rollback Drill Extended Group 2 (Cases 19-20) ==="
+          cat "$log_c"
+          test "$rc_a" -eq 0 && test "$rc_b" -eq 0 && test "$rc_c" -eq 0
 
   ci-gate:
     name: CI verdict gate

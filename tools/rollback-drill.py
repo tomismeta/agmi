@@ -238,7 +238,7 @@ def parse_args():
     ap.add_argument("--candidate-label", default="candidate")
     ap.add_argument("--allow-rehearsal", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
-    ap.add_argument("--group", choices=("all", "core", "extended"), default="all")
+    ap.add_argument("--group", choices=("all", "core", "extended", "ext1", "ext2"), default="all")
     return ap.parse_args()
 
 
@@ -272,8 +272,19 @@ def main():
 
     if args.group in ("all", "core"):
         _run_core_cases(cand, prior, p_lbl, c_lbl, run_tag, args)
-    if args.group in ("all", "extended"):
-        _run_extended_cases(cand, prior, p_lbl, c_lbl, run_tag, args)
+    if args.group in ("all", "extended", "ext1"):
+        _run_cases_14_16(cand, prior, p_lbl, c_lbl, run_tag, args)
+    if args.group in ("all", "extended", "ext1", "ext2"):
+        _run_cases_17_20(
+            cand,
+            prior,
+            p_lbl,
+            c_lbl,
+            run_tag,
+            args,
+            run_17_18=args.group in ("all", "extended", "ext1"),
+            run_19_20=args.group in ("all", "extended", "ext2"),
+        )
 
 
 def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
@@ -3006,8 +3017,8 @@ mode = "manual"
                         pass
 
 
-def _run_extended_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
-    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-ext-{run_tag}-") as td:
+def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, args):
+    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-ext14-{run_tag}-") as td:
         root = Path(td)
         os.chmod(root, 0o700)
 
@@ -3676,6 +3687,21 @@ def _run_extended_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: 
             fb_srv_a.shutdown()
             fb_srv_b.shutdown()
 
+
+def _run_cases_17_20(
+    cand: str,
+    prior: str,
+    p_lbl: str,
+    c_lbl: str,
+    run_tag: str,
+    args,
+    run_17_18: bool = True,
+    run_19_20: bool = True,
+):
+    with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-ext17-{run_tag}-") as td:
+        root = Path(td)
+        os.chmod(root, 0o700)
+
         # Cases 17-20: Bidirectional Durable Participation Controller (C1-C6) rollback matrix.
         # Dedicated local loopback primary + mirror pair with explicit counters, programmable modes,
         # authentic receipt/job endpoints, and optional request-hold barriers for crash drills.
@@ -3927,7 +3953,7 @@ def _run_extended_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: 
             run_json(cand, ["--config", str(cfg), "resume"], expect_ok=True)
             return d, cfg, st
 
-        try:
+        def _run_c17_18():
             # ------------------------------------------------------------------
             # Case 17: Diagnostics (request_activity <= 10 KiB + read_schedule <= 4 KiB),
             # candidate effective_runtime.policy sanitization (M5), full prior CLI compat,
@@ -4270,6 +4296,7 @@ def _run_extended_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: 
                 f"(single-origin request_activity, legal local_next_at, targeted bypass of ordinary failure overlay, prior->candidate conservative overlay)"
             )
 
+        def _run_c19_20():
             # ------------------------------------------------------------------
             # Case 19: Historical open-receipt tier + missing job streak 2 + strict/current blocker
             # + live loop_active across candidate -> prior -> candidate.
@@ -4819,6 +4846,12 @@ def _run_extended_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: 
                 f"PASS [20/20]: bidirectional {c_lbl}<->{p_lbl} crash/pressure rollback "
                 f"(paired quiet grant SIGKILL before wake, 429 restriction + mid-flight SIGKILL recovery, {p_lbl} raw-text runtime_policy_digest fail-closed verified)"
             )
+
+        try:
+            if run_17_18:
+                _run_c17_18()
+            if run_19_20:
+                _run_c19_20()
         finally:
             c_srv_a.shutdown()
             c_srv_b.shutdown()
