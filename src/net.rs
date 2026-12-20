@@ -1,3 +1,4 @@
+pub mod circuit_breaker;
 pub mod origins;
 pub mod traffic;
 

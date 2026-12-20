@@ -141,6 +141,8 @@ pub(crate) struct HostedResponse {
     pub header_retry_after_invalid: bool,
     pub observed_at: i64,
     pub completed_at: i64,
+    #[serde(skip)]
+    pub(crate) class_settlement: Option<Arc<crate::net::origins::ClassSettlement>>,
 }
 
 #[derive(Default)]

@@ -749,13 +749,14 @@ fn echoed_credentials_are_detected_even_when_json_escaped() {
             decode(body),
             Ok((
                 DecodedBody::Discarded(ReadFailure::CredentialEchoRedacted),
-                None
+                None,
+                false
             ))
         );
     }
     assert_eq!(
         decode(br#"{"ordinary":"value"}"#),
-        Ok((DecodedBody::Value(json!({"ordinary":"value"})), None))
+        Ok((DecodedBody::Value(json!({"ordinary":"value"})), None, false))
     );
 }
 #[test]
@@ -973,7 +974,7 @@ fn bound_expiry_rejects_duplicate_keys_in_raw_http_bodies() {
             br#"{"code":"job_expired","error":{"processed":true,"processed":false}}"#,
             br#"{"error":{"state":"expired","processed":true,"processed":false}}"#,
         ] {
-            let (body, delay) =
+            let (body, delay, _) =
                 decode_hosted_body(bytes, Endpoint::Job, Some(kind), 408, None).unwrap();
             assert_eq!(delay, None);
             let observed = body.into_response(408, delay);
@@ -989,7 +990,7 @@ fn bound_expiry_rejects_duplicate_keys_in_raw_http_bodies() {
             &br#"{"state":"expired","error":"job_expired"}"#[..],
             br#"{"state":"expired","code":"job_expired","status":"expired","processed":false}"#,
         ] {
-            let (body, _) =
+            let (body, _, _) =
                 decode_hosted_body(bytes, Endpoint::Job, Some(kind), 408, None).unwrap();
             assert_eq!(
                 classify_source(
@@ -1011,13 +1012,13 @@ fn bound_expiry_rejects_duplicate_keys_in_raw_http_bodies() {
         (Endpoint::Answer, LaneId::Answer, 429),
         (Endpoint::Grade, LaneId::Judge, 503),
     ] {
-        let (body, delay) =
+        let (body, delay, _) =
             decode_hosted_body(duplicate, endpoint, Some(kind), status, None).unwrap();
         assert_eq!(delay, Some(20));
         assert_eq!(body, DecodedBody::Discarded(ReadFailure::InvalidJson));
     }
     let timeout = br#"{"error":"temporary","error":"request_timeout","retry_after_seconds":20,"retry_after_seconds":5}"#;
-    let (body, delay) =
+    let (body, delay, _) =
         decode_hosted_body(timeout, Endpoint::Job, Some(LaneId::Answer), 408, None).unwrap();
     assert_eq!(delay, Some(20));
     assert_eq!(body, DecodedBody::Discarded(ReadFailure::InvalidJson));
@@ -1026,7 +1027,7 @@ fn bound_expiry_rejects_duplicate_keys_in_raw_http_bodies() {
 #[test]
 fn bound_expiry_distinguishes_missing_facts_from_contradictions() {
     let classify = |body| {
-        let (body, _) =
+        let (body, _, _) =
             decode_hosted_body(body, Endpoint::Job, Some(LaneId::Judge), 408, None).unwrap();
         classify_source(
             LaneId::Judge,

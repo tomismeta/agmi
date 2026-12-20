@@ -669,6 +669,19 @@ impl Protocol {
         self.router.class_pressure_state(class_id, now_tick)
     }
 
+    pub(crate) fn effective_aimd_limit(&self) -> u8 {
+        self.router.effective_aimd_limit()
+    }
+
+    pub(crate) fn pressure_view(
+        &self,
+        wall_now: i64,
+        background_in_flight: u8,
+    ) -> crate::net::traffic::PressureView {
+        self.router
+            .pressure_view(wall_now, background_in_flight, &ACTIVITY_CLASS_NAMES)
+    }
+
     pub(crate) fn origin_router(&self) -> &OriginRouter {
         &self.router
     }
@@ -1155,15 +1168,16 @@ impl Protocol {
             .map(HeaderValue::to_str)
             .transpose()
             .map_err(|_| anyhow::anyhow!("invalid internal credential encoding"))?;
-        let mut attempt_plan = if let Some(lease) = plan.pre_reserved_lease.take() {
-            if !router.lease_is_current(&lease) {
-                drop(lease);
-                return Err(anyhow::Error::new(ReadFailure::Request));
-            }
-            lease.into_attempt_plan()
-        } else {
-            router.begin(!plan.is_effect)
-        };
+        let (mut attempt_plan, mut breaker_lease) =
+            if let Some(lease) = plan.pre_reserved_lease.take() {
+                if !router.lease_is_current(&lease) {
+                    drop(lease);
+                    return Err(anyhow::Error::new(ReadFailure::Request));
+                }
+                lease.into_parts()
+            } else {
+                (router.begin(!plan.is_effect), None)
+            };
         let endpoint_class = attempt_plan.endpoint_class();
         let Some(mut current_origin) = attempt_plan.take_next_origin() else {
             return Err(anyhow::anyhow!(ReadFailure::Request));
@@ -1216,6 +1230,9 @@ impl Protocol {
                 activity.record_dispatch_once();
                 activity.record_attempt();
             }
+            if let Some(bl) = breaker_lease.as_mut() {
+                bl.mark_sent();
+            }
             let attempt_started = Instant::now();
             let mut attempt_window_recorded = false;
             let use_header_budget = !plan.is_effect && attempt_plan.unvisited_distinct() > 0;
@@ -1258,11 +1275,20 @@ impl Protocol {
                     if disp == routing_kernel::Disposition::AdvanceOrigin
                         && let Some(next) = attempt_plan.take_next_origin()
                     {
+                        if let Some(bl) = breaker_lease.as_mut() {
+                            router.record_breaker_intermediate_outage(bl, current_origin);
+                        }
                         last_outage_reason = Some(OriginFailure::HeaderTimeout);
                         visited_alternate = true;
                         current_origin = next;
                         continue;
                     }
+                    let _ = router.settle_breaker_transport(
+                        breaker_lease.as_mut(),
+                        current_origin,
+                        crate::decision::circuit_breaker::ObservationKind::TransportOutage,
+                        false,
+                    );
                     router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Err(anyhow::Error::new(ReadFailure::Timeout));
                 }
@@ -1319,11 +1345,20 @@ impl Protocol {
                         }
                         routing_kernel::Disposition::AdvanceOrigin => {
                             if let Some(next) = attempt_plan.take_next_origin() {
+                                if let Some(bl) = breaker_lease.as_mut() {
+                                    router.record_breaker_intermediate_outage(bl, current_origin);
+                                }
                                 last_outage_reason = outage_reason;
                                 visited_alternate = true;
                                 current_origin = next;
                                 continue;
                             }
+                            let _ = router.settle_breaker_transport(
+                                breaker_lease.as_mut(),
+                                current_origin,
+                                crate::decision::circuit_breaker::ObservationKind::TransportOutage,
+                                false,
+                            );
                             router.record_unusable_completion(
                                 &mut attempt_plan,
                                 probe_primary_failure,
@@ -1331,6 +1366,12 @@ impl Protocol {
                             return Err(anyhow::Error::new(request_failure(&error)));
                         }
                         _ => {
+                            let _ = router.settle_breaker_transport(
+                                breaker_lease.as_mut(),
+                                current_origin,
+                                crate::decision::circuit_breaker::ObservationKind::TransportOutage,
+                                false,
+                            );
                             router.record_unusable_completion(
                                 &mut attempt_plan,
                                 probe_primary_failure,
@@ -1369,7 +1410,7 @@ impl Protocol {
                 router.fence().acknowledge_restriction_drained();
             }
 
-            let assembled = |resp| {
+            let assembled = |resp, class_settlement| {
                 let completed_at = context.monotonic_completed_at();
                 HostedResponse {
                     context: context.clone(),
@@ -1378,17 +1419,20 @@ impl Protocol {
                     header_retry_after_invalid,
                     observed_at,
                     completed_at,
+                    class_settlement,
                 }
             };
             let unavailable = |failure| {
-                assembled(Response {
-                    status,
-                    body: Value::Null,
-                    retry_after_seconds: header_delay,
-                    read_failure: Some(failure),
-                })
+                assembled(
+                    Response {
+                        status,
+                        body: Value::Null,
+                        retry_after_seconds: header_delay,
+                        read_failure: Some(failure),
+                    },
+                    None,
+                )
             };
-
             let bytes = match Self::read_bounded_body(&mut response, deadline_at).await {
                 Ok(bytes) => bytes,
                 Err(failure) => {
@@ -1400,6 +1444,16 @@ impl Protocol {
                             crate::net::origins::WindowFailureReason::UnusableHttp,
                         ),
                         Some(elapsed_ms),
+                    );
+                    let _ = router.settle_breaker_transport(
+                        breaker_lease.as_mut(),
+                        current_origin,
+                        if has_header_restriction {
+                            crate::decision::circuit_breaker::ObservationKind::Other
+                        } else {
+                            crate::decision::circuit_breaker::ObservationKind::TransportOutage
+                        },
+                        has_header_restriction,
                     );
                     router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     return Ok(unavailable(failure));
@@ -1446,13 +1500,16 @@ impl Protocol {
             if http_disp == routing_kernel::Disposition::AdvanceOrigin
                 && let Some(next) = attempt_plan.take_next_origin()
             {
+                if let Some(bl) = breaker_lease.as_mut() {
+                    router.record_breaker_intermediate_outage(bl, current_origin);
+                }
                 last_outage_reason = Some(OriginFailure::EdgeUnavailable);
                 visited_alternate = true;
                 current_origin = next;
                 continue;
             }
 
-            let (body, body_delay) = match decode_hosted_body(
+            let (body, body_delay, body_retry_after_invalid) = match decode_hosted_body(
                 &bytes,
                 context.endpoint,
                 context.meta.owner,
@@ -1472,6 +1529,20 @@ impl Protocol {
                             Some(elapsed_ms),
                         );
                     }
+                    let obs_kind = if has_header_restriction {
+                        crate::decision::circuit_breaker::ObservationKind::Other
+                    } else if matches!(http_outcome, routing_kernel::AttemptOutcome::EdgeOutageHttp)
+                    {
+                        crate::decision::circuit_breaker::ObservationKind::TransportOutage
+                    } else {
+                        crate::decision::circuit_breaker::ObservationKind::Other
+                    };
+                    let _ = router.settle_breaker_transport(
+                        breaker_lease.as_mut(),
+                        current_origin,
+                        obs_kind,
+                        has_header_restriction,
+                    );
                     router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
                     if body_contains_secret(&bytes, credential) {
                         return Ok(unavailable(ReadFailure::CredentialEchoRedacted));
@@ -1479,10 +1550,14 @@ impl Protocol {
                     return Ok(unavailable(failure));
                 }
             };
-            let hosted = assembled(body.into_response(status, max_delay(header_delay, body_delay)));
+            let mut hosted = assembled(
+                body.into_response(status, max_delay(header_delay, body_delay)),
+                None,
+            );
             // F2: Publish any body-derived retry restriction to the shared concurrent fence
             // BEFORE returning the assembled response to the coordinator.
             let discovered_restrictions = hosted.restrictions();
+            let has_any_restriction = has_header_restriction || !discovered_restrictions.is_empty();
             if !discovered_restrictions.is_empty() {
                 if let Some(activity) = &plan.activity {
                     activity.record_restricted_once();
@@ -1498,6 +1573,36 @@ impl Protocol {
                     router.fence().acknowledge_restriction_drained();
                 }
             }
+            // Section 5: Tightened structured class-only 503 guard.
+            let structured_503 = status == 503
+                && !has_any_restriction
+                && header_delay.is_none()
+                && body_delay.is_none()
+                && !header_retry_after_invalid
+                && !body_retry_after_invalid
+                && !matches!(http_outcome, routing_kernel::AttemptOutcome::EdgeOutageHttp)
+                && content_type_is_json(content_type.as_deref())
+                && hosted.response.read_failure.is_none()
+                && hosted.response.body.is_object();
+            let obs_kind = if has_any_restriction {
+                crate::decision::circuit_breaker::ObservationKind::Other
+            } else if structured_503 {
+                crate::decision::circuit_breaker::ObservationKind::Structured503
+            } else if matches!(http_outcome, routing_kernel::AttemptOutcome::EdgeOutageHttp) {
+                crate::decision::circuit_breaker::ObservationKind::TransportOutage
+            } else if (200..=299).contains(&status) && hosted.response.read_failure.is_none() {
+                crate::decision::circuit_breaker::ObservationKind::Http2xxUnresolved
+            } else {
+                crate::decision::circuit_breaker::ObservationKind::Other
+            };
+            hosted.class_settlement = router
+                .settle_breaker_transport(
+                    breaker_lease.as_mut(),
+                    current_origin,
+                    obs_kind,
+                    has_any_restriction,
+                )
+                .map(Arc::new);
             // F8 + F13: Only usable 2xx responses qualify for sticky routing promotion;
             // commit any failed-probe outcome once at exit rather than mid-loop.
             let usable_origin_response =
@@ -1782,7 +1887,7 @@ fn decode_hosted_body(
     owner: Option<LaneId>,
     status: u16,
     credential: Option<&str>,
-) -> Result<(DecodedBody, Option<u64>), ReadFailure> {
+) -> Result<(DecodedBody, Option<u64>, bool), ReadFailure> {
     let bound_job_expiry = endpoint == Endpoint::Job
         && status == 408
         && matches!(owner, Some(LaneId::Answer | LaneId::Judge));
@@ -1803,7 +1908,11 @@ fn decode_hosted_body(
     } else {
         DecodedBody::Value(decoded.body)
     };
-    Ok((body, decoded.retry_after_seconds))
+    Ok((
+        body,
+        decoded.retry_after_seconds,
+        decoded.retry_after_invalid,
+    ))
 }
 
 struct HostedBody {

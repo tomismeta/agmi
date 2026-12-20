@@ -3,12 +3,14 @@
 //! Delivery mirrors remain purely a transport concern: canonical backend identity,
 //! credential authorization, SQLite restrictions, and operation bindings never change
 //! when a request is delivered to an authorized alternate origin.
+use crate::decision::circuit_breaker::{AIMD_MAX_LIMIT, ObservationKind, SCOPE_CLASS};
 use crate::decision::origin_routing as kernel;
+use crate::net::circuit_breaker::{CircuitBreakerSet, ReserveDecision};
 use anyhow::{Result, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -694,6 +696,17 @@ struct RouterState {
     telemetry_revision: u64,
     window_telemetry_revision: u64,
     probe_in_flight: bool,
+    breakers: CircuitBreakerSet,
+}
+
+impl RouterState {
+    fn new(router_token: u64, origin_count: usize) -> Self {
+        Self {
+            router_token,
+            breakers: CircuitBreakerSet::new(origin_count, Instant::now()),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for RouterState {
@@ -717,6 +730,7 @@ impl Default for RouterState {
             telemetry_revision: 0,
             window_telemetry_revision: 0,
             probe_in_flight: false,
+            breakers: CircuitBreakerSet::new(1, Instant::now()),
         }
     }
 }
@@ -855,11 +869,128 @@ impl AttemptPlan {
     }
 }
 
+/// RAII handle for acquired circuit-breaker probe/flight ownership (Section 5).
+/// Released exactly once on transport settlement or drop (sent-aware).
+pub(crate) struct BreakerLease {
+    state: Arc<Mutex<RouterState>>,
+    router_token: u64,
+    breaker_generation: u64,
+    start_seq: u64,
+    endpoint_class_id: usize,
+    probe_owner: Option<u64>,
+    acquired_mask: u8,
+    probe_origin: usize,
+    sent: bool,
+    had_prior_transport_loss: bool,
+    settled: bool,
+}
+
+impl BreakerLease {
+    pub(crate) fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+
+    pub(crate) fn mark_transport_loss(&mut self) {
+        self.had_prior_transport_loss = true;
+    }
+}
+
+impl Drop for BreakerLease {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let Some(owner) = self.probe_owner else {
+            return;
+        };
+        if self.acquired_mask == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock()
+            && guard.router_token == self.router_token
+        {
+            guard.breakers.release_acquired_scopes(
+                Instant::now(),
+                self.breaker_generation,
+                owner,
+                self.acquired_mask,
+                self.probe_origin,
+                self.endpoint_class_id,
+                self.sent,
+            );
+        }
+    }
+}
+
+/// RAII token attached to an unrestricted 2xx `HostedResponse` so semantic validation
+/// in the runtime settles the endpoint-class circuit breaker (Section 5, C3).
+/// Dropping without calling `mark_valid()` releases any held `SCOPE_CLASS` probe
+/// with `sent = true` and grants no class success credit.
+pub(crate) struct ClassSettlement {
+    state: Arc<Mutex<RouterState>>,
+    router_token: u64,
+    breaker_generation: u64,
+    start_seq: u64,
+    probe_owner: Option<u64>,
+    remaining_class_mask: u8,
+    probe_origin: usize,
+    endpoint_class_id: usize,
+    settled: AtomicBool,
+}
+
+impl ClassSettlement {
+    pub(crate) fn mark_valid(&self) {
+        if self.settled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock()
+            && guard.router_token == self.router_token
+        {
+            guard.breakers.settle_class_semantic_valid(
+                Instant::now(),
+                self.breaker_generation,
+                self.start_seq,
+                self.probe_owner,
+                self.endpoint_class_id,
+            );
+        }
+    }
+}
+
+impl Drop for ClassSettlement {
+    fn drop(&mut self) {
+        if self.settled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if (self.remaining_class_mask & SCOPE_CLASS) == 0 {
+            return;
+        }
+        let Some(owner) = self.probe_owner else {
+            return;
+        };
+        if let Ok(mut guard) = self.state.lock()
+            && guard.router_token == self.router_token
+        {
+            guard.breakers.release_acquired_scopes(
+                Instant::now(),
+                self.breaker_generation,
+                owner,
+                SCOPE_CLASS,
+                self.probe_origin,
+                self.endpoint_class_id,
+                true,
+            );
+        }
+    }
+}
+
 /// Synchronous, non-cloneable RAII route/probe lease obtained BEFORE SQLite read
 /// reservation and transferred into async protocol execution (Section 4.2 H4).
 /// Dropping the lease releases all acquired probe/pressure scopes cleanly.
 pub struct RouteLease {
     attempt_plan: AttemptPlan,
+    breaker_lease: Option<BreakerLease>,
     router_token: u64,
     endpoint_class_id: u8,
 }
@@ -879,8 +1010,8 @@ impl RouteLease {
         self.attempt_plan.is_primary_probe()
     }
 
-    pub fn into_attempt_plan(self) -> AttemptPlan {
-        self.attempt_plan
+    pub(crate) fn into_parts(self) -> (AttemptPlan, Option<BreakerLease>) {
+        (self.attempt_plan, self.breaker_lease)
     }
 }
 
@@ -895,10 +1026,7 @@ pub struct OriginRouter {
 impl OriginRouter {
     pub fn new(plan: OriginPlan, fence: Arc<RetryAdmissionFence>) -> Self {
         let router_token = next_router_token();
-        let state = RouterState {
-            router_token,
-            ..RouterState::default()
-        };
+        let state = RouterState::new(router_token, plan.origins.len());
         Self {
             plan,
             state: Arc::new(Mutex::new(state)),
@@ -920,20 +1048,293 @@ impl OriginRouter {
         self.router_token
     }
 
-    /// Synchronously obtain a generation-bound read route lease before SQLite claim.
-    /// No router mutex spans SQLite, callbacks, or I/O.
+    /// Synchronously obtain a generation-bound read route & circuit-breaker lease
+    /// BEFORE SQLite claim. Single lock acquisition; works identically for single-origin
+    /// and multi-origin plans; fails open on poisoned mutex (Section 5).
     pub fn reserve_read_lease(&self, endpoint_class_id: u8) -> Option<RouteLease> {
-        if let Ok(guard) = self.state.lock()
-            && guard.router_token != self.router_token
-        {
+        self.reserve_read_lease_at(Instant::now(), endpoint_class_id)
+    }
+
+    pub fn reserve_read_lease_at(&self, now: Instant, endpoint_class_id: u8) -> Option<RouteLease> {
+        let len = self.plan.origins.len().min(MAX_CANDIDATE_ORIGINS);
+        let origin_count = u8::try_from(len).unwrap_or(1);
+        let mut base_candidates = [0usize; MAX_CANDIDATE_ORIGINS];
+        for (slot, index) in base_candidates.iter_mut().take(len).enumerate() {
+            *index = slot;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            // Poisoned mutex fails open for breaker gating (Section 5).
+            let fresh_budget = kernel::AttemptBudget {
+                origin_count,
+                max_attempts: self.plan.max_attempts,
+                visited_origins: 0,
+                attempts_used: 0,
+                stale_retry_used: false,
+            };
+            return Some(RouteLease {
+                attempt_plan: AttemptPlan {
+                    candidates: base_candidates,
+                    budget: fresh_budget,
+                    generation: 0,
+                    is_primary_probe: false,
+                    endpoint_class: OriginEndpointClass::Read,
+                    fallback_accounted: false,
+                    origin_completion_recorded: false,
+                    probe_claim: None,
+                },
+                breaker_lease: None,
+                router_token: self.router_token,
+                endpoint_class_id,
+            });
+        };
+        if guard.router_token != self.router_token || self.router_epoch != guard.router_epoch {
             return None;
         }
-        let attempt_plan = self.begin_at(Instant::now(), true);
-        Some(RouteLease {
-            attempt_plan,
-            router_token: self.router_token,
-            endpoint_class_id,
-        })
+
+        // Compute sticky candidate ordering without committing sticky probe yet.
+        let (wanted_primary_probe, sticky_gen) = if len > 1 {
+            let preferred = guard.preferred.min(len - 1);
+            let sticky_active =
+                self.plan.sticky_seconds > 0 && guard.sticky_until.is_some_and(|until| now < until);
+            let sticky_expired = self.plan.sticky_seconds > 0
+                && preferred != 0
+                && guard.sticky_until.is_none_or(|until| now >= until);
+            let ks = kernel::StickyState {
+                origin_count,
+                preferred: u8::try_from(preferred).unwrap_or(0),
+                sticky_active,
+                sticky_expired,
+                probe_in_flight: guard.probe_in_flight,
+                generation: guard.generation,
+            };
+            let begun = kernel::begin_route(ks, true);
+            let start_origin = usize::from(begun.start_origin);
+            if start_origin != 0 {
+                base_candidates[0] = start_origin;
+                let mut pos = 1;
+                for index in 0..len {
+                    if index != start_origin {
+                        base_candidates[pos] = index;
+                        pos += 1;
+                    }
+                }
+            } else if begun.claimed_probe && preferred != 0 {
+                base_candidates[0] = 0;
+                base_candidates[1] = preferred;
+                let mut pos = 2;
+                for index in 1..len {
+                    if index != preferred {
+                        base_candidates[pos] = index;
+                        pos += 1;
+                    }
+                }
+            }
+            (begun.claimed_probe, begun.state.generation)
+        } else {
+            (false, 0)
+        };
+
+        let decision = guard.breakers.reserve_read_plan(
+            now,
+            &base_candidates[..len],
+            origin_count,
+            self.plan.max_attempts,
+            usize::from(endpoint_class_id),
+        );
+
+        match decision {
+            ReserveDecision::Denied => None,
+            ReserveDecision::Probe {
+                origin_index,
+                owner,
+                acquired_mask,
+                breaker_generation,
+                start_seq,
+                budget,
+            } => {
+                let mut candidates = [0usize; MAX_CANDIDATE_ORIGINS];
+                candidates[0] = origin_index;
+                // Section 5: Disarm/skip sticky failback probe if redirected away from primary.
+                let commit_sticky_probe = wanted_primary_probe && origin_index == 0;
+                let probe_claim = if commit_sticky_probe {
+                    guard.probe_in_flight = true;
+                    guard.window_telemetry_revision =
+                        guard.window_telemetry_revision.saturating_add(1);
+                    Some(ProbeClaim {
+                        state: Arc::clone(&self.state),
+                        generation: sticky_gen,
+                        released: false,
+                    })
+                } else {
+                    None
+                };
+                Some(RouteLease {
+                    attempt_plan: AttemptPlan {
+                        candidates,
+                        budget: kernel::AttemptBudget {
+                            origin_count: 1,
+                            max_attempts: budget,
+                            visited_origins: 0,
+                            attempts_used: 0,
+                            stale_retry_used: false,
+                        },
+                        generation: sticky_gen,
+                        is_primary_probe: commit_sticky_probe,
+                        endpoint_class: OriginEndpointClass::Read,
+                        fallback_accounted: false,
+                        origin_completion_recorded: false,
+                        probe_claim,
+                    },
+                    breaker_lease: Some(BreakerLease {
+                        state: Arc::clone(&self.state),
+                        router_token: self.router_token,
+                        breaker_generation,
+                        start_seq,
+                        endpoint_class_id: usize::from(endpoint_class_id),
+                        probe_owner: Some(owner),
+                        acquired_mask,
+                        probe_origin: origin_index,
+                        sent: false,
+                        had_prior_transport_loss: false,
+                        settled: false,
+                    }),
+                    router_token: self.router_token,
+                    endpoint_class_id,
+                })
+            }
+            ReserveDecision::Normal {
+                candidates,
+                active_count,
+                budget,
+                breaker_generation,
+                start_seq,
+            } => {
+                let commit_sticky_probe =
+                    wanted_primary_probe && active_count > 0 && candidates[0] == 0;
+                let probe_claim = if commit_sticky_probe {
+                    guard.probe_in_flight = true;
+                    guard.window_telemetry_revision =
+                        guard.window_telemetry_revision.saturating_add(1);
+                    Some(ProbeClaim {
+                        state: Arc::clone(&self.state),
+                        generation: sticky_gen,
+                        released: false,
+                    })
+                } else {
+                    None
+                };
+                Some(RouteLease {
+                    attempt_plan: AttemptPlan {
+                        candidates,
+                        budget: kernel::AttemptBudget {
+                            origin_count: u8::try_from(active_count).unwrap_or(1),
+                            max_attempts: budget,
+                            visited_origins: 0,
+                            attempts_used: 0,
+                            stale_retry_used: false,
+                        },
+                        generation: sticky_gen,
+                        is_primary_probe: commit_sticky_probe,
+                        endpoint_class: OriginEndpointClass::Read,
+                        fallback_accounted: false,
+                        origin_completion_recorded: false,
+                        probe_claim,
+                    },
+                    breaker_lease: Some(BreakerLease {
+                        state: Arc::clone(&self.state),
+                        router_token: self.router_token,
+                        breaker_generation,
+                        start_seq,
+                        endpoint_class_id: usize::from(endpoint_class_id),
+                        probe_owner: None,
+                        acquired_mask: 0,
+                        probe_origin: candidates[0],
+                        sent: false,
+                        had_prior_transport_loss: false,
+                        settled: false,
+                    }),
+                    router_token: self.router_token,
+                    endpoint_class_id,
+                })
+            }
+        }
+    }
+
+    /// Record an intermediate transport outage on one candidate origin before advancing
+    /// to an alternate origin. Runs unconditionally for single- and multi-origin plans.
+    pub(crate) fn record_breaker_intermediate_outage(
+        &self,
+        lease: &mut BreakerLease,
+        origin_index: usize,
+    ) {
+        lease.mark_transport_loss();
+        if lease.settled || lease.router_token != self.router_token {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock()
+            && guard.router_token == self.router_token
+            && self.router_epoch == guard.router_epoch
+        {
+            guard.breakers.record_intermediate_origin_outage(
+                Instant::now(),
+                lease.breaker_generation,
+                lease.start_seq,
+                origin_index,
+            );
+        }
+    }
+
+    /// Settle the circuit-breaker lease at transport completion.
+    /// Returns a `ClassSettlement` RAII token when an unrestricted 2xx response defers
+    /// endpoint-class validation to the runtime semantic validator.
+    pub(crate) fn settle_breaker_transport(
+        &self,
+        lease: Option<&mut BreakerLease>,
+        origin_index: usize,
+        kind: ObservationKind,
+        restricted: bool,
+    ) -> Option<ClassSettlement> {
+        let lease = lease?;
+        if lease.settled {
+            return None;
+        }
+        lease.settled = true;
+        if lease.router_token != self.router_token {
+            return None;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        if guard.router_token != self.router_token || self.router_epoch != guard.router_epoch {
+            return None;
+        }
+        let remaining_class_mask = guard.breakers.settle_transport_outcome(
+            Instant::now(),
+            lease.breaker_generation,
+            lease.start_seq,
+            lease.probe_owner,
+            lease.acquired_mask,
+            origin_index,
+            lease.endpoint_class_id,
+            kind,
+            restricted,
+            lease.had_prior_transport_loss,
+        );
+        if !restricted && kind == ObservationKind::Http2xxUnresolved {
+            Some(ClassSettlement {
+                state: Arc::clone(&self.state),
+                router_token: self.router_token,
+                breaker_generation: lease.breaker_generation,
+                start_seq: lease.start_seq,
+                probe_owner: lease.probe_owner,
+                remaining_class_mask,
+                probe_origin: origin_index,
+                endpoint_class_id: lease.endpoint_class_id,
+                settled: AtomicBool::new(false),
+            })
+        } else {
+            None
+        }
     }
 
     /// Verify that a pre-reserved `RouteLease` still belongs to the live router generation.
@@ -950,23 +1351,66 @@ impl OriginRouter {
     }
 
     /// Read-only mask of currently blocked (non-probe-eligible open) endpoint classes.
-    /// Populated by Wave 3 circuit breakers; healthy (`0`) in Wave 2.
+    /// Fails open (`0`) on poisoned mutex.
     pub fn blocked_classes_mask(&self) -> u8 {
-        0
+        match self.state.lock() {
+            Ok(guard) if guard.router_token == self.router_token => {
+                guard.breakers.blocked_classes_mask(Instant::now())
+            }
+            _ => 0,
+        }
     }
 
     /// Monotonic pressure generation token used to reset ephemeral partial-class cursors.
     pub fn pressure_generation(&self) -> u64 {
-        self.router_token
+        match self.state.lock() {
+            Ok(guard) if guard.router_token == self.router_token => {
+                guard.breakers.pressure_generation()
+            }
+            _ => self.router_token,
+        }
+    }
+
+    /// Current AIMD background concurrency limit (`1..=6`); fails open to max on poison.
+    pub fn effective_aimd_limit(&self) -> u8 {
+        match self.state.lock() {
+            Ok(guard) if guard.router_token == self.router_token => {
+                guard.breakers.aimd_limit().clamp(1, AIMD_MAX_LIMIT)
+            }
+            _ => AIMD_MAX_LIMIT,
+        }
     }
 
     /// Planner-facing pressure state for one dense endpoint class (`0..=5`).
     pub(crate) fn class_pressure_state(
         &self,
-        _endpoint_class_id: u8,
-        _now_tick: u64,
+        endpoint_class_id: u8,
+        now_tick: u64,
     ) -> crate::runtime::read_planner::ClassPressureState {
-        crate::runtime::read_planner::ClassPressureState::default()
+        match self.state.lock() {
+            Ok(guard) if guard.router_token == self.router_token => guard
+                .breakers
+                .class_pressure_state(usize::from(endpoint_class_id), Instant::now(), now_tick),
+            _ => crate::runtime::read_planner::ClassPressureState::default(),
+        }
+    }
+
+    /// Bounded pressure telemetry view for `request_activity` snapshots (Section 3).
+    pub fn pressure_view(
+        &self,
+        wall_now: i64,
+        background_in_flight: u8,
+        class_names: &[&str; crate::net::traffic::CLASS_COUNT],
+    ) -> crate::net::traffic::PressureView {
+        match self.state.lock() {
+            Ok(guard) if guard.router_token == self.router_token => guard.breakers.pressure_view(
+                Instant::now(),
+                wall_now,
+                background_in_flight,
+                class_names,
+            ),
+            _ => crate::net::traffic::PressureView::healthy(background_in_flight),
+        }
     }
 
     /// Reconfigure the router across a hot reload while ALWAYS retaining the account's
@@ -991,6 +1435,9 @@ impl OriginRouter {
                     guard.probe_in_flight = false;
                     next_token = next_router_token();
                     guard.router_token = next_token;
+                    guard
+                        .breakers
+                        .reset_for_reload(new_plan.origins.len(), Instant::now());
                 }
                 next_epoch = guard.router_epoch;
                 if new_plan.sticky_seconds() == 0 {
@@ -1022,10 +1469,7 @@ impl OriginRouter {
         } else {
             self.fence.revoke_authority();
             let fresh_token = next_router_token();
-            let mut fresh = RouterState {
-                router_token: fresh_token,
-                ..RouterState::default()
-            };
+            let mut fresh = RouterState::new(fresh_token, new_plan.origins.len());
             if let Ok(mut prev) = self.state.lock() {
                 prev.router_epoch = prev.router_epoch.saturating_add(1);
                 prev.router_token = 0;
@@ -1033,6 +1477,9 @@ impl OriginRouter {
                 fresh.observation_generation = prev.observation_generation.saturating_add(1);
                 fresh.telemetry_revision = prev.telemetry_revision.saturating_add(1);
                 fresh.window_telemetry_revision = prev.window_telemetry_revision.saturating_add(1);
+                fresh
+                    .breakers
+                    .set_pressure_generation(prev.breakers.pressure_generation().saturating_add(1));
             }
             Self {
                 plan: new_plan,

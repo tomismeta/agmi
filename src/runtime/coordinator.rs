@@ -104,12 +104,21 @@ impl HostContext {
             return Ok(());
         };
         let read = self.identity.take().expect("ready identity handle");
+        let class_settlement = result
+            .as_ref()
+            .ok()
+            .and_then(|hosted| hosted.class_settlement.clone());
         let response = self.finish_read(&read.flight, result)?;
         if read.superseded || !self.observation_current(&read.flight)? || self.reload_blocked {
             return Ok(());
         }
         if let Some(response) = response {
             let outcome = classify_hosted_identity(&self.config, &response);
+            if outcome == HostedIdentityOutcome::Verified
+                && let Some(settlement) = class_settlement
+            {
+                settlement.mark_valid();
+            }
             self.record_identity_activity(read.flight.activity_generation, outcome);
             self.store.complete_identity_read(
                 Some(response.status),

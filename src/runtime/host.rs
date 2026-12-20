@@ -284,14 +284,21 @@ pub async fn recovery_resolve(
                 }
             }
         };
+        let class_settlement = result
+            .as_ref()
+            .ok()
+            .and_then(|hosted| hosted.class_settlement.clone());
         if let Some(response) = runtime.finish_read(&flight, result)? {
-            runtime.recovery_response_with_activity(
+            let usable = runtime.recovery_response_with_activity(
                 &mut op,
                 &key,
                 &response,
                 flight.activity_kind,
                 flight.activity_generation,
             )?;
+            if usable && let Some(settlement) = class_settlement {
+                settlement.mark_valid();
+            }
         }
     }
     let op = runtime
@@ -964,11 +971,21 @@ impl HostContext {
     pub(in crate::runtime) fn request_activity_snapshot(
         &self,
     ) -> Option<crate::net::traffic::RequestActivitySnapshot> {
+        let now_unix = now();
+        let bg_in_flight = u8::try_from(
+            self.recovery
+                .iter()
+                .map(|r| r.reads.len())
+                .sum::<usize>()
+                .min(usize::from(crate::net::traffic::MAX_BACKGROUND_LIMIT)),
+        )
+        .unwrap_or(0);
+        let pressure = self.protocol.pressure_view(now_unix, bg_in_flight);
         self.traffic.snapshot(
-            now(),
+            now_unix,
             crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
             &crate::protocol::ACTIVITY_KIND_NAMES,
-            crate::net::traffic::PressureView::healthy(0),
+            pressure,
         )
     }
 

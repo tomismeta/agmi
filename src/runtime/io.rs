@@ -69,6 +69,7 @@ pub(in crate::runtime) struct PhysicalChallengeOutcome {
     pub started_at: i64,
     pub completed_at: i64,
     pub response: std::result::Result<Response, String>,
+    pub class_settlement: Option<std::sync::Arc<crate::net::origins::ClassSettlement>>,
 }
 
 #[derive(Clone, Copy)]
@@ -222,19 +223,26 @@ impl Recovery {
                 continue;
             };
             let mut read = self.reads.swap_remove(index);
+            let class_settlement = result
+                .as_ref()
+                .ok()
+                .and_then(|hosted| hosted.class_settlement.clone());
             let response = runtime.finish_read(&read.flight, result)?;
             // Safety floors are retained even when finish_read discards an obsolete response.
             if !runtime.store.read_current(&read.flight.key)? {
                 continue;
             }
             if let Some(response) = response {
-                runtime.recovery_response_with_activity(
+                let usable = runtime.recovery_response_with_activity(
                     &mut read.op,
                     &read.flight.key,
                     &response,
                     read.flight.activity_kind,
                     read.flight.activity_generation,
                 )?;
+                if usable && let Some(settlement) = class_settlement {
+                    settlement.mark_valid();
+                }
             }
         }
         Ok(())
@@ -244,8 +252,9 @@ impl Recovery {
         &mut self,
         runtime: &mut HostContext,
         kind: LaneId,
+        global_recovery_budget: usize,
     ) -> Result<usize> {
-        if runtime.stopping() || self.reads.len() >= 2 {
+        if runtime.stopping() || self.reads.len() >= 2 || global_recovery_budget == 0 {
             return Ok(0);
         }
         let claimed_before = self.reads.len();
@@ -288,7 +297,10 @@ impl Recovery {
             return Ok(0);
         }
         for (op, service) in operations {
-            if runtime.stopping() || self.reads.len() >= 2 {
+            if runtime.stopping()
+                || self.reads.len() >= 2
+                || self.reads.len().saturating_sub(claimed_before) >= global_recovery_budget
+            {
                 break;
             }
             if op.next_at > runtime.deadline_now() {
@@ -1110,6 +1122,7 @@ impl HostContext {
             match recv {
                 Ok((completed_instant, Ok(hosted))) => {
                     let restrictions = hosted.restrictions();
+                    let class_settlement = hosted.class_settlement.clone();
                     let outcome =
                         match self.settle_assembled_header_restrictions(&slot, &restrictions) {
                             Ok(()) => {
@@ -1127,11 +1140,13 @@ impl HostContext {
                                 Err("restriction_ingest_failed".to_owned())
                             }
                         };
+                    let class_settlement = outcome.is_ok().then_some(class_settlement).flatten();
                     self.physical_challenges[idx].settled = Some(PhysicalChallengeOutcome {
                         completed_instant,
                         started_at: hosted.context.started_at,
                         completed_at: hosted.completed_at,
                         response: outcome,
+                        class_settlement,
                     });
                 }
                 Ok((completed_instant, Err(error))) => {
@@ -1150,6 +1165,7 @@ impl HostContext {
                         started_at: ts,
                         completed_at: ts,
                         response: Err(transport_failure(&error).as_str().to_owned()),
+                        class_settlement: None,
                     });
                 }
                 Err(()) => {
@@ -1172,6 +1188,7 @@ impl HostContext {
                             started_at: ts,
                             completed_at: ts,
                             response: Err("request_failed".to_owned()),
+                            class_settlement: None,
                         });
                     }
                 }
@@ -1263,6 +1280,9 @@ impl HostContext {
                 else {
                     return Ok(None);
                 };
+                if let Some(settlement) = &outcome.class_settlement {
+                    settlement.mark_valid();
+                }
                 self.record_challenge_activity(
                     claim.activity_generation,
                     crate::protocol::ActivityKind::ChallengeDiscovery,
@@ -1471,7 +1491,9 @@ impl HostContext {
             crate::protocol::ActivityKind::JobCurrent
         };
         let generation = self.traffic_generation();
-        self.recovery_response_with_activity(op, key, response, activity_kind, generation)
+        let _ =
+            self.recovery_response_with_activity(op, key, response, activity_kind, generation)?;
+        Ok(())
     }
 
     pub(in crate::runtime) fn recovery_response_with_activity(
@@ -1481,9 +1503,9 @@ impl HostContext {
         response: &Response,
         activity_kind: crate::protocol::ActivityKind,
         activity_generation: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.store.read_current(key)? {
-            return Ok(());
+            return Ok(false);
         }
         let ReadKey::Operation {
             operation_id,
@@ -1491,10 +1513,10 @@ impl HostContext {
             ..
         } = key
         else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(live) = self.store.operation(*operation_id)? else {
-            return Ok(());
+            return Ok(false);
         };
         if Store::operation_read_key(&live).as_ref() != Some(key)
             || live.id != op.id
@@ -1504,8 +1526,9 @@ impl HostContext {
             || live.job_id != op.job_id
             || live.txid != op.txid
         {
-            return Ok(());
+            return Ok(false);
         }
+        let mut semantically_usable = false;
         let prev_state = op.state.clone();
         let prev_binding_revision = op.binding_revision;
         if let Some(txid) = op.txid.as_deref() {
@@ -1557,6 +1580,7 @@ impl HostContext {
             let binding = self.store.operation_binding(op)?;
             self.store.complete_reconciliation(&binding, op, event)?;
             if result_facts.usable {
+                semantically_usable = true;
                 let state_changed =
                     op.state != prev_state || op.binding_revision != prev_binding_revision;
                 self.record_operation_activity(
@@ -1614,6 +1638,7 @@ impl HostContext {
                 self.outcome(op, outcome, false, response.retry_after_seconds, None)?;
             }
             if result_facts.usable {
+                semantically_usable = true;
                 let state_changed =
                     op.state != prev_state || op.binding_revision != prev_binding_revision;
                 self.record_operation_activity(
@@ -1626,7 +1651,7 @@ impl HostContext {
                 );
             }
         }
-        Ok(())
+        Ok(semantically_usable)
     }
 }
 #[cfg(test)]
@@ -1989,7 +2014,7 @@ mod recovery_tests {
                 [],
             )
             .unwrap();
-            recovery.plan(&mut runtime, LaneId::Judge).unwrap();
+            recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
             assert_eq!(recovery.reads.len(), 2);
             let (recent_stream, path) =
                 tokio::time::timeout(Duration::from_secs(5), accept(&listener))
@@ -2000,7 +2025,7 @@ mod recovery_tests {
             let missing_cursor = schedule(&db, "reconciliation:missing:judge");
             for job in ["arrival-1", "arrival-2", "arrival-3"] {
                 seed(&mut runtime, &db, job);
-                recovery.plan(&mut runtime, LaneId::Judge).unwrap();
+                recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
                 assert_eq!(recovery.reads.len(), 2);
                 assert_eq!(schedule(&db, "reconciliation:fair:judge"), fair);
                 assert_eq!(
@@ -2026,7 +2051,7 @@ mod recovery_tests {
                 [],
             )
             .unwrap();
-            recovery.plan(&mut runtime, LaneId::Judge).unwrap();
+            recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
             assert_eq!(recovery.reads.len(), 2);
             let (historical_stream, path) =
                 tokio::time::timeout(Duration::from_secs(5), accept(&listener))
@@ -2206,7 +2231,7 @@ mod recovery_tests {
 
         let before = now();
         let mut recovery = Recovery::default();
-        recovery.plan(&mut runtime, LaneId::Judge).unwrap();
+        recovery.plan(&mut runtime, LaneId::Judge, 2).unwrap();
         assert_eq!(recovery.reads.len(), 1);
 
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();

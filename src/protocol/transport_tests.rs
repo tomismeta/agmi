@@ -29,6 +29,7 @@ fn observed(endpoint: Endpoint, body: Value, status: u16, delay: Option<u64>) ->
         header_retry_after_invalid: false,
         observed_at: 100,
         completed_at: 120,
+        class_settlement: None,
     }
 }
 

@@ -1205,6 +1205,74 @@ private def encodeReadPlan (plan : Agmi.ReadDemand.Plan) : Json :=
     | .probe => (3, none)
   Json.arr #[encodeU8 code, encodeOption encodeU64 tick]
 
+private def parseBreaker (j : Json) : Except String Agmi.CircuitBreaker.Breaker := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 6 then
+      throw "C.Breaker expects 6 elements"
+    let state ← match (← parseU8 elems[0]!).val with
+      | 0 => pure Agmi.CircuitBreaker.State.closed
+      | 1 => pure Agmi.CircuitBreaker.State.suspect
+      | 2 => pure Agmi.CircuitBreaker.State.open
+      | 3 => pure Agmi.CircuitBreaker.State.halfOpen
+      | _ => throw "invalid C.State"
+    let strikes ← parseU8 elems[1]!
+    let lastFailure ← parseOption parseU64 elems[2]!
+    let «until» ← parseU64 elems[3]!
+    let owner ← parseOption parseU64 elems[4]!
+    let lastAppliedStartSeq ← parseU64 elems[5]!
+    pure { state, strikes, lastFailure, «until», owner, lastAppliedStartSeq }
+  | _ => throw "expected array for C.Breaker"
+
+private def encodeBreaker (b : Agmi.CircuitBreaker.Breaker) : Json :=
+  let state : Fin 256 := match b.state with
+    | .closed => 0
+    | .suspect => 1
+    | .open => 2
+    | .halfOpen => 3
+  Json.arr #[encodeU8 state, encodeU8 b.strikes, encodeOption encodeU64 b.lastFailure,
+    encodeU64 b.until, encodeOption encodeU64 b.owner, encodeU64 b.lastAppliedStartSeq]
+
+private def parseCEvent (j : Json) : Except String Agmi.CircuitBreaker.Event := do
+  match (← parseU8 j).val with
+  | 0 => pure .success
+  | 1 => pure .outage
+  | 2 => pure .serviceUnavailable
+  | 3 => pure .neutral
+  | 4 => pure .cancelled
+  | _ => throw "invalid C.Event"
+
+private def encodeCEvent (e : Agmi.CircuitBreaker.Event) : Json :=
+  encodeU8 (match e with
+    | .success => 0
+    | .outage => 1
+    | .serviceUnavailable => 2
+    | .neutral => 3
+    | .cancelled => 4)
+
+private def parseCObservation (j : Json) : Except String Agmi.CircuitBreaker.ObservationKind := do
+  match (← parseU8 j).val with
+  | 0 => pure .transportOutage
+  | 1 => pure .structured503
+  | 2 => pure .http2xxValid
+  | 3 => pure .http2xxUnresolved
+  | 4 => pure .other
+  | _ => throw "invalid C.ObservationKind"
+
+private def parseConcurrencyWindow (j : Json) : Except String Agmi.CircuitBreaker.ConcurrencyWindow := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 3 then
+      throw "C.ConcurrencyWindow expects 3 elements"
+    let limit ← parseU8 elems[0]!
+    let good ← parseU8 elems[1]!
+    let lastCut ← parseOption parseU64 elems[2]!
+    pure { limit, good, lastCut }
+  | _ => throw "expected array for C.ConcurrencyWindow"
+
+private def encodeConcurrencyWindow (w : Agmi.CircuitBreaker.ConcurrencyWindow) : Json :=
+  Json.arr #[encodeU8 w.limit, encodeU8 w.good, encodeOption encodeU64 w.lastCut]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -1556,6 +1624,79 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let resetMask ← parseU8 args[2]!
     let committed ← parseBool args[3]!
     pure (encodeU8 (Agmi.ReadDemand.fairCommitMask mask winner resetMask committed))
+  | "C.event" =>
+    if args.size != 8 then
+      throw "C.event expects 8 arguments"
+    let b ← parseBreaker args[0]!
+    let e ← parseCEvent args[1]!
+    let now ← parseU64 args[2]!
+    let seq ← parseU64 args[3]!
+    let owner ← parseOption parseU64 args[4]!
+    let gen ← parseBool args[5]!
+    let immediate ← parseBool args[6]!
+    let stagger ← parseU8 args[7]!
+    pure (encodeBreaker (Agmi.CircuitBreaker.applyEvent b e now seq owner gen immediate stagger))
+  | "C.claim" =>
+    if args.size != 3 then
+      throw "C.claim expects 3 arguments"
+    let b ← parseBreaker args[0]!
+    let now ← parseU64 args[1]!
+    let owner ← parseU64 args[2]!
+    let res := Agmi.CircuitBreaker.claimProbe b now owner
+    pure (Json.arr #[encodeBreaker res.breaker, Json.bool res.won])
+  | "C.claim_scopes" =>
+    if args.size != 5 then
+      throw "C.claim_scopes expects 5 arguments"
+    let aggregate ← parseBreaker args[0]!
+    let origin ← parseBreaker args[1]!
+    let «class» ← parseBreaker args[2]!
+    let now ← parseU64 args[3]!
+    let owner ← parseU64 args[4]!
+    let res := Agmi.CircuitBreaker.claimScopes aggregate origin «class» now owner
+    pure (Json.arr #[encodeBreaker res.aggregate, encodeBreaker res.origin, encodeBreaker res.class,
+      encodeU8 res.acquiredMask, Json.bool res.won])
+  | "C.release" =>
+    if args.size != 5 then
+      throw "C.release expects 5 arguments"
+    let b ← parseBreaker args[0]!
+    let owner ← parseU64 args[1]!
+    let gen ← parseBool args[2]!
+    let sent ← parseBool args[3]!
+    let now ← parseU64 args[4]!
+    pure (encodeBreaker (Agmi.CircuitBreaker.releaseProbe b owner gen sent now))
+  | "C.scope" =>
+    if args.size != 2 then
+      throw "C.scope expects 2 arguments"
+    let kind ← parseCObservation args[0]!
+    let restricted ← parseBool args[1]!
+    let res := Agmi.CircuitBreaker.routeObservationScope kind restricted
+    pure (Json.arr #[encodeOption encodeCEvent res.originEvent, encodeOption encodeCEvent res.classEvent,
+      encodeCEvent res.windowEvent])
+  | "C.window" =>
+    if args.size != 4 then
+      throw "C.window expects 4 arguments"
+    let w ← parseConcurrencyWindow args[0]!
+    let now ← parseU64 args[1]!
+    let e ← parseCEvent args[2]!
+    let aggregateOpen ← parseBool args[3]!
+    pure (encodeConcurrencyWindow (Agmi.CircuitBreaker.updateWindow w now e aggregateOpen))
+  | "C.budget" =>
+    if args.size != 4 then
+      throw "C.budget expects 4 arguments"
+    let n ← parseU8 args[0]!
+    let maximum ← parseU8 args[1]!
+    let active ← parseU8 args[2]!
+    let probe ← parseBool args[3]!
+    pure (encodeU8 (Agmi.CircuitBreaker.filteredAttemptBudget n maximum active probe))
+  | "C.keep" =>
+    if args.size != 5 then
+      throw "C.keep expects 5 arguments"
+    let effect ← parseBool args[0]!
+    let isFirst ← parseBool args[1]!
+    let now ← parseU64 args[2]!
+    let first ← parseOption parseU64 args[3]!
+    let candidate ← parseOption parseU64 args[4]!
+    pure (Json.bool (Agmi.CircuitBreaker.keepCandidate effect isFirst now first candidate))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

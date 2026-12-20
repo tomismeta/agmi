@@ -1159,3 +1159,200 @@ fn wave2_route_lease_monotonic_token_invalidates_single_origin_reconfigure() {
     assert!(router2.lease_is_current(&lease2));
     assert!(!router1.lease_is_current(&lease2));
 }
+
+#[test]
+fn wave3_single_origin_breaker_and_structured_503_isolation() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::primary_only(url("https://primary.example"));
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+
+    // Two structured class-only 503s on class 4 (`job`) open ONLY class 4,
+    // leave AIMD limit untouched and leave class 5 (`receipt`) healthy.
+    let initial_aimd = router.effective_aimd_limit();
+    for _ in 0..2 {
+        let lease = router.reserve_read_lease(4).expect("job lease");
+        let (_plan, mut bl) = lease.into_parts();
+        bl.as_mut().unwrap().mark_sent();
+        let cs = router.settle_breaker_transport(
+            bl.as_mut(),
+            0,
+            crate::decision::circuit_breaker::ObservationKind::Structured503,
+            false,
+        );
+        assert!(cs.is_none());
+    }
+    assert_ne!(router.blocked_classes_mask() & (1 << 4), 0);
+    assert_eq!(router.blocked_classes_mask() & (1 << 5), 0);
+    assert_eq!(router.effective_aimd_limit(), initial_aimd);
+    assert!(router.reserve_read_lease(4).is_none(), "open class denies");
+    assert!(
+        router.reserve_read_lease(5).is_some(),
+        "sibling class stays open"
+    );
+
+    let pv = router.pressure_view(1_700_000_000, 1, &crate::protocol::ACTIVITY_CLASS_NAMES);
+    assert!(!pv.aggregate_open);
+    assert_eq!(pv.open_classes, vec!["job".to_owned()]);
+    assert_eq!(pv.background_limit, initial_aimd);
+    assert!(pv.next_probe_at.is_some());
+
+    // Two transport outages on single origin open aggregate + origin and halve AIMD.
+    for _ in 0..2 {
+        let lease = router.reserve_read_lease(1).expect("challenge lease");
+        let (_plan, mut bl) = lease.into_parts();
+        bl.as_mut().unwrap().mark_sent();
+        let _ = router.settle_breaker_transport(
+            bl.as_mut(),
+            0,
+            crate::decision::circuit_breaker::ObservationKind::TransportOutage,
+            false,
+        );
+    }
+    assert!(
+        router.reserve_read_lease(1).is_none(),
+        "aggregate open denies"
+    );
+    assert!(router.effective_aimd_limit() < initial_aimd);
+    let pv2 = router.pressure_view(1_700_000_000, 0, &crate::protocol::ACTIVITY_CLASS_NAMES);
+    assert!(pv2.aggregate_open);
+}
+
+#[test]
+fn wave3_isolated_failover_preserved_vs_correlated_aggregate_open() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::validated(
+        url("https://primary.example"),
+        vec![url("https://mirror-one.example")],
+        Some(2),
+        15,
+        15,
+        300,
+        true,
+    )
+    .unwrap();
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+
+    // Flight 1: primary fails, mirror succeeds -> isolated failover preserved, aggregate stays closed.
+    let lease1 = router.reserve_read_lease(1).expect("flight 1");
+    let (mut ap1, mut bl1) = lease1.into_parts();
+    assert_eq!(ap1.take_next_origin(), Some(0));
+    bl1.as_mut().unwrap().mark_sent();
+    router.record_breaker_intermediate_outage(bl1.as_mut().unwrap(), 0);
+    assert_eq!(ap1.take_next_origin(), Some(1));
+    let cs1 = router
+        .settle_breaker_transport(
+            bl1.as_mut(),
+            1,
+            crate::decision::circuit_breaker::ObservationKind::Http2xxUnresolved,
+            false,
+        )
+        .expect("2xx returns class settlement");
+    cs1.mark_valid();
+    let pv1 = router.pressure_view(1_700_000_000, 0, &crate::protocol::ACTIVITY_CLASS_NAMES);
+    assert!(
+        !pv1.aggregate_open,
+        "isolated primary loss must not open aggregate"
+    );
+
+    // Flight 2: mirror also suffers transport outage within 90s -> correlated 1+1 opens aggregate immediately.
+    let lease2 = router.reserve_read_lease(1).expect("flight 2");
+    let (_ap2, mut bl2) = lease2.into_parts();
+    bl2.as_mut().unwrap().mark_sent();
+    let _ = router.settle_breaker_transport(
+        bl2.as_mut(),
+        1,
+        crate::decision::circuit_breaker::ObservationKind::TransportOutage,
+        false,
+    );
+    let pv2 = router.pressure_view(1_700_000_000, 0, &crate::protocol::ACTIVITY_CLASS_NAMES);
+    assert!(
+        pv2.aggregate_open,
+        "correlated 1+1 across 2 origins must open aggregate"
+    );
+    assert!(router.reserve_read_lease(1).is_none());
+}
+
+#[test]
+fn wave3_poisoned_router_mutex_fails_open_for_breaker_gating() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::primary_only(url("https://primary.example"));
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+    let state = Arc::clone(&router.state);
+    let _ = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        panic!("intentional router mutex poison");
+    })
+    .join();
+
+    // Must never panic and must fail open across all breaker/lease queries (Section 5).
+    assert_eq!(router.blocked_classes_mask(), 0);
+    assert_eq!(
+        router.effective_aimd_limit(),
+        crate::decision::circuit_breaker::AIMD_MAX_LIMIT
+    );
+    let lease = router
+        .reserve_read_lease(1)
+        .expect("poisoned mutex must fail open");
+    assert!(router.lease_is_current(&lease));
+    let pv = router.pressure_view(1_700_000_000, 2, &crate::protocol::ACTIVITY_CLASS_NAMES);
+    assert!(!pv.aggregate_open);
+    assert_eq!(pv.background_in_flight, 2);
+}
+
+#[test]
+fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
+    let fence = Arc::new(RetryAdmissionFence::new());
+    let plan = OriginPlan::primary_only(url("https://primary.example"));
+    let router = OriginRouter::new(plan, Arc::clone(&fence));
+    let t0 = Instant::now();
+
+    // Open class 1 via 2 structured 503s.
+    for _ in 0..2 {
+        let lease = router.reserve_read_lease_at(t0, 1).expect("open class");
+        let (_ap, mut bl) = lease.into_parts();
+        bl.as_mut().unwrap().mark_sent();
+        let _ = router.settle_breaker_transport(
+            bl.as_mut(),
+            0,
+            crate::decision::circuit_breaker::ObservationKind::Structured503,
+            false,
+        );
+    }
+    assert!(router.reserve_read_lease_at(t0, 1).is_none());
+
+    // Advance past open window so class 1 becomes probe-eligible.
+    let t_probe = t0 + Duration::from_secs(60);
+    let lease = router
+        .reserve_read_lease_at(t_probe, 1)
+        .expect("class probe");
+    let (_ap, mut bl) = lease.into_parts();
+    bl.as_mut().unwrap().mark_sent();
+    let cs = router
+        .settle_breaker_transport(
+            bl.as_mut(),
+            0,
+            crate::decision::circuit_breaker::ObservationKind::Http2xxUnresolved,
+            false,
+        )
+        .expect("2xx returns ClassSettlement");
+
+    // While ClassSettlement is held, class 1 is still HalfOpen -> second reserve denied.
+    assert!(router.reserve_read_lease_at(t_probe, 1).is_none());
+
+    // Drop ClassSettlement WITHOUT calling mark_valid() (simulates malformed 200 body).
+    // Must release probe ownership (re-arming Open for 15s from drop) rather than closing or wedging HalfOpen!
+    drop(cs);
+    let t_dropped = Instant::now();
+    assert!(
+        router
+            .reserve_read_lease_at(t_dropped + Duration::from_secs(10), 1)
+            .is_none(),
+        "unvalidated 2xx drop must re-arm Open for 15s, not close class"
+    );
+    assert!(
+        router
+            .reserve_read_lease_at(t_dropped + Duration::from_secs(16), 1)
+            .is_some(),
+        "re-armed class probe must become eligible again after 15s without wedging HalfOpen"
+    );
+}

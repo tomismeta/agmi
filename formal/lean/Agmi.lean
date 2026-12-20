@@ -1,4 +1,5 @@
 import Agmi.AnswerLoop
+import Agmi.CircuitBreaker
 import Agmi.Fairness
 import Agmi.Lifecycle
 import Agmi.OriginRouting

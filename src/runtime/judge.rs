@@ -186,6 +186,10 @@ impl JudgeLane {
     pub(super) fn busy(&self) -> bool {
         self.read.is_some() || self.model.busy()
     }
+
+    pub(super) fn has_read(&self) -> bool {
+        self.read.is_some()
+    }
     pub(super) fn collect(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
         services.collect_reconciliation()?;
         services.collect_model(&mut self.model)?;
@@ -196,6 +200,10 @@ impl JudgeLane {
             return Ok(());
         };
         let read = self.read.take().expect("judge read completion");
+        let class_settlement = result
+            .as_ref()
+            .ok()
+            .and_then(|hosted| hosted.class_settlement.clone());
         let response = services.finish_read(&read.flight, result)?;
         let observation = services.observation(&read.flight)?;
         let active_target = read
@@ -274,6 +282,9 @@ impl JudgeLane {
                     }
                     return Ok(());
                 };
+                if let Some(settlement) = class_settlement {
+                    settlement.mark_valid();
+                }
                 let has_more = pagination.has_more;
                 let page_complete = pagination.end_of_inventory;
                 services.record_inventory_activity(
@@ -518,6 +529,9 @@ impl JudgeLane {
             JudgeReadKind::Hydration { id } => {
                 if let Some(response) = response {
                     if self.accept_assignment(services, &id, Some(&response))? {
+                        if let Some(settlement) = class_settlement {
+                            settlement.mark_valid();
+                        }
                         services.record_hydration_activity(&read.flight, &id, &response.body);
                     }
                 } else {

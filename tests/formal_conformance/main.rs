@@ -2,6 +2,7 @@
 mod decision;
 
 mod answer_loop;
+mod circuit_breaker;
 mod fairness;
 mod lifecycle;
 mod origin_routing;
@@ -115,6 +116,7 @@ struct BranchCoverage {
     rebind: rebind::Coverage,
     pacing: pacing::Coverage,
     read_demand: read_demand::Coverage,
+    circuit_breaker: circuit_breaker::Coverage,
 }
 
 impl BranchCoverage {
@@ -129,6 +131,7 @@ impl BranchCoverage {
         self.rebind.assert_complete();
         self.pacing.assert_complete();
         self.read_demand.assert_complete();
+        self.circuit_breaker.assert_complete();
     }
 
     fn total(&self) -> usize {
@@ -142,6 +145,7 @@ impl BranchCoverage {
             + self.rebind.total()
             + self.pacing.total()
             + self.read_demand.total()
+            + self.circuit_breaker.total()
     }
 }
 
@@ -161,6 +165,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     rebind::push_vectors(&mut sink, &mut rng, &mut cov.rebind);
     pacing::push_vectors(&mut sink, &mut rng, &mut cov.pacing);
     read_demand::push_vectors(&mut sink, &mut rng, &mut cov.read_demand);
+    circuit_breaker::push_vectors(&mut sink, &mut rng, &mut cov.circuit_breaker);
 
     cov.assert_complete();
     (sink.into_vec(), cov)
@@ -172,7 +177,11 @@ fn vector_manifest_covers_all_branches() {
     cov.assert_complete();
     assert_eq!(vectors.len(), cov.total());
     assert!(vectors.len() >= 25_000);
-    eprintln!("Verified {} formal conformance vectors.", vectors.len());
+    eprintln!(
+        "Verified {} formal conformance vectors ({} circuit breaker).",
+        vectors.len(),
+        cov.circuit_breaker.total()
+    );
 }
 
 #[test]

@@ -1237,10 +1237,22 @@ impl HostAccess {
             .try_for_each(|mut lane| lane.advance(&mut self.ctx))?;
         self.flush_staged_ordinary_challenge()?;
         self.ctx.reconciliation_pass = Default::default();
+        let aimd_limit = usize::from(self.ctx.protocol.effective_aimd_limit());
+        let foreground_needs_slot = self.ctx.identity.is_some()
+            || !self.ctx.physical_challenges.is_empty()
+            || self.ctx.effect.is_some()
+            || self.lanes.answer.has_read()
+            || self.lanes.mine.has_read()
+            || self.lanes.judge.has_read();
+        let recovery_cap = aimd_limit.saturating_sub(usize::from(foreground_needs_slot));
+        let mut active_recovery: usize = self.ctx.recovery.iter().map(|r| r.reads.len()).sum();
         let sample = self.ctx.planner.sample_clock();
         let mut remaining = [true; LaneId::COUNT];
         let mut result: Result<()> = Ok(());
         for _ in 0..LaneId::COUNT {
+            if active_recovery >= recovery_cap {
+                break;
+            }
             let mut offers = [None; LaneId::COUNT];
             for (idx, &active) in remaining.iter().enumerate() {
                 if active && self.ctx.recovery[idx].reads.len() < 2 {
@@ -1261,8 +1273,10 @@ impl HostAccess {
             let idx = choice.winner as usize;
             remaining[idx] = false;
             let lane = LaneId::ALL[idx];
-            match self.ctx.poll_reconciliation(lane) {
+            let budget = recovery_cap.saturating_sub(active_recovery);
+            match self.ctx.poll_reconciliation(lane, budget) {
                 Ok(claimed) => {
+                    active_recovery = active_recovery.saturating_add(claimed);
                     self.ctx.planner.commit_recovery_choice(
                         Some(choice.winner),
                         choice.reset_mask,

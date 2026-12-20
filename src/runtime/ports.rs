@@ -259,10 +259,14 @@ impl HostContext {
         self.recovery[index] = recovery;
         result
     }
-    pub(in crate::runtime) fn poll_reconciliation(&mut self, lane: LaneId) -> Result<usize> {
+    pub(in crate::runtime) fn poll_reconciliation(
+        &mut self,
+        lane: LaneId,
+        global_recovery_budget: usize,
+    ) -> Result<usize> {
         let index = lane_index(lane);
         let mut recovery = std::mem::take(&mut self.recovery[index]);
-        let result = recovery.plan(self, lane);
+        let result = recovery.plan(self, lane, global_recovery_budget);
         self.recovery[index] = recovery;
         result
     }

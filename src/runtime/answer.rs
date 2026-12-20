@@ -144,12 +144,19 @@ impl AnswerLane {
         else {
             return Ok(None);
         };
+        let class_settlement = result
+            .as_ref()
+            .ok()
+            .and_then(|hosted| hosted.class_settlement.clone());
         let Some(response) = services.finish_read(&flight, result)? else {
             return Ok(None);
         };
         let Some(challenge) = services.observe_challenge(&flight, &response)? else {
             return Ok(None);
         };
+        if let Some(settlement) = class_settlement {
+            settlement.mark_valid();
+        }
         // Targeted read evidence never grants or rebases ordinary cadence, but an
         // unanswered challenge may withdraw any active ordinary idle extension immediately.
         if !challenge.answered {

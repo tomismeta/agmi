@@ -72,12 +72,19 @@ impl MineLane {
         else {
             return Ok(None);
         };
+        let class_settlement = result
+            .as_ref()
+            .ok()
+            .and_then(|hosted| hosted.class_settlement.clone());
         let Some(response) = services.finish_read(&flight, result)? else {
             return Ok(None);
         };
         let Some(challenge) = services.observe_challenge(&flight, &response)? else {
             return Ok(None);
         };
+        if let Some(settlement) = class_settlement {
+            settlement.mark_valid();
+        }
         // Targeted read may withdraw active idle relaxation (never grant or rebase).
         services.withdraw_ordinary_idle_extension()?;
         let observation = services.observation(&flight)?;

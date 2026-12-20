@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 10 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 11 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",
@@ -189,6 +189,16 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.ReadDemand.dispatch_excludes_probe",
     "Agmi.ReadDemand.future_gate_defers",
     "Agmi.ReadDemand.fair_commit_mask",
+    # CircuitBreaker (9)
+    "Agmi.CircuitBreaker.ignored_event_preserves_generation",
+    "Agmi.CircuitBreaker.open_has_bounded_delay",
+    "Agmi.CircuitBreaker.probe_claim_unique",
+    "Agmi.CircuitBreaker.release_owner_only",
+    "Agmi.CircuitBreaker.class_loss_is_local",
+    "Agmi.CircuitBreaker.limit_bounds",
+    "Agmi.CircuitBreaker.filtered_budget_valid",
+    "Agmi.CircuitBreaker.effects_unfiltered",
+    "Agmi.CircuitBreaker.pairwise_filter_requires_overlap",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -266,13 +276,20 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::read_demand::kani_proofs::d_admission",
         "decision::read_demand::kani_proofs::d_join_probe",
         "decision::read_demand::kani_proofs::d_fair_commit",
+        # circuit_breaker (6)
+        "decision::circuit_breaker::kani_proofs::c_open",
+        "decision::circuit_breaker::kani_proofs::c_owner",
+        "decision::circuit_breaker::kani_proofs::c_isolation",
+        "decision::circuit_breaker::kani_proofs::c_window",
+        "decision::circuit_breaker::kani_proofs::c_budget",
+        "decision::circuit_breaker::kani_proofs::c_filter",
     }
 )
 
 # Exact number of Kani harnesses containing `kani::cover!` statements (all kernels except
 # `origin_routing` and `rebind`). Kani 0.68.0 `--output-format terse` emits one
 # `** X of Y cover properties satisfied` line per harness that declares cover properties.
-EXPECTED_KANI_COVER_SUMMARIES = 50
+EXPECTED_KANI_COVER_SUMMARIES = 56
 KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 
