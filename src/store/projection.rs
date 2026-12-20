@@ -688,7 +688,43 @@ impl RemoteWorkContext {
             }
             LaneId::Judge => self
                 .monotone_epoch
-                .is_some_and(|current| work.saturating_add(2) <= current),
+                .is_some_and(|current| work.checked_add(2).is_some_and(|min| min <= current)),
+        }
+    }
+
+    /// Positive historical proof for reversible open-receipt service (Section 7.1 item 4).
+    /// Requires trusted decay provenance, no positive current conflict, and either
+    /// established monotone epoch separation or fresh post-operation negative proof.
+    pub(super) fn historical_receipt_proven(
+        &self,
+        config: &Config,
+        strict_epoch: u64,
+        key: &str,
+        op_updated_at: i64,
+        at: i64,
+    ) -> bool {
+        if !self.decay_provenance || at < self.at {
+            return false;
+        }
+        if self.positively_current_at("confirmed", Some(strict_epoch), key, at) {
+            return false;
+        }
+        if self.monotone_historical_epoch(Some(strict_epoch)) {
+            return true;
+        }
+        if !self.decay_current_at(config, at) {
+            return false;
+        }
+        match self.kind {
+            LaneId::Answer | LaneId::Mine => {
+                self.historical(Some(strict_epoch), key, op_updated_at)
+            }
+            LaneId::Judge => {
+                judging_assignment_proven_absent(&self.assessment, key, at)
+                    && self.assessment["observed_at"]
+                        .as_i64()
+                        .is_some_and(|obs| obs > op_updated_at)
+            }
         }
     }
     pub(super) fn set_admission_open(&mut self, open: bool) {

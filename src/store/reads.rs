@@ -91,11 +91,314 @@ pub(crate) struct AdmittedChallenge {
     pub(crate) pre_failures: u32,
 }
 
-struct ReconciliationClaim {
+/// Runtime-only capacity bound for successful historical open-receipt witnesses (Section 7.1).
+pub(crate) const MAX_HISTORICAL_RECEIPT_WITNESSES: usize = 256;
+
+/// Exact per-authority composite identity for a verified open-receipt witness.
+/// Never persisted or exposed in public diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HistoricalReceiptWitnessKey {
+    pub(crate) operation_id: i64,
+    pub(crate) binding_revision: i64,
+    pub(crate) txid: String,
+    pub(crate) authority_epoch: u64,
+    pub(crate) control_generation: i64,
+    pub(crate) lane_revision: String,
+}
+
+/// Committed read-row timestamps captured strictly after `Receipt::Included` settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalReceiptTimestamps {
+    pub(crate) started_at: i64,
+    pub(crate) finished_at: i64,
+    pub(crate) last_http_success_at: i64,
+    pub(crate) last_success_at: i64,
+    pub(crate) now_at: i64,
+}
+
+/// Committed post-transition receipt read evidence read back from SQLite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommittedReceiptReadEvidence {
+    pub(crate) authority_epoch: u64,
+    pub(crate) control_generation: i64,
+    pub(crate) started_at: i64,
+    pub(crate) finished_at: i64,
+    pub(crate) last_http_success_at: i64,
+    pub(crate) last_success_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalReceiptWitness {
+    pub(crate) key: HistoricalReceiptWitnessKey,
+    pub(crate) lane: LaneId,
+    pub(crate) started_at: i64,
+    pub(crate) finished_at: i64,
+    pub(crate) last_http_success_at: i64,
+    pub(crate) last_success_at: i64,
+    pub(crate) request_sequence: u64,
+    pub(crate) repeats: u8,
+    pub(crate) verified_due_at: Option<i64>,
+}
+
+/// Bounded runtime-only ring of verified open-receipt witnesses per authority (Section 7.1).
+/// Deterministic oldest-completion then smallest-ID eviction; zero growth from failures.
+#[derive(Default, Debug)]
+pub(crate) struct HistoricalReceiptWitnessRing {
+    entries: std::collections::BTreeMap<i64, HistoricalReceiptWitness>,
+    /// Private in-flight carryover retained only for an exact subsequent automatic open receipt.
+    in_flight_prior: std::collections::BTreeMap<(i64, i64, u64), (HistoricalReceiptWitnessKey, u8)>,
+}
+
+impl HistoricalReceiptWitnessRing {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, operation_id: i64) -> Option<&HistoricalReceiptWitness> {
+        self.entries.get(&operation_id)
+    }
+
+    /// Clear all witnesses and in-flight priors (authority/credential/origin change or clock anomaly).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.in_flight_prior.clear();
+    }
+
+    /// Invalidate all witnesses belonging to `lane` (config/schedule/mode reload).
+    pub(crate) fn invalidate_lane(&mut self, lane: LaneId) {
+        let doomed: Vec<i64> = self
+            .entries
+            .iter()
+            .filter(|(_, w)| w.lane == lane)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in doomed {
+            self.entries.remove(&id);
+        }
+        self.in_flight_prior
+            .retain(|(op_id, _, _), _| self.entries.contains_key(op_id));
+    }
+
+    /// Remove any active witness and in-flight prior for `operation_id` (manual touch, promotion,
+    /// terminal transition, rebind, or invalidation).
+    pub(crate) fn invalidate_operation(&mut self, operation_id: i64) {
+        self.entries.remove(&operation_id);
+        self.in_flight_prior
+            .retain(|(op_id, _, _), _| *op_id != operation_id);
+    }
+
+    /// Called when a reconciliation read starts for `(operation_id, binding_revision, sequence)`.
+    /// Always removes any active witness immediately; for automatic flights retains prior `repeats`
+    /// privately only for that exact flight's subsequent open completion.
+    pub(crate) fn record_in_flight_start(
+        &mut self,
+        operation_id: i64,
+        binding_revision: i64,
+        request_sequence: u64,
+        automatic: bool,
+    ) {
+        let prev = self.entries.remove(&operation_id);
+        if !automatic {
+            self.in_flight_prior
+                .retain(|(op_id, _, _), _| *op_id != operation_id);
+            return;
+        }
+        if let Some(witness) = prev
+            && witness.key.binding_revision == binding_revision
+        {
+            if self.in_flight_prior.len() >= MAX_HISTORICAL_RECEIPT_WITNESSES
+                && let Some(oldest_key) = self.in_flight_prior.keys().next().cloned()
+            {
+                self.in_flight_prior.remove(&oldest_key);
+            }
+            self.in_flight_prior.insert(
+                (operation_id, binding_revision, request_sequence),
+                (witness.key, witness.repeats),
+            );
+        }
+    }
+
+    /// Called when an in-flight read finishes with anything other than a verified open receipt
+    /// (transport failure, cancel, unresolved, final, rejected, non-200, late/superseded, or job).
+    pub(crate) fn finish_non_open(
+        &mut self,
+        operation_id: i64,
+        binding_revision: i64,
+        request_sequence: u64,
+    ) {
+        self.entries.remove(&operation_id);
+        self.in_flight_prior
+            .remove(&(operation_id, binding_revision, request_sequence));
+    }
+
+    /// Record a newly committed `Receipt::Included` open-receipt witness after full transition and
+    /// timestamp verification (`0 <= started <= finished == http_success <= usable <= now`).
+    pub(crate) fn record_open_receipt(
+        &mut self,
+        lane: LaneId,
+        key: HistoricalReceiptWitnessKey,
+        ts: HistoricalReceiptTimestamps,
+        request_sequence: u64,
+    ) -> bool {
+        let valid_ts = ts.started_at >= 0
+            && ts.started_at <= ts.finished_at
+            && ts.finished_at == ts.last_http_success_at
+            && ts.last_http_success_at <= ts.last_success_at
+            && ts.last_success_at <= ts.now_at;
+        let prior = self.in_flight_prior.remove(&(
+            key.operation_id,
+            key.binding_revision,
+            request_sequence,
+        ));
+        if !valid_ts {
+            self.invalidate_operation(key.operation_id);
+            return false;
+        }
+        let repeats = match prior {
+            Some((prior_key, prior_repeats)) if prior_key == key => {
+                prior_repeats.saturating_add(1).max(1)
+            }
+            _ => 1,
+        };
+        let op_id = key.operation_id;
+        self.entries.remove(&op_id);
+        if self.entries.len() >= MAX_HISTORICAL_RECEIPT_WITNESSES
+            && let Some((&evict_id, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, w)| (w.finished_at, w.key.operation_id))
+        {
+            self.entries.remove(&evict_id);
+        }
+        self.entries.insert(
+            op_id,
+            HistoricalReceiptWitness {
+                key,
+                lane,
+                started_at: ts.started_at,
+                finished_at: ts.finished_at,
+                last_http_success_at: ts.last_http_success_at,
+                last_success_at: ts.last_success_at,
+                request_sequence,
+                repeats,
+                verified_due_at: None,
+            },
+        );
+        true
+    }
+
+    /// Cache the verified elective due deadline computed from a full selection/claim proof.
+    pub(crate) fn set_verified_due_at(&mut self, operation_id: i64, due_at: Option<i64>) {
+        if let Some(w) = self.entries.get_mut(&operation_id) {
+            w.verified_due_at = due_at;
+        }
+    }
+
+    /// Bounded lane-level summary (`historical_count`, `earliest_historical_recheck_at`)
+    /// derived strictly from active witnesses with verified future elective deadlines (Section 7.2/8).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn lane_summary(&self, lane: LaneId, now_s: i64) -> (u32, Option<i64>) {
+        let mut count = 0u32;
+        let mut earliest: Option<i64> = None;
+        for w in self.entries.values() {
+            if w.lane == lane
+                && let Some(due) = w.verified_due_at
+                && due > now_s
+            {
+                count = count.saturating_add(1);
+                earliest = Some(earliest.map_or(due, |prev| prev.min(due)));
+            }
+        }
+        (count, earliest)
+    }
+
+    /// Fast pre-check before Exit #1: whether `fact` is a confirmed receipt with a live witness.
+    fn candidate_for_fact(&self, fact: &inspection::PageFact) -> Option<&HistoricalReceiptWitness> {
+        if fact.state != "confirmed" {
+            return None;
+        }
+        let txid = fact.txid.as_deref()?;
+        let w = self.entries.get(&fact.id)?;
+        (w.key.binding_revision == fact.binding_revision && w.key.txid == txid).then_some(w)
+    }
+
+    /// Full strict witness + committed read-row validation (Section 7.1 item 1).
+    fn validate_for_fact(
+        &self,
+        fact: &inspection::PageFact,
+        snapshot: &inspection::SnapshotFacts,
+        stamp: &AdmissionStampSnapshot,
+        at: i64,
+    ) -> Option<&HistoricalReceiptWitness> {
+        let w = self.candidate_for_fact(fact)?;
+        fact.settlement_epoch?;
+        if snapshot.authority_epoch != Some(stamp.authority_epoch) {
+            return None;
+        }
+        if w.key.authority_epoch != stamp.authority_epoch
+            || w.key.control_generation != stamp.account_generation
+            || w.key.lane_revision != stamp.lane_config_revision
+        {
+            return None;
+        }
+        let read = fact.read?;
+        if read.in_flight || read.status != Some(200) || read.failures != 0 {
+            return None;
+        }
+        let p = fact.provenance.as_ref()?;
+        if p.binding_revision != fact.binding_revision
+            || p.active_request_sequence.is_some()
+            || p.observer_authority_epoch != Some(stamp.authority_epoch)
+        {
+            return None;
+        }
+        if read.started_at != Some(w.started_at)
+            || read.finished_at != Some(w.finished_at)
+            || read.last_http_success_at != Some(w.last_http_success_at)
+            || read.usable_at != Some(w.last_success_at)
+        {
+            return None;
+        }
+        if w.started_at < 0
+            || w.started_at > w.finished_at
+            || w.finished_at != w.last_http_success_at
+            || w.last_http_success_at > w.last_success_at
+            || w.last_success_at > at
+        {
+            return None;
+        }
+        Some(w)
+    }
+}
+
+/// Optional selection metadata returned alongside candidate IDs so the runtime can update
+/// lane historical summaries and immediately drop witnesses + ephemeral hints on promotion.
+#[derive(Default, Debug)]
+pub(crate) struct ReconciliationSelectionMeta {
+    pub(crate) promoted_ops: Vec<i64>,
+    pub(crate) delayed_historical: Vec<(i64, i64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DelayedEval {
+    Ordinary,
+    /// Delayed by Job missing-binding decay (`None`) or historical open-receipt elective tier (`Some(due_at)`).
+    Delayed(Option<i64>),
+    /// A runtime open-receipt witness existed for this op, failed validation/proof, and promoted to ordinary service.
+    Promoted(i64),
+}
+
+struct ReconciliationClaim<'a> {
     at: i64,
     service: Option<ReconciliationService>,
     flight: Option<(u64, u64)>,
     allow_closed_settlement: bool,
+    /// Explicit continuous-controller automatic flag (N-L1): `false` for manual and `once`,
+    /// `true` ONLY for continuous automatic `reconciliation_read_claimed`. Never inferred from `service`.
+    automatic: bool,
+    witnesses: Option<&'a HistoricalReceiptWitnessRing>,
 }
 
 #[derive(Default)]
@@ -112,6 +415,8 @@ struct DelayedFactContext<'a> {
     fact: &'a inspection::PageFact,
     snapshot: &'a inspection::SnapshotFacts,
     at: i64,
+    automatic: bool,
+    witnesses: Option<&'a HistoricalReceiptWitnessRing>,
 }
 
 #[derive(Default)]
@@ -1336,13 +1641,117 @@ impl Store {
         Ok(Self::request_floor_in(&self.db, config, endpoint, resource)?.0)
     }
 
+    /// Read committed post-transition receipt read evidence for a verified `Receipt::Included` row
+    /// strictly after `complete_reconciliation` commits (Section 7.1).
+    pub(crate) fn committed_receipt_read_evidence(
+        &self,
+        operation_id: i64,
+        binding_revision: i64,
+        expected_txid: &str,
+        expected_authority_epoch: u64,
+    ) -> Result<Option<CommittedReceiptReadEvidence>> {
+        let Some(row) = self
+            .db
+            .query_row(
+                "SELECT a.authority_epoch, c.generation, o.state, o.binding_revision, o.txid,
+                        r.started_at, r.finished_at, r.last_http_success_at, r.last_success_at,
+                        r.status, r.failures, r.in_flight
+                 FROM runtime_authority a, control c, operations o, read_state r
+                 WHERE a.singleton=1 AND c.singleton=1
+                   AND o.id=?1 AND r.operation_id=o.id
+                   AND r.binding_revision=o.binding_revision AND r.purpose='receipt' AND r.retired=0",
+                [operation_id],
+                |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<u16>>(9)?,
+                        r.get::<_, u32>(10)?,
+                        r.get::<_, bool>(11)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let (
+            authority_epoch,
+            control_generation,
+            state,
+            live_revision,
+            live_txid,
+            started_at,
+            finished_at,
+            last_http_success_at,
+            last_success_at,
+            status,
+            failures,
+            in_flight,
+        ) = row;
+        if authority_epoch != expected_authority_epoch
+            || state != "confirmed"
+            || live_revision != binding_revision
+            || live_txid.as_deref() != Some(expected_txid)
+            || status != Some(200)
+            || failures != 0
+            || in_flight
+        {
+            return Ok(None);
+        }
+        let Some(p) = self.reconciliation_provenance(operation_id, binding_revision)? else {
+            return Ok(None);
+        };
+        if p.active_request_sequence.is_some()
+            || p.observer_authority_epoch != Some(expected_authority_epoch)
+        {
+            return Ok(None);
+        }
+        let (
+            Some(started_at),
+            Some(finished_at),
+            Some(last_http_success_at),
+            Some(last_success_at),
+        ) = (
+            started_at,
+            finished_at,
+            last_http_success_at,
+            last_success_at,
+        )
+        else {
+            return Ok(None);
+        };
+        if started_at < 0
+            || started_at > finished_at
+            || finished_at != last_http_success_at
+            || last_http_success_at > last_success_at
+        {
+            return Ok(None);
+        }
+        Ok(Some(CommittedReceiptReadEvidence {
+            authority_epoch,
+            control_generation,
+            started_at,
+            finished_at,
+            last_http_success_at,
+            last_success_at,
+        }))
+    }
+
     pub(crate) fn reconciliation_batch(
         &self,
         config: &Config,
         lane: LaneId,
         pass: &mut ReconciliationPass,
     ) -> Result<Vec<Operation>> {
-        self.reconciliation_selection_filtered_in(config, lane, now(), pass, 0, None)?
+        self.reconciliation_selection_filtered_in(config, lane, now(), pass, 0, None, None, None)?
             .into_iter()
             .map(|(id, _)| {
                 self.operation(id)?
@@ -1351,16 +1760,18 @@ impl Store {
             .collect()
     }
 
-    /// Reconciliation selection with pre-selection pressure gate (H1) and partial-class
-    /// ephemeral traversal (H3). `blocked_classes_mask` uses bit `1 << class` (`4=job`,
-    /// `5=receipt`, bit `7=aggregate`).
-    pub(crate) fn reconciliation_plan_filtered(
+    /// Reconciliation selection with pre-selection pressure gate (H1), partial-class
+    /// ephemeral traversal (H3), and reversible historical open-receipt witness tier (C5).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconciliation_plan_filtered_with_history(
         &self,
         config: &Config,
         lane: LaneId,
         pass: &mut ReconciliationPass,
         blocked_classes_mask: u8,
         ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
+        witnesses: Option<&HistoricalReceiptWitnessRing>,
+        meta: Option<&mut ReconciliationSelectionMeta>,
     ) -> Result<Vec<(Operation, ReconciliationService)>> {
         self.reconciliation_selection_filtered_in(
             config,
@@ -1369,6 +1780,8 @@ impl Store {
             pass,
             blocked_classes_mask,
             ephemeral,
+            witnesses,
+            meta,
         )?
         .into_iter()
         .map(|(id, service)| {
@@ -1379,6 +1792,26 @@ impl Store {
             ))
         })
         .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconciliation_plan_filtered(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        pass: &mut ReconciliationPass,
+        blocked_classes_mask: u8,
+        ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
+    ) -> Result<Vec<(Operation, ReconciliationService)>> {
+        self.reconciliation_plan_filtered_with_history(
+            config,
+            lane,
+            pass,
+            blocked_classes_mask,
+            ephemeral,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -1470,6 +1903,7 @@ impl Store {
         )?)
     }
 
+    #[cfg(test)]
     fn reconciliation_delayed(
         &self,
         config: &Config,
@@ -1478,8 +1912,25 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.reconciliation_delayed_eval(config, lane, id, at, true, None, pass)?,
+            DelayedEval::Delayed(_)
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconciliation_delayed_eval(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        id: i64,
+        at: i64,
+        automatic: bool,
+        witnesses: Option<&HistoricalReceiptWitnessRing>,
+        pass: &mut ReconciliationPass,
+    ) -> Result<DelayedEval> {
         let Some(fact) = self.load_page_fact_by_id(id)? else {
-            return Ok(false);
+            return Ok(DelayedEval::Ordinary);
         };
         let snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
         self.reconciliation_delayed_fact_in(
@@ -1489,9 +1940,48 @@ impl Store {
                 fact: &fact,
                 snapshot: &snapshot,
                 at,
+                automatic,
+                witnesses,
             },
             pass,
             None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_historical_receipt_deadline(
+        config: &Config,
+        fact: &inspection::PageFact,
+        snapshot: &inspection::SnapshotFacts,
+        stamp: &AdmissionStampSnapshot,
+        context: &projection::RemoteWorkContext,
+        witnesses: &HistoricalReceiptWitnessRing,
+        automatic: bool,
+        at: i64,
+    ) -> Option<i64> {
+        let witness = witnesses.validate_for_fact(fact, snapshot, stamp, at)?;
+        let strict_epoch = fact.settlement_epoch?;
+        let settlement_open = !snapshot.eval_settlement_closed(fact);
+        let nonblocking =
+            context.nonblocking(&fact.state, Some(strict_epoch), &fact.key) == Some(true);
+        let capacity = context.decay_admission_open();
+        let trusted = context.has_decay_provenance() && at >= context.context_at();
+        let historical =
+            context.historical_receipt_proven(config, strict_epoch, &fact.key, fact.updated_at, at);
+        crate::decision::read_demand::history_elective_deadline(
+            crate::decision::read_demand::HistoryInput {
+                observed_open: true,
+                settlement_open,
+                historical,
+                nonblocking,
+                capacity,
+                trusted,
+                binding_current: true,
+                automatic,
+                last_success_s: witness.last_success_at,
+                now_s: at,
+                repeats: witness.repeats,
+            },
         )
     }
 
@@ -1500,32 +1990,48 @@ impl Store {
         ctx: DelayedFactContext<'_>,
         pass: &mut ReconciliationPass,
         mut tx_state: Option<&mut SelectionDecayTxState>,
-    ) -> Result<bool> {
+    ) -> Result<DelayedEval> {
         let DelayedFactContext {
             config,
             lane,
             fact,
             snapshot,
             at,
+            automatic,
+            witnesses,
         } = ctx;
+        // Check if this row is a candidate for reversible historical open-receipt service (C5).
+        // Both `Decay::Ordinary` fast returns (Exit #1 and Exit #2 below) MUST be bypassed for
+        // candidate witnessed receipts so real authority, freshness, admission, and capacity
+        // facts are acquired before calling `history_elective_deadline` (H3, M7).
+        let has_receipt_witness =
+            automatic && witnesses.is_some_and(|ring| ring.candidate_for_fact(fact).is_some());
+        let fallback = if has_receipt_witness {
+            DelayedEval::Promoted(fact.id)
+        } else {
+            DelayedEval::Ordinary
+        };
         if pass.invalidated {
-            return Ok(false);
+            return Ok(fallback);
         }
-        match snapshot.eval_decay_prefilter(fact)? {
-            Decay::Ordinary => return Ok(false),
-            Decay::Paced(_, due_at) if due_at <= at => return Ok(false),
-            Decay::Paced(..) | Decay::Retired => {}
+        let job_prefilter_delayed = match snapshot.eval_decay_prefilter(fact)? {
+            Decay::Ordinary => false,
+            Decay::Paced(_, due_at) if due_at <= at => false,
+            Decay::Paced(..) | Decay::Retired => true,
+        };
+        if !job_prefilter_delayed && !has_receipt_witness {
+            return Ok(DelayedEval::Ordinary);
         }
         let index = inspection::lane_index(lane);
         let already_verified = tx_state.as_ref().is_some_and(|tx| tx.stamps_verified);
         if !already_verified {
             self.recheck_reconciliation_database(pass)?;
             if pass.invalidated {
-                return Ok(false);
+                return Ok(fallback);
             }
             let Some(config_revision) = config.lane_revision(lane).ok() else {
                 pass.invalidated = true;
-                return Ok(false);
+                return Ok(fallback);
             };
             let stamp: Option<AdmissionStampSnapshot> = self
                 .db
@@ -1545,7 +2051,7 @@ impl Store {
                 .optional()?;
             let Some(stamp) = stamp else {
                 pass.invalidated = true;
-                return Ok(false);
+                return Ok(fallback);
             };
             let work_revision = self.work_revision()?;
             let policy = (
@@ -1559,7 +2065,7 @@ impl Store {
                 || pass.policy.is_some_and(|captured| captured != policy)
             {
                 pass.invalidated = true;
-                return Ok(false);
+                return Ok(fallback);
             }
             pass.work_revision = Some(work_revision);
             pass.policy = Some(policy);
@@ -1567,13 +2073,13 @@ impl Store {
             if let Some(cached) = &pass.lanes[index] {
                 if cached.stamp != stamp || cached.source != source {
                     pass.invalidated = true;
-                    return Ok(false);
+                    return Ok(fallback);
                 }
             } else {
                 let context = self.remote_observation_context(config, lane, at, true)?;
                 if !context.has_decay_provenance() || at < context.context_at() {
                     pass.invalidated = true;
-                    return Ok(false);
+                    return Ok(fallback);
                 }
                 pass.lanes[index] = Some(ReconciliationLane {
                     stamp,
@@ -1589,14 +2095,18 @@ impl Store {
         let cached = pass.lanes[index].as_mut().expect("initialized lane");
         if !cached.context.has_decay_provenance() || at < cached.context.context_at() {
             pass.invalidated = true;
-            return Ok(false);
+            return Ok(fallback);
         }
         let admission_evaluated = tx_state.as_ref().is_some_and(|tx| tx.admission_evaluated);
         if !admission_evaluated {
             cached.context.set_admission_open(true);
             cached.context.set_strict_release_blocked(false);
-            if snapshot.eval_decay(fact, Some((config, &cached.context)))? == Decay::Ordinary {
-                return Ok(false);
+            // Exit #2: bypassed when `has_receipt_witness` is true so real totals, admission,
+            // and strict-release flags are computed before evaluating `history_elective_deadline`.
+            if !has_receipt_witness
+                && snapshot.eval_decay(fact, Some((config, &cached.context)))? == Decay::Ordinary
+            {
+                return Ok(DelayedEval::Ordinary);
             }
             if cached.totals.is_none() {
                 let policy = config.participation(lane);
@@ -1628,7 +2138,28 @@ impl Store {
                 tx.admission_evaluated = true;
             }
         }
-        Ok(snapshot.eval_decay(fact, Some((config, &cached.context)))? != Decay::Ordinary)
+        if snapshot.eval_decay(fact, Some((config, &cached.context)))? != Decay::Ordinary {
+            return Ok(DelayedEval::Delayed(None));
+        }
+        if has_receipt_witness && let Some(ring) = witnesses {
+            return match Self::eval_historical_receipt_deadline(
+                config,
+                fact,
+                snapshot,
+                &cached.stamp,
+                &cached.context,
+                ring,
+                automatic,
+                at,
+            ) {
+                Some(due_at) if due_at > at => Ok(DelayedEval::Delayed(Some(due_at))),
+                // Valid witness whose elective tier has elapsed -> due for automatic recheck.
+                Some(_) => Ok(DelayedEval::Ordinary),
+                // Witness lost proof or failed validation -> promote back to ordinary service.
+                None => Ok(DelayedEval::Promoted(fact.id)),
+            };
+        }
+        Ok(DelayedEval::Ordinary)
     }
 
     #[cfg(test)]
@@ -1649,9 +2180,10 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
     ) -> Result<Vec<(i64, ReconciliationService)>> {
-        self.reconciliation_selection_filtered_in(config, lane, at, pass, 0, None)
+        self.reconciliation_selection_filtered_in(config, lane, at, pass, 0, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconciliation_selection_filtered_in(
         &self,
         config: &Config,
@@ -1660,6 +2192,8 @@ impl Store {
         pass: &mut ReconciliationPass,
         blocked_classes_mask: u8,
         mut ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
+        witnesses: Option<&HistoricalReceiptWitnessRing>,
+        mut meta: Option<&mut ReconciliationSelectionMeta>,
     ) -> Result<Vec<(i64, ReconciliationService)>> {
         const AGGREGATE_BLOCKED_BIT: u8 = 1 << 7;
         let blocked_job =
@@ -1749,21 +2283,44 @@ impl Store {
                         }
                     }
                     let fact = inspection::PageFact::from_row_with_id(id, row, 3)?;
-                    if !snapshot.eval_settlement_closed(&fact)
-                        && !self.reconciliation_delayed_fact_in(
+                    if !snapshot.eval_settlement_closed(&fact) {
+                        match self.reconciliation_delayed_fact_in(
                             DelayedFactContext {
                                 config,
                                 lane,
                                 fact: &fact,
                                 snapshot: &snapshot,
                                 at,
+                                automatic: true,
+                                witnesses,
                             },
                             pass,
                             Some(&mut tx_state),
-                        )?
-                    {
-                        candidate = Some(id);
-                        break;
+                        )? {
+                            DelayedEval::Delayed(due_opt) => {
+                                if let (Some(due_at), Some(m)) = (due_opt, meta.as_deref_mut())
+                                    && !m
+                                        .delayed_historical
+                                        .iter()
+                                        .any(|(existing, _)| *existing == id)
+                                {
+                                    m.delayed_historical.push((id, due_at));
+                                }
+                            }
+                            DelayedEval::Promoted(op_id) => {
+                                if let Some(m) = meta.as_deref_mut()
+                                    && !m.promoted_ops.contains(&op_id)
+                                {
+                                    m.promoted_ops.push(op_id);
+                                }
+                                candidate = Some(id);
+                                break;
+                            }
+                            DelayedEval::Ordinary => {
+                                candidate = Some(id);
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok((candidate, last))
@@ -1949,8 +2506,11 @@ impl Store {
                 service: None,
                 flight: Some(flight),
                 allow_closed_settlement: true,
+                automatic: false,
+                witnesses: None,
             },
             &mut ReconciliationPass::default(),
+            None,
         )
     }
 
@@ -1998,19 +2558,25 @@ impl Store {
                 service: None,
                 flight: Some((authority_epoch, request_sequence)),
                 allow_closed_settlement: false,
+                automatic: false,
+                witnesses: None,
             },
             pass,
+            None,
         )
     }
 
-    pub(crate) fn reconciliation_read_claimed(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconciliation_read_claimed_with_history(
         &self,
         config: &Config,
         lane: LaneId,
         key: &ReadKey,
         service: ReconciliationService,
         (authority_epoch, request_sequence): (u64, u64),
+        witnesses: Option<&HistoricalReceiptWitnessRing>,
         pass: &mut ReconciliationPass,
+        promoted: Option<&mut bool>,
     ) -> Result<bool> {
         self.reconciliation_claim_with_pass(
             config,
@@ -2021,8 +2587,11 @@ impl Store {
                 service: Some(service),
                 flight: Some((authority_epoch, request_sequence)),
                 allow_closed_settlement: false,
+                automatic: true,
+                witnesses,
             },
             pass,
+            promoted,
         )
     }
 
@@ -2068,8 +2637,11 @@ impl Store {
                 service,
                 flight,
                 allow_closed_settlement: false,
+                automatic: service.is_some(),
+                witnesses: None,
             },
             &mut ReconciliationPass::default(),
+            None,
         )
     }
 
@@ -2078,14 +2650,17 @@ impl Store {
         config: &Config,
         lane: LaneId,
         key: &ReadKey,
-        claim: ReconciliationClaim,
+        claim: ReconciliationClaim<'_>,
         pass: &mut ReconciliationPass,
+        promoted: Option<&mut bool>,
     ) -> Result<bool> {
         let ReconciliationClaim {
             at,
             service,
             flight,
             allow_closed_settlement,
+            automatic,
+            witnesses,
         } = claim;
         self.continuity()?;
         let ReadKey::Operation { operation_id, .. } = key else {
@@ -2180,8 +2755,22 @@ impl Store {
                 return Ok(false);
             }
         }
-        if self.reconciliation_delayed(config, lane, *operation_id, at, pass)? {
-            return Ok(false);
+        match self.reconciliation_delayed_eval(
+            config,
+            lane,
+            *operation_id,
+            at,
+            automatic,
+            witnesses,
+            pass,
+        )? {
+            DelayedEval::Delayed(_) => return Ok(false),
+            DelayedEval::Promoted(_) => {
+                if let Some(flag) = promoted {
+                    *flag = true;
+                }
+            }
+            DelayedEval::Ordinary => {}
         }
         let before_writes = self.db.total_changes();
         if !self.start_read_in(key, at)? {

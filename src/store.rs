@@ -69,9 +69,13 @@ pub(crate) use projection::{JudgeInventory, judge_inventory};
 mod reads;
 mod schema;
 pub(crate) mod state;
+#[cfg(test)]
+pub(crate) use reads::MAX_HISTORICAL_RECEIPT_WITNESSES;
 pub(crate) use reads::{
-    ChallengeBatchCandidate, DiscoverySource, LaneObservation, LaneObservationStamp, ReadKey,
-    ReconciliationPass, ReconciliationReadCompletion, ReconciliationService,
+    ChallengeBatchCandidate, DiscoverySource, HistoricalReceiptTimestamps,
+    HistoricalReceiptWitnessKey, HistoricalReceiptWitnessRing, LaneObservation,
+    LaneObservationStamp, ReadKey, ReconciliationPass, ReconciliationReadCompletion,
+    ReconciliationSelectionMeta, ReconciliationService,
 };
 
 use schema::initialize_schema;

@@ -294,6 +294,7 @@ pub async fn recovery_resolve(
                 &response,
                 flight.activity_kind,
                 flight.activity_generation,
+                None,
             )?;
             if usable && let Some(settlement) = class_settlement {
                 settlement.mark_valid();
@@ -910,6 +911,7 @@ pub(super) struct HostContext {
     traffic: Arc<crate::net::traffic::TrafficCounter>,
     traffic_digests: TrafficDigestTracker,
     planner: crate::runtime::read_planner::ReadPlanner,
+    pub(in crate::runtime) historical_receipts: crate::store::HistoricalReceiptWitnessRing,
     last_admission_observations: [Option<(AdmissionObservationKey, Instant)>; LaneId::COUNT],
     fresh_pace: [Option<(i64, FreshTarget, Instant)>; LaneId::COUNT],
     last_wait: [Option<(i64, &'static str)>; LaneId::COUNT],
@@ -949,6 +951,7 @@ impl HostContext {
         self.traffic.reset(now());
         self.traffic_digests.clear();
         self.planner.reset_for_generation();
+        self.historical_receipts.clear();
         self.last_discovery_failure = [None; LaneId::COUNT];
         self.last_activity_telemetry_revision = None;
     }

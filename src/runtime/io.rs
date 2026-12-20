@@ -173,8 +173,14 @@ impl Recovery {
                 .ok()
                 .and_then(|hosted| hosted.class_settlement.clone());
             let response = runtime.finish_read(&read.flight, result)?;
+            let flight_stamp = (read.flight.authority_epoch, read.flight.sequence);
             // Safety floors are retained even when finish_read discards an obsolete response.
             if !runtime.store.read_current(&read.flight.key)? {
+                runtime.historical_receipts.finish_non_open(
+                    read.op.id,
+                    read.op.binding_revision,
+                    read.flight.sequence,
+                );
                 continue;
             }
             if let Some(response) = response {
@@ -184,10 +190,17 @@ impl Recovery {
                     &response,
                     read.flight.activity_kind,
                     read.flight.activity_generation,
+                    Some(flight_stamp),
                 )?;
                 if usable && let Some(settlement) = class_settlement {
                     settlement.mark_valid();
                 }
+            } else {
+                runtime.historical_receipts.finish_non_open(
+                    read.op.id,
+                    read.op.binding_revision,
+                    read.flight.sequence,
+                );
             }
         }
         Ok(())
@@ -221,18 +234,38 @@ impl Recovery {
             let blocked_mask = runtime.protocol.blocked_classes_mask();
             let pressure_gen = runtime.protocol.pressure_generation();
             let group = crate::runtime::read_adapter::lane_group(kind);
-            let eph = runtime
-                .planner
-                .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
-            runtime
-                .store
-                .reconciliation_plan_filtered(
+            let mut sel_meta = crate::store::ReconciliationSelectionMeta::default();
+            let planned = {
+                let eph =
+                    runtime
+                        .planner
+                        .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
+                runtime.store.reconciliation_plan_filtered_with_history(
                     &runtime.config,
                     kind,
                     &mut runtime.reconciliation_pass,
                     blocked_mask,
                     Some(eph),
+                    Some(&runtime.historical_receipts),
+                    Some(&mut sel_meta),
                 )?
+            };
+            for (op_id, due_at) in sel_meta.delayed_historical {
+                runtime
+                    .historical_receipts
+                    .set_verified_due_at(op_id, Some(due_at));
+            }
+            if !sel_meta.promoted_ops.is_empty() {
+                for op_id in sel_meta.promoted_ops {
+                    runtime.historical_receipts.invalidate_operation(op_id);
+                }
+                runtime
+                    .planner
+                    .ephemeral_traversal_mut(group, blocked_mask, pressure_gen)
+                    .reset();
+                runtime.wake.notify_one();
+            }
+            planned
                 .into_iter()
                 .map(|(op, service)| (op, Some(service)))
                 .collect()
@@ -330,16 +363,37 @@ impl Recovery {
                 };
                 let meta = runtime.meta(Some(kind), Some(&key), None, None)?;
                 let sequence = runtime.sequence;
-                if !runtime.store.reconciliation_read_claimed(
+                let mut witness_promoted = false;
+                if !runtime.store.reconciliation_read_claimed_with_history(
                     &runtime.config,
                     kind,
                     &key,
                     service,
                     (runtime.authority_epoch, sequence),
+                    Some(&runtime.historical_receipts),
                     &mut runtime.reconciliation_pass,
+                    Some(&mut witness_promoted),
                 )? {
                     drop(lease);
                     continue;
+                }
+                if witness_promoted {
+                    runtime.historical_receipts.invalidate_operation(op.id);
+                    let blocked_mask = runtime.protocol.blocked_classes_mask();
+                    let pressure_gen = runtime.protocol.pressure_generation();
+                    let group = crate::runtime::read_adapter::lane_group(kind);
+                    runtime
+                        .planner
+                        .ephemeral_traversal_mut(group, blocked_mask, pressure_gen)
+                        .reset();
+                    runtime.wake.notify_one();
+                } else {
+                    runtime.historical_receipts.record_in_flight_start(
+                        op.id,
+                        op.binding_revision,
+                        sequence,
+                        true,
+                    );
                 }
                 // Advance ephemeral partial-class cursor past a claimed fair/missing op.
                 let blocked_mask = runtime.protocol.blocked_classes_mask();
@@ -403,6 +457,11 @@ impl Recovery {
             first_error = Some(error);
         }
         for read in self.reads.drain(..) {
+            runtime.historical_receipts.finish_non_open(
+                read.op.id,
+                read.op.binding_revision,
+                read.flight.sequence,
+            );
             if let Err(error) = runtime.cancel_read_flight(&read.flight)
                 && first_error.is_none()
             {
@@ -523,6 +582,10 @@ impl HostContext {
         if !started {
             drop(lease);
             return Ok(None);
+        }
+        if let ReadKey::Operation { operation_id, .. } = &key {
+            // Manual recovery and `once` batch touches clear any runtime elective witness.
+            self.historical_receipts.invalidate_operation(*operation_id);
         }
         self.launch_reserved_read(
             kind,
@@ -1503,8 +1566,14 @@ impl HostContext {
             crate::protocol::ActivityKind::JobCurrent
         };
         let generation = self.traffic_generation();
-        let _ =
-            self.recovery_response_with_activity(op, key, response, activity_kind, generation)?;
+        let _ = self.recovery_response_with_activity(
+            op,
+            key,
+            response,
+            activity_kind,
+            generation,
+            None,
+        )?;
         Ok(())
     }
 
@@ -1515,6 +1584,7 @@ impl HostContext {
         response: &Response,
         activity_kind: crate::protocol::ActivityKind,
         activity_generation: u64,
+        flight_stamp: Option<(u64, u64)>,
     ) -> Result<bool> {
         if !self.store.read_current(key)? {
             return Ok(false);
@@ -1591,6 +1661,56 @@ impl HostContext {
             };
             let binding = self.store.operation_binding(op)?;
             self.store.complete_reconciliation(&binding, op, event)?;
+            // Populate runtime open-receipt witness ONLY after current stamped automatic receipt
+            // settlement and successful application of `Receipt::Included` to `confirmed` (Section 7.1).
+            let automatic_controller = self.controller && self.once.is_none();
+            let mut recorded_open_witness = false;
+            if automatic_controller
+                && evidence == Receipt::Included
+                && result_facts.usable
+                && response.status == 200
+                && let Some((flight_epoch, flight_seq)) = flight_stamp
+                && flight_epoch == self.authority_epoch
+                && let Ok(lane_revision) = self.config.lane_revision(op.kind)
+                && let Some(ev) = self.store.committed_receipt_read_evidence(
+                    op.id,
+                    prev_binding_revision,
+                    txid,
+                    self.authority_epoch,
+                )?
+            {
+                let witness_key = crate::store::HistoricalReceiptWitnessKey {
+                    operation_id: op.id,
+                    binding_revision: prev_binding_revision,
+                    txid: txid.to_owned(),
+                    authority_epoch: ev.authority_epoch,
+                    control_generation: ev.control_generation,
+                    lane_revision,
+                };
+                recorded_open_witness = self.historical_receipts.record_open_receipt(
+                    op.kind,
+                    witness_key,
+                    crate::store::HistoricalReceiptTimestamps {
+                        started_at: ev.started_at,
+                        finished_at: ev.finished_at,
+                        last_http_success_at: ev.last_http_success_at,
+                        last_success_at: ev.last_success_at,
+                        now_at: now(),
+                    },
+                    flight_seq,
+                );
+            }
+            if !recorded_open_witness {
+                if let Some((_, flight_seq)) = flight_stamp {
+                    self.historical_receipts.finish_non_open(
+                        op.id,
+                        prev_binding_revision,
+                        flight_seq,
+                    );
+                } else {
+                    self.historical_receipts.invalidate_operation(op.id);
+                }
+            }
             if result_facts.usable {
                 semantically_usable = true;
                 let state_changed =
@@ -1605,6 +1725,12 @@ impl HostContext {
                 );
             }
         } else if op.job_id.is_some() {
+            if let Some((_, flight_seq)) = flight_stamp {
+                self.historical_receipts
+                    .finish_non_open(op.id, prev_binding_revision, flight_seq);
+            } else {
+                self.historical_receipts.invalidate_operation(op.id);
+            }
             let disputed = self.store.job_expiry_conflict(op)?;
             let (result_facts, outcome) = crate::protocol::classify_wallet(
                 op.kind,
@@ -2293,5 +2419,140 @@ mod recovery_tests {
         assert!(job_floor >= before + 600);
         assert!(answer_floor >= before + 600);
         assert_eq!(job_floor, answer_floor);
+    }
+
+    #[tokio::test]
+    async fn wave5_runtime_repeated_confirmed_open_receipt_records_witness_and_keeps_updated_at() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.participation.mode =
+            crate::config::ParticipationMode::ParticipationFirst;
+        config
+            .capabilities
+            .answer
+            .participation
+            .uncertainty_grace_seconds = 0;
+        config
+            .capabilities
+            .answer
+            .participation
+            .max_unresolved_operations = crate::config::CountLimit::Unbounded;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        let db =
+            rusqlite::Connection::open(runtime.config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("UPDATE control SET paused=0", []).unwrap();
+        let txid = "b".repeat(64);
+        let t0 = now();
+        let control = runtime.store.control().unwrap();
+        let lane_rev = runtime.config.lane_revision(LaneId::Answer).unwrap();
+        runtime
+            .store
+            .runtime_state_for_instance(&runtime.config, false, false, None, None)
+            .unwrap();
+        let admission = runtime.admission_stamp(LaneId::Answer).unwrap();
+        assert!(
+            runtime
+                .store
+                .observe_lane(
+                    LaneId::Answer,
+                    crate::store::LaneObservationStamp {
+                        authority_epoch: runtime.authority_epoch,
+                        generation: control.generation,
+                        request_sequence: 1,
+                        started_at: t0,
+                        completed_at: t0,
+                    },
+                    crate::store::LaneObservation {
+                        epoch: 200,
+                        answered: false,
+                        fingerprint: "fp200",
+                        challenge: &json!({}),
+                    },
+                    &admission,
+                )
+                .unwrap()
+        );
+        let op = runtime
+            .store
+            .seed_operation_for_test(
+                LaneId::Answer,
+                "hist-rt-190",
+                "prepared",
+                &json!({"solver":{"epoch":190}}),
+                control,
+                &lane_rev,
+            )
+            .unwrap();
+        let initial_updated_at = t0 - 500;
+        db.execute(
+            "UPDATE operations SET state='confirmed', txid=?1, binding_revision=1, next_at=0, updated_at=?2 WHERE id=?3",
+            rusqlite::params![txid, initial_updated_at, op.id],
+        )
+        .unwrap();
+
+        let mut recovery = Recovery::default();
+        let claimed = recovery.plan(&mut runtime, LaneId::Answer, 2).unwrap();
+        assert_eq!(claimed, 1);
+
+        let txid_resp = txid.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, path) =
+                tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+                    .await
+                    .unwrap();
+            assert!(path.contains(&format!("/api/receipt/{txid_resp}")));
+            let body = json!({
+                "status": "included",
+                "txid": txid_resp,
+                "next_nonce": 1,
+                "valid_in_open_window": true
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            use tokio::io::AsyncWriteExt;
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !recovery.reads.is_empty() && tokio::time::Instant::now() < deadline {
+            recovery.collect(&mut runtime).unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.await.unwrap();
+        assert!(recovery.reads.is_empty());
+
+        // 1. Confirmed -> confirmed Receipt::Included must preserve `updated_at` (no reset).
+        let after_updated_at: i64 = db
+            .query_row(
+                "SELECT updated_at FROM operations WHERE id=?1",
+                [op.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            after_updated_at, initial_updated_at,
+            "repeated confirmed Receipt::Included must NOT reset operations.updated_at"
+        );
+
+        // 2. Witness ring recorded repeats=1 for op.id.
+        let witness = runtime
+            .historical_receipts
+            .get(op.id)
+            .expect("confirmed open-receipt read must record historical receipt witness");
+        assert_eq!(witness.repeats, 1);
+
+        // 3. Immediate follow-up automatic Recovery::plan must defer op.id (0 claimed) under C5 tier 1.
+        let claimed_again = recovery.plan(&mut runtime, LaneId::Answer, 2).unwrap();
+        assert_eq!(
+            claimed_again, 0,
+            "witnessed historical open receipt must be delayed on next automatic plan"
+        );
     }
 }

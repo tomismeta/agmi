@@ -1633,6 +1633,23 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let resetMask ← parseU8 args[2]!
     let committed ← parseBool args[3]!
     pure (encodeU8 (Agmi.ReadDemand.fairCommitMask mask winner resetMask committed))
+  | "D.history" =>
+    if args.size != 11 then
+      throw "D.history expects 11 arguments"
+    let input : Agmi.ReadDemand.HistoryInput := {
+      observedOpen := ← parseBool args[0]!
+      settlementOpen := ← parseBool args[1]!
+      historical := ← parseBool args[2]!
+      nonblocking := ← parseBool args[3]!
+      capacity := ← parseBool args[4]!
+      trusted := ← parseBool args[5]!
+      bindingCurrent := ← parseBool args[6]!
+      automatic := ← parseBool args[7]!
+      lastSuccessS := Agmi.Reconciliation.i64ToInt (← parseI64 args[8]!)
+      nowS := Agmi.Reconciliation.i64ToInt (← parseI64 args[9]!)
+      repeats := ← parseU8 args[10]!
+    }
+    pure (encodeOption (fun n => Json.str (toString n)) (Agmi.ReadDemand.historyElectiveDeadline input))
   | "C.event" =>
     if args.size != 8 then
       throw "C.event expects 8 arguments"

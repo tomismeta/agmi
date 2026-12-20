@@ -77,6 +77,7 @@ impl HostAccess {
                 traffic: Arc::new(crate::net::traffic::TrafficCounter::new(now())),
                 traffic_digests: TrafficDigestTracker::default(),
                 planner: crate::runtime::read_planner::ReadPlanner::new(),
+                historical_receipts: Default::default(),
                 last_admission_observations: std::array::from_fn(|_| None),
                 fresh_pace: std::array::from_fn(|_| None),
                 last_wait: std::array::from_fn(|_| None),
@@ -262,6 +263,7 @@ impl HostContext {
                             let idx = crate::runtime::registry::lane_index(kind);
                             self.ordinary_base_deadline[idx] = None;
                             self.last_discovery_failure[idx] = None;
+                            self.historical_receipts.invalidate_lane(kind);
                         }
                     }
                     if self.config.effective_answer_loop().is_some() {
@@ -1535,6 +1537,9 @@ impl HostAccess {
         let recovery_cap = aimd_limit.saturating_sub(usize::from(foreground_needs_slot));
         let mut active_recovery: usize = self.ctx.recovery.iter().map(|r| r.reads.len()).sum();
         let sample = self.ctx.planner.sample_clock();
+        if sample.drift_detected {
+            self.ctx.historical_receipts.clear();
+        }
         let mut remaining = [true; LaneId::COUNT];
         let mut result: Result<()> = Ok(());
         for _ in 0..LaneId::COUNT {

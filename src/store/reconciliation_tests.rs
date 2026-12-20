@@ -1789,8 +1789,11 @@ fn decay_pass_is_lazy_and_drops_only_extra_gate_on_current_evidence_change() {
                     service: None,
                     flight: Some((1, 2)),
                     allow_closed_settlement: false,
+                    automatic: true,
+                    witnesses: None,
                 },
-                &mut pass
+                &mut pass,
+                None,
             )
             .unwrap()
     );
@@ -2206,8 +2209,11 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
                     service: None,
                     flight: Some((1, 2)),
                     allow_closed_settlement: false,
+                    automatic: true,
+                    witnesses: None,
                 },
                 &mut pass,
+                None,
             )
             .unwrap()
     );
@@ -2228,8 +2234,11 @@ fn decay_context_constructs_once_across_pages_and_claims_without_renewing_expiry
                     service: None,
                     flight: Some((1, 3)),
                     allow_closed_settlement: false,
+                    automatic: true,
+                    witnesses: None,
                 },
                 &mut pass,
+                None,
             )
             .unwrap(),
         "monotone historical epoch preserves 404 decay across observation expiry"
@@ -2582,8 +2591,11 @@ fn monotone_historical_404_stays_decayed_across_stale_discovery_and_matches_insp
                     service: None,
                     flight: Some((1, 9)),
                     allow_closed_settlement: false,
+                    automatic: true,
+                    witnesses: None,
                 },
                 &mut pass,
+                None,
             )
             .unwrap()
     );
@@ -3989,8 +4001,11 @@ fn automatic_receipt_claim_rechecks_settlement_closure_without_blocking_manual_r
                     service: Some(ReconciliationService::Recent),
                     flight: Some((1, 1)),
                     allow_closed_settlement: false,
+                    automatic: true,
+                    witnesses: None,
                 },
                 &mut pass,
+                None,
             )
             .unwrap()
     );
@@ -4702,4 +4717,544 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
         "discovery read must never inherit extended bound-read cap: delta={}",
         disc_next - disc_failed_at
     );
+}
+
+#[test]
+fn wave5_historical_witness_ring_bounds_eviction_and_non_open_cleanup() {
+    use crate::store::{
+        HistoricalReceiptTimestamps, HistoricalReceiptWitnessKey, HistoricalReceiptWitnessRing,
+        MAX_HISTORICAL_RECEIPT_WITNESSES,
+    };
+
+    let mut ring = HistoricalReceiptWitnessRing::default();
+    let base_key = |op_id: i64, rev: i64| HistoricalReceiptWitnessKey {
+        operation_id: op_id,
+        binding_revision: rev,
+        txid: format!("0x{:064x}", op_id),
+        authority_epoch: 10,
+        control_generation: 1,
+        lane_revision: "rev-a".to_owned(),
+    };
+    let ts = |completed: i64| HistoricalReceiptTimestamps {
+        started_at: completed - 1,
+        finished_at: completed,
+        last_http_success_at: completed,
+        last_success_at: completed,
+        now_at: completed,
+    };
+
+    // Insert 256 witnesses with distinct completion times + ties to verify deterministic eviction
+    // (oldest-completion then smallest operation_id).
+    for id in 1..=MAX_HISTORICAL_RECEIPT_WITNESSES as i64 {
+        let completed = if id <= 2 { 100 } else { 100 + id };
+        assert!(ring.record_open_receipt(
+            LaneId::Answer,
+            base_key(id, 1),
+            ts(completed),
+            id as u64,
+        ));
+        assert_eq!(ring.get(id).unwrap().repeats, 1);
+    }
+    assert_eq!(ring.len(), MAX_HISTORICAL_RECEIPT_WITNESSES);
+
+    // 257th insert must evict op_id=1 (oldest completed=100, smallest id=1 vs id=2).
+    assert!(ring.record_open_receipt(LaneId::Answer, base_key(999, 1), ts(5_000), 999));
+    assert_eq!(ring.len(), MAX_HISTORICAL_RECEIPT_WITNESSES);
+    assert!(
+        ring.get(1).is_none(),
+        "oldest smallest op_id=1 must be evicted"
+    );
+    assert!(
+        ring.get(2).is_some(),
+        "tied older op_id=2 stays over op_id=1"
+    );
+    assert!(ring.get(999).is_some());
+
+    // Begin automatic flight on op_id=2 -> active witness removed while in-flight,
+    // repeated confirmed open-receipt increments repeats 1 -> 2 -> 3.
+    ring.record_in_flight_start(2, 1, 2001, true);
+    assert!(ring.get(2).is_none());
+    assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 1), ts(5_100), 2001));
+    assert_eq!(ring.get(2).unwrap().repeats, 2);
+    ring.record_in_flight_start(2, 1, 2002, true);
+    assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 1), ts(5_200), 2002));
+    assert_eq!(ring.get(2).unwrap().repeats, 3);
+
+    // Non-open completion (failure/cancel/final/unresolved) drops prior and NEVER grows ring.
+    let len_before = ring.len();
+    ring.record_in_flight_start(2, 1, 2003, true);
+    ring.finish_non_open(2, 1, 2003);
+    assert_eq!(ring.len(), len_before - 1);
+    assert!(ring.get(2).is_none());
+
+    // Binding revision change carries zero prior repeats.
+    assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 1), ts(5_300), 2004));
+    ring.record_in_flight_start(2, 2, 2005, true);
+    assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 2), ts(5_400), 2005));
+    assert_eq!(ring.get(2).unwrap().repeats, 1);
+}
+
+#[test]
+fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promotion() {
+    use crate::store::{
+        HistoricalReceiptTimestamps, HistoricalReceiptWitnessKey, HistoricalReceiptWitnessRing,
+        ReconciliationSelectionMeta,
+    };
+
+    let (_dir, mut config, store) = fixture();
+    let lane = LaneId::Answer;
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
+    config
+        .capabilities
+        .answer
+        .participation
+        .uncertainty_grace_seconds = 0;
+    config
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+    let lane_rev = config.lane_revision(lane).unwrap();
+    let control = store.control().unwrap();
+    let t0 = now();
+    let authority_epoch: u64 = 42;
+    let txid = "a".repeat(64);
+    let ts_at = |completed: i64| HistoricalReceiptTimestamps {
+        started_at: completed - 2,
+        finished_at: completed,
+        last_http_success_at: completed,
+        last_success_at: completed,
+        now_at: completed,
+    };
+
+    // Seed authority_epoch, runtime_policy, and genuine stamped observation at epoch 200
+    // via `observe_lane` (so epoch 195 is monotone-historical with full decay provenance).
+    store.set_authority_epoch(authority_epoch).unwrap();
+    store.runtime_state(&config, false).unwrap();
+    let admission = AdmissionStampSnapshot {
+        account_generation: control.generation,
+        lane_control_revision: store
+            .db
+            .query_row(
+                "SELECT control_revision FROM lane_control WHERE lane='answer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        authority_epoch,
+        lane_config_revision: lane_rev.clone(),
+    };
+    assert!(
+        store
+            .observe_lane(
+                lane,
+                LaneObservationStamp {
+                    authority_epoch,
+                    generation: control.generation,
+                    request_sequence: 1,
+                    started_at: t0,
+                    completed_at: t0,
+                },
+                LaneObservation {
+                    epoch: 200,
+                    answered: false,
+                    fingerprint: "fp200",
+                    challenge: &json!({}),
+                },
+                &admission,
+            )
+            .unwrap()
+    );
+
+    // Seed an op in `confirmed` state with a historical bound epoch (195 < 200), txid,
+    // and valid committed receipt read_state at t0.
+    let op_id: i64 = 1;
+    store
+        .db
+        .execute(
+            "INSERT INTO operations
+             (id, kind, work_key, state, request, txid, generation, revision,
+              next_at, created_at, updated_at, binding_revision)
+             VALUES (?1, 'answer', 'hist-key-195', 'confirmed', ?2, ?3, ?4, ?5,
+                     0, ?6, ?6, 1)",
+            rusqlite::params![
+                op_id,
+                json!({"solver":{"epoch":195}}).to_string(),
+                txid,
+                control.generation,
+                lane_rev,
+                t0 - 120,
+            ],
+        )
+        .unwrap();
+    let op = store.operation(op_id).unwrap().unwrap();
+    let read_resource = format!("{}:1", op.id);
+    store
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO read_state
+             (owner, purpose, resource, operation_id, binding_revision, remote_resource, retired,
+              failures, in_flight, started_at, finished_at, last_http_success_at, last_success_at,
+              status, local_next_at, server_not_before, retained_conservative_floor)
+             VALUES ('answer', 'receipt', ?1, ?2, 1, ?3, 0,
+                     0, 0, ?4, ?5, ?5, ?5,
+                     200, 0, 0, 0)",
+            rusqlite::params![read_resource, op.id, txid, t0 - 2, t0],
+        )
+        .unwrap();
+    let key = ReadKey::Operation {
+        operation_id: op.id,
+        binding_revision: 1,
+        phase: ReadPhase::Receipt,
+    };
+    let witness_key = HistoricalReceiptWitnessKey {
+        operation_id: op.id,
+        binding_revision: 1,
+        txid: txid.clone(),
+        authority_epoch,
+        control_generation: control.generation,
+        lane_revision: lane_rev.clone(),
+    };
+    store
+        .save_reconciliation_provenance(
+            op.id,
+            &ReconciliationProvenance {
+                binding_revision: 1,
+                bound_since: Some(t0 - 120),
+                first_observed_at: t0 - 120,
+                consecutive_404: 0,
+                last_result_at: Some(t0),
+                last_status: Some(200),
+                observer_authority_epoch: Some(authority_epoch),
+                active_request_sequence: None,
+            },
+        )
+        .unwrap();
+
+    // 1. Repeated `confirmed` status WITHOUT a verified historical open-receipt witness must NOT be delayed.
+    let empty_ring = HistoricalReceiptWitnessRing::default();
+    let mut pass = ReconciliationPass::default();
+    let selected = store
+        .reconciliation_plan_filtered_with_history(
+            &config,
+            lane,
+            &mut pass,
+            0,
+            None,
+            Some(&empty_ring),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        selected.len(),
+        1,
+        "unwitnessed confirmed row must stay ordinary"
+    );
+
+    // 2. With a valid verified witness (repeats=1 -> +301s), BOTH Decay::Ordinary exits are bypassed
+    // AFTER acquiring real admission/strict-release facts, delaying selection at t0+100 without
+    // mutating op.next_at / read_state floors / retired.
+    let mut ring = HistoricalReceiptWitnessRing::default();
+    assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(t0), 11));
+    assert_eq!(ring.get(op.id).unwrap().repeats, 1);
+    let mut pass = ReconciliationPass::default();
+    let mut meta = ReconciliationSelectionMeta::default();
+    let delayed = store
+        .reconciliation_selection_filtered_in(
+            &config,
+            lane,
+            t0 + 100,
+            &mut pass,
+            0,
+            None,
+            Some(&ring),
+            Some(&mut meta),
+        )
+        .unwrap();
+    assert!(
+        delayed.is_empty(),
+        "repeats=1 witness must delay at t0+100 (until t0+301)"
+    );
+    assert_eq!(meta.delayed_historical, vec![(op.id, t0 + 301)]);
+    assert!(meta.promoted_ops.is_empty());
+
+    // Confirm op.next_at and read_state floors/retired were NOT mutated to encode the tier.
+    let op_next_at: i64 = store
+        .db
+        .query_row("SELECT next_at FROM operations WHERE id=?1", [op.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(op_next_at, 0);
+    let (rs_next, rs_ret): (i64, i64) = store
+        .db
+        .query_row(
+            "SELECT local_next_at, retired FROM read_state WHERE operation_id=?1",
+            [op.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rs_next, rs_ret), (0, 0));
+
+    // Exact boundary: t0+300 still delayed; t0+301 eligible!
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_selection_filtered_in(
+                &config,
+                lane,
+                t0 + 300,
+                &mut pass,
+                0,
+                None,
+                Some(&ring),
+                None,
+            )
+            .unwrap()
+            .is_empty(),
+        "repeats=1 must still be delayed at exact t0+300"
+    );
+    let mut pass = ReconciliationPass::default();
+    let due_301 = store
+        .reconciliation_selection_filtered_in(
+            &config,
+            lane,
+            t0 + 301,
+            &mut pass,
+            0,
+            None,
+            Some(&ring),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        due_301.len(),
+        1,
+        "repeats=1 must become due at exact t0+301"
+    );
+
+    // 3. Explicit `automatic: bool` (N-L1):
+    //    - automatic=true denies claim before t0+301,
+    //    - manual/once (`automatic=false`) bypasses elective delay and claims immediately!
+    let mut pass = ReconciliationPass::default();
+    let mut promoted_flag = false;
+    let auto_claim = store
+        .reconciliation_read_claimed_with_history(
+            &config,
+            lane,
+            &key,
+            ReconciliationService::Recent,
+            (authority_epoch, 12),
+            Some(&ring),
+            &mut pass,
+            Some(&mut promoted_flag),
+        )
+        .unwrap();
+    assert!(
+        !auto_claim,
+        "automatic=true claim must honor active historical tier"
+    );
+    assert!(!promoted_flag);
+
+    // Manual recovery (`automatic=false`) bypasses the elective tier immediately.
+    let manual_claim = store
+        .manual_recovery_read_started(&config, lane, &key, (authority_epoch, 13))
+        .unwrap();
+    assert!(
+        manual_claim,
+        "manual recovery (automatic=false) must bypass elective tier"
+    );
+    // Properly finish the manual flight so provenance `active_request_sequence` clears,
+    // then restore committed timestamps for Tier 2/3 boundary testing.
+    assert!(
+        store
+            .cancel_reconciliation_read(&key, authority_epoch, 13)
+            .unwrap()
+    );
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET in_flight=0, started_at=?1, finished_at=?2,
+             last_http_success_at=?2, last_success_at=?2, status=200, failures=0
+             WHERE operation_id=?3",
+            rusqlite::params![t0 - 2, t0, op.id],
+        )
+        .unwrap();
+
+    // 4. Tier 2 (+901s) and Tier 3 (+1801s) exact boundaries + uncongested 3600s launch count <= 2.
+    ring.record_in_flight_start(op.id, 1, 14, true);
+    assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(t0), 14));
+    assert_eq!(ring.get(op.id).unwrap().repeats, 2);
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_selection_filtered_in(
+                &config,
+                lane,
+                t0 + 900,
+                &mut pass,
+                0,
+                None,
+                Some(&ring),
+                None,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let mut pass = ReconciliationPass::default();
+    assert_eq!(
+        store
+            .reconciliation_selection_filtered_in(
+                &config,
+                lane,
+                t0 + 901,
+                &mut pass,
+                0,
+                None,
+                Some(&ring),
+                None,
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    ring.record_in_flight_start(op.id, 1, 15, true);
+    assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(t0), 15));
+    assert_eq!(ring.get(op.id).unwrap().repeats, 3);
+    let mut pass = ReconciliationPass::default();
+    assert!(
+        store
+            .reconciliation_selection_filtered_in(
+                &config,
+                lane,
+                t0 + 1800,
+                &mut pass,
+                0,
+                None,
+                Some(&ring),
+                None,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let mut pass = ReconciliationPass::default();
+    assert_eq!(
+        store
+            .reconciliation_selection_filtered_in(
+                &config,
+                lane,
+                t0 + 1801,
+                &mut pass,
+                0,
+                None,
+                Some(&ring),
+                None,
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    // Simulate a 3600s half-open interval at tier 3 (1800s): at most 2 launches in [t0, t0+3600).
+    let mut sim_now = t0;
+    let mut launches = 0u32;
+    let mut sim_seq = 100u64;
+    for step in 0..3600 {
+        let cur = t0 + step;
+        let mut p = ReconciliationPass::default();
+        let batch = store
+            .reconciliation_selection_filtered_in(
+                &config,
+                lane,
+                cur,
+                &mut p,
+                0,
+                None,
+                Some(&ring),
+                None,
+            )
+            .unwrap();
+        if !batch.is_empty() {
+            launches += 1;
+            sim_seq += 1;
+            ring.record_in_flight_start(op.id, 1, sim_seq, true);
+            store
+                .db
+                .execute(
+                    "UPDATE read_state SET started_at=?1, finished_at=?2,
+                     last_http_success_at=?2, last_success_at=?2 WHERE operation_id=?3",
+                    rusqlite::params![cur - 2, cur, op.id],
+                )
+                .unwrap();
+            assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(cur), sim_seq));
+            ring.set_verified_due_at(op.id, Some(cur + 1801));
+            sim_now = cur;
+        }
+    }
+    assert!(
+        (1..=2).contains(&launches) && sim_now >= t0 + 1801,
+        "uncongested 1800s tier over 3600s half-open interval must launch <=2 reads, got {launches}"
+    );
+
+    // 5a. Failure-revealing counterexample for Exit #2: keep provenance & witness 100% valid
+    // (same config/generation/revision) but close lane admission (`control.paused=1`) -> MUST
+    // NOT stay delayed (proves Exit #2 bypassed default-open and computed real admission facts)
+    // and MUST immediately promote back to ordinary service (`promoted_ops == [op.id]`)!
+    store.db.execute("UPDATE control SET paused=1", []).unwrap();
+    let mut pass = ReconciliationPass::default();
+    let mut promo_meta = ReconciliationSelectionMeta::default();
+    let promoted = store
+        .reconciliation_selection_filtered_in(
+            &config,
+            lane,
+            sim_now + 10,
+            &mut pass,
+            0,
+            None,
+            Some(&ring),
+            Some(&mut promo_meta),
+        )
+        .unwrap();
+    assert_eq!(
+        promoted.len(),
+        1,
+        "closed lane admission with intact provenance must disqualify historical delay AFTER real facts"
+    );
+    assert_eq!(promo_meta.promoted_ops, vec![op.id]);
+    assert!(promo_meta.delayed_historical.is_empty());
+    store.db.execute("UPDATE control SET paused=0", []).unwrap();
+
+    // 5b. Provenance loss (config lane_revision mismatch) must ALSO promote and report `promoted_ops`.
+    let mut strict_cfg = config.clone();
+    strict_cfg
+        .capabilities
+        .answer
+        .participation
+        .max_unresolved_operations = crate::config::CountLimit::Bounded(0);
+    let mut pass = ReconciliationPass::default();
+    let mut promo_meta2 = ReconciliationSelectionMeta::default();
+    let promoted2 = store
+        .reconciliation_selection_filtered_in(
+            &strict_cfg,
+            lane,
+            sim_now + 10,
+            &mut pass,
+            0,
+            None,
+            Some(&ring),
+            Some(&mut promo_meta2),
+        )
+        .unwrap();
+    assert_eq!(promoted2.len(), 1);
+    assert_eq!(promo_meta2.promoted_ops, vec![op.id]);
+    assert!(promo_meta2.delayed_historical.is_empty());
+
+    // 6. Verify lane_summary counts only active witnesses on the matching lane.
+    assert_eq!(
+        ring.lane_summary(LaneId::Answer, sim_now + 10),
+        (1, Some(sim_now + 1801))
+    );
+    assert_eq!(ring.lane_summary(LaneId::Mine, sim_now + 10), (0, None));
 }

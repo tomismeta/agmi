@@ -8,6 +8,74 @@ pub(crate) type Tick = u64;
 pub(crate) const MAX_GROUPS: u8 = 3;
 pub(crate) const MAX_CLASSES: u8 = 6;
 
+pub(crate) const HISTORY_TIER1_SECONDS: i64 = 300;
+pub(crate) const HISTORY_TIER2_SECONDS: i64 = 900;
+pub(crate) const HISTORY_TIER3_SECONDS: i64 = 1_800;
+
+/// Pure inputs for reversible historical open-receipt elective service (`D.history`, C5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryInput {
+    /// Validated usable included-but-unsettled open-receipt observation witness.
+    pub observed_open: bool,
+    /// Existing durable settlement closure predicate is false.
+    pub settlement_open: bool,
+    /// Positive historical proof holds (without positive current conflict).
+    pub historical: bool,
+    /// Operation is nonblocking for fresh work.
+    pub nonblocking: bool,
+    /// Lane admission / strict release capacity is open.
+    pub capacity: bool,
+    /// Authority, stamp, and clock provenance are trusted.
+    pub trusted: bool,
+    /// Stored binding and committed read timestamps match the live row.
+    pub binding_current: bool,
+    /// Explicit continuous-controller automatic flag (`false` for manual and `once`).
+    pub automatic: bool,
+    /// Actual committed `last_success_at` / `PageReadState.usable_at` Unix seconds.
+    pub last_success_s: i64,
+    /// Current evaluation Unix timestamp seconds.
+    pub now_s: i64,
+    /// Saturating count of qualifying consecutive open-receipt completions (`0..=255`).
+    pub repeats: u8,
+}
+
+/// Reversible historical open-receipt elective deadline (`D.history`).
+///
+/// Returns `Some(last_success_s.saturating_add(tier).saturating_add(1))` iff all
+/// eight positive guards hold, `0 <= last_success_s <= now_s`, and `repeats > 0`:
+/// - `repeats == 1` => `300s`
+/// - `repeats == 2` => `900s`
+/// - `repeats >= 3` => `1800s`
+///
+/// Returns `None` (no elective wait; immediate ordinary service) on any missing guard.
+pub(crate) const fn history_elective_deadline(input: HistoryInput) -> Option<i64> {
+    if !input.observed_open
+        || !input.settlement_open
+        || !input.historical
+        || !input.nonblocking
+        || !input.capacity
+        || !input.trusted
+        || !input.binding_current
+        || !input.automatic
+        || input.last_success_s < 0
+        || input.last_success_s > input.now_s
+        || input.repeats == 0
+    {
+        return None;
+    }
+    let interval = match input.repeats {
+        1 => HISTORY_TIER1_SECONDS,
+        2 => HISTORY_TIER2_SECONDS,
+        _ => HISTORY_TIER3_SECONDS,
+    };
+    Some(
+        input
+            .last_success_s
+            .saturating_add(interval)
+            .saturating_add(1),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Urgency {
@@ -133,8 +201,9 @@ pub(crate) fn tick_to_bid(
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        Admission, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Tick, Urgency, admit_read,
-        fair_commit_mask,
+        Admission, HISTORY_TIER1_SECONDS, HISTORY_TIER2_SECONDS, HISTORY_TIER3_SECONDS,
+        HistoryInput, MAX_CLASSES, MAX_GROUPS, Plan, ReadDemand, Tick, Urgency, admit_read,
+        fair_commit_mask, history_elective_deadline,
     };
 
     fn any_urgency() -> Urgency {
@@ -336,6 +405,88 @@ mod kani_proofs {
         );
         kani::cover!(committed && matches!(winner, Some(2)) && (next & 0b100) != 0);
     }
+
+    #[kani::proof]
+    fn d_history() {
+        let input = HistoryInput {
+            observed_open: kani::any(),
+            settlement_open: kani::any(),
+            historical: kani::any(),
+            nonblocking: kani::any(),
+            capacity: kani::any(),
+            trusted: kani::any(),
+            binding_current: kani::any(),
+            automatic: kani::any(),
+            last_success_s: kani::any(),
+            now_s: kani::any(),
+            repeats: kani::any(),
+        };
+        let out = history_elective_deadline(input);
+        let all_guards = input.observed_open
+            && input.settlement_open
+            && input.historical
+            && input.nonblocking
+            && input.capacity
+            && input.trusted
+            && input.binding_current
+            && input.automatic;
+        let ordered = input.last_success_s >= 0 && input.last_success_s <= input.now_s;
+
+        if all_guards && ordered && input.repeats > 0 {
+            let expected_tier = match input.repeats {
+                1 => HISTORY_TIER1_SECONDS,
+                2 => HISTORY_TIER2_SECONDS,
+                _ => HISTORY_TIER3_SECONDS,
+            };
+            let expected = input
+                .last_success_s
+                .saturating_add(expected_tier)
+                .saturating_add(1);
+            assert_eq!(out, Some(expected));
+            assert!(expected >= input.last_success_s);
+        } else {
+            assert_eq!(out, None);
+        }
+
+        // Required covers: 1/2/3+ repeats, saturated signed deadline, future time,
+        // historical-but-blocking denial, missing binding denial.
+        kani::cover!(out.is_some() && input.repeats == 1);
+        kani::cover!(out.is_some() && input.repeats == 2);
+        kani::cover!(out.is_some() && input.repeats >= 3);
+        kani::cover!(out == Some(i64::MAX));
+        kani::cover!(
+            all_guards
+                && input.last_success_s >= 0
+                && input.last_success_s > input.now_s
+                && out.is_none()
+        );
+        kani::cover!(
+            input.observed_open
+                && input.settlement_open
+                && input.historical
+                && !input.nonblocking
+                && input.capacity
+                && input.trusted
+                && input.binding_current
+                && input.automatic
+                && ordered
+                && input.repeats > 0
+                && out.is_none()
+        );
+        kani::cover!(
+            input.observed_open
+                && input.settlement_open
+                && input.historical
+                && input.nonblocking
+                && input.capacity
+                && input.trusted
+                && !input.binding_current
+                && input.automatic
+                && ordered
+                && input.repeats > 0
+                && out.is_none()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -447,5 +598,105 @@ mod tests {
         a_probe.probe_free = true;
         assert_eq!(admit_read(200, base_demand, a_probe), Plan::Probe);
         assert_eq!(admit_read(200, base_demand, base_adm), Plan::Dispatch);
+    }
+
+    #[test]
+    fn history_elective_deadline_exact_tiers_and_guards() {
+        let base = HistoryInput {
+            observed_open: true,
+            settlement_open: true,
+            historical: true,
+            nonblocking: true,
+            capacity: true,
+            trusted: true,
+            binding_current: true,
+            automatic: true,
+            last_success_s: 100,
+            now_s: 110,
+            repeats: 1,
+        };
+        assert_eq!(
+            history_elective_deadline(HistoryInput { repeats: 0, ..base }),
+            None
+        );
+        assert_eq!(history_elective_deadline(base), Some(401));
+        assert_eq!(
+            history_elective_deadline(HistoryInput { repeats: 2, ..base }),
+            Some(1_001)
+        );
+        assert_eq!(
+            history_elective_deadline(HistoryInput { repeats: 3, ..base }),
+            Some(1_901)
+        );
+        assert_eq!(
+            history_elective_deadline(HistoryInput {
+                repeats: 255,
+                ..base
+            }),
+            Some(1_901)
+        );
+        // Saturation at i64::MAX
+        assert_eq!(
+            history_elective_deadline(HistoryInput {
+                last_success_s: i64::MAX - 1,
+                now_s: i64::MAX,
+                repeats: 1,
+                ..base
+            }),
+            Some(i64::MAX)
+        );
+        // Negative and future timestamps denied
+        assert_eq!(
+            history_elective_deadline(HistoryInput {
+                last_success_s: -1,
+                ..base
+            }),
+            None
+        );
+        assert_eq!(
+            history_elective_deadline(HistoryInput {
+                last_success_s: 111,
+                now_s: 110,
+                ..base
+            }),
+            None
+        );
+        // Every individual guard is mandatory
+        for denied in [
+            HistoryInput {
+                observed_open: false,
+                ..base
+            },
+            HistoryInput {
+                settlement_open: false,
+                ..base
+            },
+            HistoryInput {
+                historical: false,
+                ..base
+            },
+            HistoryInput {
+                nonblocking: false,
+                ..base
+            },
+            HistoryInput {
+                capacity: false,
+                ..base
+            },
+            HistoryInput {
+                trusted: false,
+                ..base
+            },
+            HistoryInput {
+                binding_current: false,
+                ..base
+            },
+            HistoryInput {
+                automatic: false,
+                ..base
+            },
+        ] {
+            assert_eq!(history_elective_deadline(denied), None);
+        }
     }
 }

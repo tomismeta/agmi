@@ -168,4 +168,77 @@ theorem fair_commit_mask (mask : U8) (winner : Option U8) (resetMask : U8) (comm
         grind
     · rfl
 
+structure HistoryInput where
+  observedOpen : Bool
+  settlementOpen : Bool
+  historical : Bool
+  nonblocking : Bool
+  capacity : Bool
+  trusted : Bool
+  bindingCurrent : Bool
+  automatic : Bool
+  lastSuccessS : Int
+  nowS : Int
+  repeats : U8
+  deriving DecidableEq, Repr
+
+def historyTier1Seconds : Int := 300
+def historyTier2Seconds : Int := 900
+def historyTier3Seconds : Int := 1800
+
+def i64Min : Int := -(2 ^ 63 : Int)
+def i64Max : Int := (2 ^ 63 : Int) - 1
+
+private def i64SatAdd (a b : Int) : Int :=
+  max i64Min (min i64Max (a + b))
+
+abbrev HistoryEligible (input : HistoryInput) : Prop :=
+  input.observedOpen = true ∧ input.settlementOpen = true ∧ input.historical = true ∧
+  input.nonblocking = true ∧ input.capacity = true ∧ input.trusted = true ∧
+  input.bindingCurrent = true ∧ input.automatic = true ∧
+  0 ≤ input.lastSuccessS ∧ input.lastSuccessS ≤ input.nowS ∧ input.repeats.val > 0
+
+def historyElectiveDeadline (input : HistoryInput) : Option Int :=
+  if HistoryEligible input then
+    let interval := if input.repeats.val = 1 then historyTier1Seconds
+      else if input.repeats.val = 2 then historyTier2Seconds
+      else historyTier3Seconds
+    some (i64SatAdd (i64SatAdd input.lastSuccessS interval) 1)
+  else none
+
+theorem history_requires_all_guards (input : HistoryInput) :
+    ((historyElectiveDeadline input).isSome = true ↔ HistoryEligible input) ∧
+    (∀ due, historyElectiveDeadline input = some due → HistoryEligible input) := by
+  unfold historyElectiveDeadline
+  split
+  next h => exact ⟨⟨fun _ => h, fun _ => rfl⟩, fun _ _ => h⟩
+  next h => simp [h]
+
+theorem history_tiers_exact (input : HistoryInput) :
+    let result := historyElectiveDeadline input
+    (HistoryEligible input →
+      (input.repeats.val = 1 → result = some (min i64Max (input.lastSuccessS + 300 + 1))) ∧
+      (input.repeats.val = 2 → result = some (min i64Max (input.lastSuccessS + 900 + 1))) ∧
+      (input.repeats.val ≥ 3 → result = some (min i64Max (input.lastSuccessS + 1800 + 1)))) ∧
+    (¬ HistoryEligible input → result = none) := by
+  dsimp only [historyElectiveDeadline, historyTier1Seconds, historyTier2Seconds, historyTier3Seconds]
+  constructor
+  · intro h
+    rw [ite_eq_left h]
+    obtain ⟨_, _, _, _, _, _, _, _, hlast, _, _⟩ := h
+    have sat (t : Int) (ht : 0 ≤ t) :
+        i64SatAdd (i64SatAdd input.lastSuccessS t) 1 = min i64Max (input.lastSuccessS + t + 1) := by
+      unfold i64SatAdd i64Min i64Max
+      omega
+    refine ⟨?_, ?_, ?_⟩
+    · intro h1
+      rw [ite_eq_left h1, sat 300 (by decide)]
+    · intro h2
+      rw [ite_eq_right (show input.repeats.val ≠ 1 by omega), ite_eq_left h2, sat 900 (by decide)]
+    · intro h3
+      rw [ite_eq_right (show input.repeats.val ≠ 1 by omega),
+        ite_eq_right (show input.repeats.val ≠ 2 by omega), sat 1800 (by decide)]
+  · intro h
+    rw [ite_eq_right h]
+
 end Agmi.ReadDemand
