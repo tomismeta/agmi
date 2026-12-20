@@ -72,7 +72,10 @@ impl AnswerLane {
         }
     }
     pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
-        if self.read.is_some() || host.discovery_backed_off(LaneId::Answer)? {
+        if self.read.is_some()
+            || host.discovery_backed_off(LaneId::Answer)?
+            || !host.active(LaneId::Answer)?
+        {
             return Ok(false);
         }
         if self.observed.is_none()
@@ -85,9 +88,7 @@ impl AnswerLane {
         {
             return Ok(true);
         }
-        Ok(self.ready.is_none()
-            && host.active(LaneId::Answer)?
-            && host.prepared_target_ready(LaneId::Answer)?)
+        Ok(self.ready.is_none() && host.prepared_target_ready(LaneId::Answer)?)
     }
     pub(super) fn ordinary_challenge_flight_id(&self) -> Option<u64> {
         match self.read.as_ref() {

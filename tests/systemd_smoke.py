@@ -1342,13 +1342,17 @@ def managed_health_exit(binary, home):
                     if line.startswith(f'{key}:'):
                         metrics[key] = int(line.split()[1])
             rss_kib = metrics.get('VmRSS')
+            hwm_kib = metrics.get('VmHWM')
             assert isinstance(rss_kib, int) and rss_kib > 0, f'missing VmRSS ({stage}): {metrics}'
+            assert isinstance(hwm_kib, int) and hwm_kib > 0, f'missing VmHWM ({stage}): {metrics}'
             assert rss_kib < 10240, f'Linux musl daemon VmRSS {rss_kib} KiB >= 10240 KiB (10 MiB) at {stage}: {metrics}'
+            assert hwm_kib < 10240, f'Linux musl daemon VmHWM {hwm_kib} KiB >= 10240 KiB (10 MiB) at {stage}: {metrics}'
             print(
                 f'PASS linux musl daemon memory ({stage}): '
                 f'VmRSS={rss_kib} KiB ({rss_kib/1024:.2f} MiB < 10 MiB), '
+                f'VmHWM={hwm_kib} KiB ({hwm_kib/1024:.2f} MiB < 10 MiB), '
                 f'RssAnon={metrics.get("RssAnon")} KiB, RssFile={metrics.get("RssFile")} KiB, '
-                f'VmHWM={metrics.get("VmHWM")} KiB, Threads={metrics.get("Threads")}',
+                f'Threads={metrics.get("Threads")}',
                 flush=True,
             )
 

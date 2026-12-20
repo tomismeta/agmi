@@ -771,6 +771,38 @@ impl RemoteWorkContext {
     pub(super) fn nonblocking(&self, state: &str, epoch: Option<u64>, key: &str) -> Option<bool> {
         self.lane_nonblocking(state, epoch, key)
     }
+
+    /// Authoritative blocking-currentness predicate for C2 outside-cap recovery
+    /// slot reservation (`Section 4.2(6)`), independent of decay-admission gating
+    /// (`admission_open`) and pass-cache warmness.
+    pub(super) fn blocking_current(
+        &self,
+        config: &Config,
+        state: &str,
+        epoch: Option<u64>,
+        key: &str,
+    ) -> bool {
+        if state == "confirmed" {
+            return false;
+        }
+        if config.participation(self.kind).mode == crate::config::ParticipationMode::Strict {
+            return matches!(
+                state,
+                "dispatching" | "queued" | "unknown" | "included_pending" | "model_unknown"
+            );
+        }
+        let mut scope = self.scope;
+        scope.admission_open = true;
+        !scope
+            .background(
+                state,
+                epoch,
+                (self.kind == LaneId::Judge).then_some(&self.assessment),
+                key,
+                self.at,
+            )
+            .unwrap_or(false)
+    }
     pub(super) fn positively_current_at(
         &self,
         state: &str,

@@ -2588,7 +2588,7 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     drop(db);
     // Directly exercise the production recovery head selector (R1-06) + outside-cap reserve (R1-01).
     let mut offer_pass = crate::store::ReconciliationPass::default();
-    let (due_at, blocking) = runtime
+    let offer = runtime
         .ctx
         .store
         .recovery_head_offer(
@@ -2603,9 +2603,16 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
         )
         .unwrap()
         .expect("R1-06: SQLite must return real earliest due recovery head");
-    assert!(blocking, "blocking recent job must report blocking=true");
     assert!(
-        due_at <= t_now,
+        offer.normal.1,
+        "blocking recent job must report blocking=true"
+    );
+    assert!(
+        offer.blocking.is_some(),
+        "blocking recent job must populate blocking offer"
+    );
+    assert!(
+        offer.normal.0 <= t_now,
         "R1-06: real due timestamp must reflect overdue operation, not now_tick"
     );
 
@@ -3068,7 +3075,7 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         .unwrap()
         .expect("confirmed receipt must be selectable as non-blocking");
     assert!(
-        !offer.1,
+        !offer.normal.1 && offer.blocking.is_none(),
         "P2-02/R1-01: confirmed receipt must NOT be classified as blocking-current while in-flight job is skipped"
     );
     // Saturate AIMD to 1 + occupy foreground slot so continuous Pass 2 enters `blocking_only = true`:
@@ -3107,7 +3114,7 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         .unwrap()
         .expect("blocking current job must be offered");
     assert!(
-        offer2.1,
+        offer2.normal.1 && offer2.blocking.is_some(),
         "P2-02/R1-01: eligible current-epoch queued job must report blocking=true"
     );
     rt.ctx.reconciliation_pass = Default::default();
@@ -3192,6 +3199,511 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         batch_admitted.len(),
         1,
         "P2-04: --once reserve_challenge_batch must admit when mandatory floor elapsed despite supplemental failure overlay"
+    );
+
+    rt.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn adapter_refinement_traversal_blocking_cache_and_targets() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let job1_hits = Arc::new(AtomicUsize::new(0));
+    let job500_hits = Arc::new(AtomicUsize::new(0));
+    let j1_srv = Arc::clone(&job1_hits);
+    let j500_srv = Arc::clone(&job500_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let j1_srv = Arc::clone(&j1_srv);
+            let j500_srv = Arc::clone(&j500_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if path.contains("/api/job/job-older-1") {
+                    j1_srv.fetch_add(1, Ordering::Relaxed);
+                }
+                if path.contains("/api/job/job-500") {
+                    j500_srv.fetch_add(1, Ordering::Relaxed);
+                }
+                let body = if path.ends_with("/api/hosted/me") {
+                    format!(
+                        r#"{{"address":"poa1{}","registered":true}}"#,
+                        "1".repeat(32)
+                    )
+                } else if path.contains("/api/job/") {
+                    r#"{"state":"queued"}"#.to_string()
+                } else if path.contains("/api/hosted/assignments") {
+                    format!(
+                        r#"{{"assignments":[{{"answer_txid":"{:064x}","answer_epoch":500,"answer":"candidate one","words":["alpha"]}}],"has_more":true}}"#,
+                        1
+                    )
+                } else {
+                    r#"{"epoch":500,"words":["alpha"],"min_chars":1,"max_chars":100,"answered":true}"#
+                        .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.network.base_url = format!("http://{addr}");
+    cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+    cfg.capabilities.answer.mode = Mode::Off;
+    cfg.capabilities.mine.mode = Mode::Off;
+    cfg.capabilities.judge.mode = Mode::Active;
+    cfg.capabilities.judge.schedule.poll_seconds = 300;
+    cfg.capabilities.judge.schedule.retry_seconds = 1;
+    cfg.capabilities.judge.schedule.jitter_seconds = 0;
+    let (_td, mut rt, _stop) = fixture_with(cfg);
+    let t0 = now();
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let ctrl_gen: i64 = db
+        .query_row(
+            "SELECT generation FROM control WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let auth_ep: u64 = db
+        .query_row(
+            "SELECT authority_epoch FROM runtime_authority WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (1, 'judge', '700:older-1', 'job-older-1', NULL, 'queued', '{\"solver\":{\"epoch\":700,\"kind\":\"judge\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+        rusqlite::params![t0 - 30, ctrl_gen],
+    )
+    .unwrap();
+    for id in 2..=135_i64 {
+        db.execute(
+            "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+             VALUES (?1, 'judge', ?2, ?3, NULL, 'queued', '{\"solver\":{\"epoch\":700,\"kind\":\"judge\"}}', ?4, ?4, ?4, ?5, 1, 1)",
+            rusqlite::params![id, format!("700:busy-{id}"), format!("job-busy-{id}"), t0 - 10, ctrl_gen],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, local_next_at, server_not_before, retained_conservative_floor)
+             VALUES ('judge', 'job', ?1, ?2, 1, 0, 0, 1, ?3, NULL, 0, 0, 0)",
+            rusqlite::params![format!("{id}:1"), id, t0],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE schedule SET next_at=?1 WHERE kind='judge'",
+        [t0 + 600],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut claimed_tick = None;
+    for tick in 1..=3 {
+        rt.plan().unwrap();
+        if !rt.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Judge)]
+            .reads
+            .is_empty()
+        {
+            claimed_tick = Some(tick);
+            break;
+        }
+    }
+    assert_eq!(
+        claimed_tick,
+        Some(3),
+        "135 rows (134 ineligible) must claim oldest eligible row on tick ceil(135/64)=3"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while job1_hits.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        job1_hits.load(Ordering::Relaxed) >= 1,
+        "continuous traversal must physically fetch job-older-1 past two full 64-row pages"
+    );
+
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO lane_observations (lane, authority_epoch, generation, request_sequence, started_at, observed_at, epoch, first_observed_at, answered, fingerprint, challenge)
+         VALUES ('answer', ?1, ?2, 1, ?3, ?3, 800, ?3, 0, 'fp800', '{\"epoch\":800,\"answered\":false}')",
+        rusqlite::params![auth_ep, ctrl_gen, t0 - 5],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (202, 'answer', '400:missing', 'job-missing-202', NULL, 'queued', '{\"solver\":{\"epoch\":400,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+        rusqlite::params![t0 - 10, ctrl_gen],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy) VALUES (202, ?1)",
+        [serde_json::json!({"reconciliation":{"binding_revision":1,"consecutive_404":2,"first_observed_at":t0-100,"last_result_at":t0-10}}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, status, local_next_at, server_not_before, retained_conservative_floor)
+         VALUES ('answer', 'job', '202:1', 202, 1, 0, 2, 0, ?1, ?1, 404, 0, 0, 0)",
+        [t0 - 100],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor)
+         VALUES ('reconciliation:answer', ?1, 0), ('reconciliation:fair:answer', ?2, 0), ('reconciliation:missing:answer', ?3, 0)",
+        rusqlite::params![t0 + 600, t0 - 50, t0 - 5],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut strict_cfg = rt.ctx.config.clone();
+    strict_cfg.capabilities.answer.mode = Mode::Active;
+    strict_cfg.capabilities.answer.participation.mode = crate::config::ParticipationMode::Strict;
+    let mut pass_missing = crate::store::ReconciliationPass::default();
+    let offer_missing = rt
+        .ctx
+        .store
+        .recovery_head_offer(
+            &strict_cfg,
+            LaneId::Answer,
+            t0,
+            &mut pass_missing,
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("missing job must be offered when missing.0 <= now");
+    assert_eq!(offer_missing.normal.0, t0 - 5);
+    assert!(!offer_missing.normal.1 && offer_missing.blocking.is_none());
+
+    for strict in [false, true] {
+        let mut c = rt.ctx.config.clone();
+        c.capabilities.answer.mode = Mode::Active;
+        c.capabilities.answer.participation.mode = if strict {
+            crate::config::ParticipationMode::Strict
+        } else {
+            crate::config::ParticipationMode::ParticipationFirst
+        };
+        let db = rusqlite::Connection::open(c.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("DELETE FROM read_state WHERE owner='answer'", [])
+            .unwrap();
+        db.execute(
+            "DELETE FROM operation_evidence WHERE operation_id IN (SELECT id FROM operations WHERE kind='answer')",
+            [],
+        )
+        .unwrap();
+        db.execute("DELETE FROM operations WHERE kind='answer'", [])
+            .unwrap();
+        db.execute("DELETE FROM lane_observations WHERE lane='answer'", [])
+            .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule (kind, next_at, cursor)
+             VALUES ('reconciliation:answer', ?1, 0), ('reconciliation:fair:answer', ?1, 0), ('reconciliation:missing:answer', ?2, 0)",
+            rusqlite::params![t0 - 10, t0 + 600],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+             VALUES (502, 'answer', '600:hist-warm', 'job-502', NULL, 'queued', '{\"solver\":{\"epoch\":600,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+            rusqlite::params![t0 - 90_000, ctrl_gen],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO operation_evidence (operation_id, policy) VALUES (502, ?1)",
+            [serde_json::json!({
+                "reconciliation": {
+                    "binding_revision": 1,
+                    "bound_since": t0 - 90_000,
+                    "consecutive_404": 2,
+                    "first_observed_at": t0 - 90_000,
+                    "last_result_at": t0 - 10,
+                    "last_status": 404,
+                    "observer_authority_epoch": auth_ep
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO read_state (owner, purpose, resource, operation_id, binding_revision, retired, failures, in_flight, started_at, finished_at, last_http_success_at, status, local_next_at, server_not_before, retained_conservative_floor)
+             VALUES ('answer', 'job', '502:1', 502, 1, 0, 1, 0, ?1, ?1, ?1, 404, 0, 0, 0)",
+            [t0 - 10],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+             VALUES (501, 'answer', '800:conf', 'job-501', 'tx-501', 'confirmed', '{\"solver\":{\"epoch\":800,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+            rusqlite::params![t0 - 20, ctrl_gen],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+             VALUES (500, 'answer', '700:stale', 'job-500', NULL, 'queued', '{\"solver\":{\"epoch\":700,\"kind\":\"answer\"}}', ?1, ?1, ?1, ?2, 1, 1)",
+            rusqlite::params![t0 - 25, ctrl_gen],
+        )
+        .unwrap();
+        drop(db);
+        rt.ctx.store.runtime_state(&c, false).unwrap();
+        let ans_lc = rt.ctx.store.lane_control(LaneId::Answer).unwrap();
+        let ans_rev = c.lane_revision(LaneId::Answer).unwrap();
+        let obs_seq = if strict { 11 } else { 10 };
+        let ch_800 = serde_json::json!({"epoch": 800, "answered": false});
+        rt.ctx
+            .store
+            .observe_lane(
+                LaneId::Answer,
+                crate::store::LaneObservationStamp {
+                    authority_epoch: auth_ep,
+                    generation: ctrl_gen,
+                    request_sequence: obs_seq,
+                    started_at: t0 - 5,
+                    completed_at: t0 - 5,
+                },
+                crate::store::LaneObservation {
+                    epoch: 800,
+                    answered: false,
+                    fingerprint: "fp800",
+                    challenge: &ch_800,
+                },
+                &crate::store::AdmissionStampSnapshot {
+                    account_generation: ctrl_gen,
+                    lane_control_revision: ans_lc.control_revision,
+                    authority_epoch: auth_ep,
+                    lane_config_revision: ans_rev.clone(),
+                },
+            )
+            .unwrap();
+
+        let mut pass = crate::store::ReconciliationPass::default();
+        let offer_fresh = rt
+            .ctx
+            .store
+            .recovery_head_offer(&c, LaneId::Answer, t0, &mut pass, 0, None, None, None)
+            .unwrap();
+        assert!(
+            pass.lane_cached(LaneId::Answer),
+            "historical row 502 must genuinely warm the lane decay cache"
+        );
+        let offer_warm = rt
+            .ctx
+            .store
+            .recovery_head_offer(&c, LaneId::Answer, t0, &mut pass, 0, None, None, None)
+            .unwrap();
+        assert_eq!(offer_fresh, offer_warm);
+        assert!(offer_fresh.is_some());
+        let db = rusqlite::Connection::open(c.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO lane_observations (lane, authority_epoch, generation, request_sequence, started_at, observed_at, epoch, first_observed_at, answered, fingerprint, challenge)
+             VALUES ('answer', ?1, ?2, ?3, ?4, ?4, ?5, ?4, 0, ?6, ?7)",
+            rusqlite::params![
+                auth_ep,
+                ctrl_gen,
+                if strict { 21 } else { 20 },
+                t0,
+                if strict { 802 } else { 801 },
+                if strict { "fp802" } else { "fp801" },
+                if strict {
+                    "{\"epoch\":802,\"answered\":false}"
+                } else {
+                    "{\"epoch\":801,\"answered\":false}"
+                }
+            ],
+        )
+        .unwrap();
+        drop(db);
+        let offer_after_mutation = rt
+            .ctx
+            .store
+            .recovery_head_offer(&c, LaneId::Answer, t0, &mut pass, 0, None, None, None)
+            .unwrap();
+        assert!(
+            pass.is_invalidated(),
+            "external DB observation write must invalidate cached reconciliation pass"
+        );
+        let mut clean_pass = crate::store::ReconciliationPass::default();
+        let offer_clean = rt
+            .ctx
+            .store
+            .recovery_head_offer(&c, LaneId::Answer, t0, &mut clean_pass, 0, None, None, None)
+            .unwrap();
+        assert_eq!(offer_after_mutation, offer_clean);
+
+        let db = rusqlite::Connection::open(c.state_dir.join("state.sqlite3")).unwrap();
+        db.execute("DELETE FROM read_state WHERE operation_id=502", [])
+            .unwrap();
+        db.execute("DELETE FROM operation_evidence WHERE operation_id=502", [])
+            .unwrap();
+        db.execute("DELETE FROM operations WHERE id=502", [])
+            .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO schedule (kind, next_at, cursor)
+             VALUES ('reconciliation:answer', ?1, 0), ('reconciliation:fair:answer', ?1, 0), ('reconciliation:missing:answer', ?2, 0)",
+            rusqlite::params![t0 - 10, t0 + 600],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut fair_pass = crate::store::ReconciliationPass::default();
+        let fair_offer = rt
+            .ctx
+            .store
+            .recovery_head_offer(&c, LaneId::Answer, t0, &mut fair_pass, 0, None, None, None)
+            .unwrap()
+            .expect("confirmed 501 + queued 500 must produce recovery offer");
+        assert!(
+            !fair_offer.normal.1,
+            "Recent confirmed row 501 must be non-blocking (strict={strict})"
+        );
+        assert_eq!(
+            fair_offer.blocking.is_some(),
+            strict,
+            "Fair queued row 500 must propagate blocking iff strict={strict}"
+        );
+        let mut plan_pass = crate::store::ReconciliationPass::default();
+        let planned = rt
+            .ctx
+            .store
+            .reconciliation_plan_filtered_with_history(
+                &c,
+                LaneId::Answer,
+                &mut plan_pass,
+                0,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].0.id, 501);
+        assert!(!planned[0].2);
+        assert_eq!(planned[1].0.id, 500);
+        assert_eq!(planned[1].2, strict);
+        assert_eq!(
+            planned.iter().any(|(_, _, blk)| *blk),
+            fair_offer.blocking.is_some()
+        );
+
+        if strict {
+            let db = rusqlite::Connection::open(c.state_dir.join("state.sqlite3")).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO schedule (kind, next_at, cursor)
+                 VALUES ('reconciliation:answer', ?1, 0), ('reconciliation:fair:answer', ?1, 0), ('reconciliation:missing:answer', ?2, 0)",
+                rusqlite::params![t0 - 10, t0 + 600],
+            )
+            .unwrap();
+            drop(db);
+            rt.ctx.config.capabilities.answer.mode = Mode::Active;
+            rt.ctx.config.capabilities.answer.participation.mode =
+                crate::config::ParticipationMode::Strict;
+            rt.ctx.reconciliation_pass = Default::default();
+            let claimed = rt.ctx.poll_reconciliation(LaneId::Answer, 1, true).unwrap();
+            assert_eq!(
+                claimed, 1,
+                "Strict blocking-only recovery must dispatch Fair row 500"
+            );
+            let wait_500 = tokio::time::Instant::now() + Duration::from_secs(3);
+            while job500_hits.load(Ordering::Relaxed) == 0 && tokio::time::Instant::now() < wait_500
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(job500_hits.load(Ordering::Relaxed) >= 1);
+            rt.ctx.config.capabilities.answer.mode = Mode::Off;
+        }
+    }
+
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Answer, &rt.ctx)
+            .unwrap()
+    );
+    let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let judge_req = serde_json::json!({
+        "kind": "grade",
+        "assignment": "asgn-target-page2",
+        "epoch": 500
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO operations (id, kind, work_key, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
+         VALUES (301, 'judge', 'asgn-target-page2', 'prepared', ?1, ?2, ?2, ?2, ?3, 1, 1)",
+        rusqlite::params![judge_req, t0 - 10, ctrl_gen],
+    )
+    .unwrap();
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    let judge_rev = rt.ctx.config.lane_revision(LaneId::Judge).unwrap();
+    db.execute(
+        "UPDATE operations SET state='loop_active', revision=?1 WHERE id=301",
+        [&judge_rev],
+    )
+    .unwrap();
+    assert!(
+        !rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    db.execute("UPDATE operations SET state='prepared' WHERE id=301", [])
+        .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO operation_evidence (operation_id, policy) VALUES (301, ?1)",
+        [serde_json::json!({"lane_revision": judge_rev}).to_string()],
+    )
+    .unwrap();
+    drop(db);
+    assert!(
+        rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    assert_eq!(
+        rt.lanes.read_source(LaneId::Judge),
+        Some(crate::runtime::read_adapter::SOURCE_TARGET)
+    );
+    let wait_p1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < wait_p1 {
+        rt.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        rt.lanes
+            .has_launchable_target(LaneId::Judge, &rt.ctx)
+            .unwrap()
+    );
+    rt.lanes.advance_lane(LaneId::Judge, &mut rt.ctx).unwrap();
+    assert_eq!(
+        rt.lanes.read_source(LaneId::Judge),
+        Some(crate::runtime::read_adapter::SOURCE_TARGET)
+    );
+    assert_eq!(
+        rt.lanes.judge.ordinary_inventory_flight_launch_order(),
+        None
     );
 
     rt.shutdown().await.unwrap();

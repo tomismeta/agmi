@@ -74,7 +74,7 @@ pub(crate) use reads::{
     HistoricalReceiptWitnessKey, HistoricalReceiptWitnessRing, LaneObservation,
     LaneObservationStamp, READ_SCHEDULE_SCHEMA, ReadKey, ReadScheduleLane, ReadScheduleSnapshot,
     ReconciliationPass, ReconciliationReadCompletion, ReconciliationSelectionMeta,
-    ReconciliationService,
+    ReconciliationService, RecoveryHeadOffer,
 };
 #[cfg(test)]
 pub(crate) use reads::{MAX_HISTORICAL_RECEIPT_WITNESSES, MAX_READ_SCHEDULE_BYTES};

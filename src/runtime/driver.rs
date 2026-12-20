@@ -1718,6 +1718,23 @@ impl HostContext {
         })
     }
 
+    /// Read-only canonical check matching `current_preparation` admissibility without retiring.
+    pub(in crate::runtime) fn is_current_preparation(
+        &self,
+        kind: LaneId,
+        op: &Operation,
+    ) -> Result<bool> {
+        if matches!(op.state.as_str(), "generating" | "loop_active") {
+            return Ok(false);
+        }
+        Ok(op.generation == self.store.control()?.generation
+            && self.config.mode(kind) != Mode::Off
+            && !(kind == LaneId::Judge && self.config.judging_assignment_excluded(&op.key))
+            && self
+                .store
+                .operation_config_current(&self.config, &self.store.operation_binding(op)?)?)
+    }
+
     pub(in crate::runtime) fn current_preparation(
         &mut self,
         kind: LaneId,
@@ -1728,13 +1745,7 @@ impl HostContext {
         if matches!(op.state.as_str(), "generating" | "loop_active") {
             return Ok(None);
         }
-        if op.generation != self.store.control()?.generation
-            || self.config.mode(kind) == Mode::Off
-            || (kind == LaneId::Judge && self.config.judging_assignment_excluded(&op.key))
-            || !self
-                .store
-                .operation_config_current(&self.config, &self.store.operation_binding(&op)?)?
-        {
+        if !self.is_current_preparation(kind, &op)? {
             let binding = self.store.operation_binding(&op)?;
             self.store
                 .retire_unsent(&binding, "unsent_admission_closed")?;
@@ -2504,21 +2515,21 @@ impl HostAccess {
                     }
                 }
                 if self.ctx.recovery[idx].reads.len() < 2 {
-                    let eph_copy = *self.ctx.planner.ephemeral_traversal_mut(
-                        group,
-                        blocked_mask,
-                        pressure_gen,
-                    );
-                    if let Some((due_s, is_blocking)) = self.ctx.store.recovery_head_offer(
+                    let eph =
+                        self.ctx
+                            .planner
+                            .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
+                    if let Some(offer) = self.ctx.store.recovery_head_offer(
                         &self.ctx.config,
                         lane,
                         now_s,
                         &mut self.ctx.reconciliation_pass,
                         blocked_mask,
-                        Some(eph_copy),
+                        Some(eph),
                         Some(&self.ctx.historical_receipts),
                         None,
                     )? {
+                        let (due_s, is_blocking) = offer.normal;
                         let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);
                         let latest_start_ms = if is_blocking {
                             pre_sample.now_tick
@@ -2608,48 +2619,55 @@ impl HostAccess {
         let now_s = now();
         let blocked_mask = self.ctx.protocol.blocked_classes_mask();
         let pressure_gen = self.ctx.protocol.pressure_generation();
-        let mut head_offers: [Option<(i64, bool)>; LaneId::COUNT] = [None; LaneId::COUNT];
-        let mut schedule_meta_updated = false;
+        let mut head_offers: [Option<crate::store::RecoveryHeadOffer>; LaneId::COUNT] =
+            [None; LaneId::COUNT];
         for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
             if self.ctx.recovery[idx].reads.len() >= 2 {
                 continue;
             }
             if let Some(plan) = self.ctx.once.as_ref() {
                 if !plan.lane(lane).recovery.is_empty() {
-                    head_offers[idx] = Some((now_s, true));
+                    head_offers[idx] = Some(crate::store::RecoveryHeadOffer {
+                        normal: (now_s, true),
+                        blocking: Some(now_s),
+                    });
                 }
             } else {
                 let group = crate::runtime::read_adapter::lane_group(lane);
-                let eph_copy =
-                    *self
-                        .ctx
-                        .planner
-                        .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
                 let mut head_meta = crate::store::ReconciliationSelectionMeta::default();
-                head_offers[idx] = self.ctx.store.recovery_head_offer(
-                    &self.ctx.config,
-                    lane,
-                    now_s,
-                    &mut self.ctx.reconciliation_pass,
-                    blocked_mask,
-                    Some(eph_copy),
-                    Some(&self.ctx.historical_receipts),
-                    Some(&mut head_meta),
-                )?;
+                let offer = {
+                    let eph =
+                        self.ctx
+                            .planner
+                            .ephemeral_traversal_mut(group, blocked_mask, pressure_gen);
+                    self.ctx.store.recovery_head_offer(
+                        &self.ctx.config,
+                        lane,
+                        now_s,
+                        &mut self.ctx.reconciliation_pass,
+                        blocked_mask,
+                        Some(eph),
+                        Some(&self.ctx.historical_receipts),
+                        Some(&mut head_meta),
+                    )?
+                };
+                head_offers[idx] = offer;
                 for (op_id, due_at) in head_meta.delayed_historical {
                     self.ctx
                         .historical_receipts
                         .set_verified_due_at(op_id, Some(due_at));
-                    schedule_meta_updated = true;
                 }
-                for op_id in head_meta.promoted_ops {
-                    self.ctx.historical_receipts.invalidate_operation(op_id);
-                    schedule_meta_updated = true;
+                if !head_meta.promoted_ops.is_empty() {
+                    for op_id in head_meta.promoted_ops {
+                        self.ctx.historical_receipts.invalidate_operation(op_id);
+                    }
+                    self.ctx
+                        .planner
+                        .ephemeral_traversal_mut(group, blocked_mask, pressure_gen)
+                        .reset();
+                    self.ctx.wake.notify_one();
                 }
             }
-        }
-        if schedule_meta_updated {
-            self.ctx.publish_read_schedule_out_of_band()?;
         }
         let mut remaining = [true; LaneId::COUNT];
         let mut result: Result<()> = Ok(());
@@ -2665,10 +2683,17 @@ impl HostAccess {
             let blocking_only = self.ctx.once.is_none() && active_recovery >= background_cap;
             let mut offers = [None; LaneId::COUNT];
             for (idx, &active) in remaining.iter().enumerate() {
+                let Some(offer) = head_offers[idx] else {
+                    continue;
+                };
+                let selected = if blocking_only {
+                    offer.blocking.map(|due_s| (due_s, true))
+                } else {
+                    Some(offer.normal)
+                };
                 if active
                     && self.ctx.recovery[idx].reads.len() < 2
-                    && let Some((due_s, is_blocking)) = head_offers[idx]
-                    && (!blocking_only || is_blocking)
+                    && let Some((due_s, is_blocking)) = selected
                 {
                     let lane = LaneId::ALL[idx];
                     let due_ms = u64::try_from(due_s).unwrap_or(0).saturating_mul(1_000);

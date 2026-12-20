@@ -4430,15 +4430,18 @@ def _run_cases_17_20(
                 lanes = {l["lane"]: l for l in rs.get("lanes", []) if isinstance(l, dict) and "lane" in l}
                 j = lanes.get("judge")
                 recheck = j.get("earliest_historical_recheck_at") or 0 if j else 0
-                return j is not None and (j.get("historical_count") or 0) >= 1 and (t19 + 290) <= recheck <= (t19 + 330)
+                return j is not None and (j.get("historical_count") or 0) >= 1 and recheck == row[1] + 300
             try:
                 wait_until(c19_receipt_committed, 12.0, c19_proc, "case 19 candidate historical elective deferral (+300s tier-1) committed")
                 # Verify R1-07 live: historical-only ordinary summary surfaces in `reads` without promoting `status` to `scheduled_idle`.
                 c19_reads = run_json(cand, ["--config", str(c19_cfg), "reads"], expect_ok=True)["data"]
                 rs_rows = {r["lane"]: r for r in c19_reads.get("read_schedule", []) if isinstance(r, dict) and "lane" in r}
                 check("judge" in rs_rows and rs_rows["judge"].get("state") == "ordinary" and rs_rows["judge"].get("historical_count", 0) >= 1, f"case 19 reads missing historical-only ordinary judge entry: {rs_rows}")
+                c19_con = sqlite3.connect(c19_st / "state.sqlite3")
+                op101_last_ok = c19_con.execute("SELECT last_success_at FROM read_state WHERE operation_id=101").fetchone()[0]
+                c19_con.close()
                 recheck_ts = rs_rows["judge"].get("earliest_historical_recheck_at") or 0
-                check((t19 + 290) <= recheck_ts <= (t19 + 330), f"case 19 expected +300s tier-1 historical recheck window, got delta={recheck_ts - t19}s")
+                check(recheck_ts == op101_last_ok + 300, f"case 19 expected exact +300s tier-1 historical recheck ({op101_last_ok + 300}), got {recheck_ts}")
                 c19_status = run_json(cand, ["--config", str(c19_cfg), "status"], expect_ok=True)["data"]
                 check("observation_schedule" not in c19_status["work"]["judge"], f"case 19 historical-only judge promoted to scheduled_idle in status: {c19_status['work']['judge']}")
                 # Wait past Judge's 2s retry cadence while live to confirm Op 101 stays deferred (zero re-poll).
@@ -4781,13 +4784,15 @@ def _run_cases_17_20(
                 c_state["hold_release"].set()
                 c20_cfg.write_text(c20_raw_cfg)
 
-            # Both binaries recover cleanly with zero leaked locks or permanent cooldown.
-            for bin_path, lbl in ((prior, "prior"), (cand, "cand")):
-                con = sqlite3.connect(c20_st / "state.sqlite3")
-                con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
-                con.execute("UPDATE read_state SET local_next_at=0, failures=0, last_failure_at=NULL WHERE purpose='discovery'")
-                con.commit()
-                con.close()
+            # First recover candidate directly after SIGKILL with ZERO SQLite tampering (no lock or
+            # backoff edits) to prove durable backoff has already elapsed and no in-flight lock leaked;
+            # then expire only the ordinary schedule (preserving read_state) so prior also recovers cleanly.
+            for idx_rec, (bin_path, lbl) in enumerate(((cand, "cand"), (prior, "prior"))):
+                if idx_rec > 0:
+                    con = sqlite3.connect(c20_st / "state.sqlite3")
+                    con.execute("UPDATE schedule SET next_at=0 WHERE kind IN ('answer','mine')")
+                    con.commit()
+                    con.close()
                 with c_lock:
                     ch_b = c_state["challenge_hits_a"]
                 run_json(bin_path, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)

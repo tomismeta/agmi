@@ -38,33 +38,74 @@ impl NoEchoGuard {
     }
 
     pub(crate) fn wait_readable(&self, timeout: Duration) -> io::Result<bool> {
-        let fd = self.file.as_raw_fd();
-        if fd < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid terminal descriptor",
-            ));
-        }
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout_ms = if timeout.is_zero() {
-            0
-        } else {
-            i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX)
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ready < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+        wait_fd_readable(self.file.as_raw_fd(), timeout)
     }
 
     pub(crate) fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_fd_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid terminal descriptor",
+        ));
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = if timeout.is_zero() {
+        0
+    } else {
+        i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX)
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (pfd.revents & libc::POLLNVAL) != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    Ok(ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn wait_fd_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
+    // macOS/BSD `poll(2)` does not support `/dev/tty` and immediately returns
+    // `POLLNVAL`, so keep `select(2)` on non-Linux Unix targets.
+    if fd < 0 || (fd as usize) >= libc::FD_SETSIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "terminal descriptor exceeds FD_SETSIZE",
+        ));
+    }
+    let mut readable = unsafe { std::mem::zeroed::<libc::fd_set>() };
+    unsafe {
+        libc::FD_ZERO(&mut readable);
+        libc::FD_SET(fd, &mut readable);
+    }
+    let mut tv = libc::timeval {
+        tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    let ready = unsafe {
+        libc::select(
+            fd + 1,
+            &mut readable,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut tv,
+        )
+    };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ready > 0)
 }
 
 #[cfg(unix)]
@@ -112,5 +153,35 @@ impl Drop for SignalGuard {
                 libc::sigaction(*signal, prev, std::ptr::null_mut());
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    #[test]
+    fn wait_fd_readable_handles_timeout_ready_and_invalid_fd() {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let mut writer = unsafe { File::from_raw_fd(fds[1]) };
+        let _reader = unsafe { File::from_raw_fd(read_fd) };
+
+        assert!(
+            !wait_fd_readable(read_fd, Duration::from_millis(15)).unwrap(),
+            "empty pipe must time out cleanly without spinning"
+        );
+        writer.write_all(b"x").unwrap();
+        assert!(
+            wait_fd_readable(read_fd, Duration::from_millis(50)).unwrap(),
+            "readable pipe must report ready"
+        );
+        assert!(
+            wait_fd_readable(-1, Duration::from_millis(5)).is_err(),
+            "negative descriptor must fail closed"
+        );
     }
 }

@@ -78,6 +78,23 @@ pub(crate) enum ReconciliationService {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryHeadOffer {
+    /// Exact next claimable candidate `(due_at, blocking)` under normal (`!blocking_only`) dispatch.
+    pub(crate) normal: (i64, bool),
+    /// Exact first blocking candidate `due_at` under `blocking_only` outside-cap dispatch.
+    pub(crate) blocking: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReconciliationCursorMode {
+    /// Full claim selection: persist cursor updates and reset ephemeral state when unblocked.
+    Persist,
+    /// Arbitration peek: zero cursor writes when any eligible candidate exists; persist only
+    /// empty-page traversal progress when an entire bounded 64-row page had zero matches.
+    PeekAdvanceEmpty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReconciliationCandidate {
     pub(crate) id: i64,
     pub(crate) service: ReconciliationService,
@@ -632,6 +649,17 @@ pub(crate) struct ReconciliationPass {
     )>,
     database_stamp: Option<(u64, i64)>,
     invalidated: bool,
+}
+
+#[cfg(test)]
+impl ReconciliationPass {
+    pub(crate) fn lane_cached(&self, lane: LaneId) -> bool {
+        self.lanes[inspection::lane_index(lane)].is_some()
+    }
+
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated
+    }
 }
 
 #[derive(Default)]
@@ -1485,10 +1513,12 @@ impl Store {
         Ok(true)
     }
 
-    /// Read-only recovery head offer derived from the exact bounded reconciliation
-    /// selection predicates (R1-01 / R1-06 / P2-02): respects in-flight, server/retained
-    /// floors, request restrictions, settlement closure, historical deferral, and proven
-    /// blocking-current status without consuming persisted cursors or ephemeral traversal state.
+    /// Recovery head offer derived from the exact bounded reconciliation selection
+    /// predicates (R1-01 / R1-06 / P2-02): respects in-flight, server/retained floors,
+    /// request restrictions, settlement closure, historical deferral, and authoritative
+    /// blocking-current status. Never consumes an eligible candidate; advances bounded
+    /// traversal cursors only past an entirely ineligible 64-row page so newer ineligible
+    /// work cannot starve older eligible recovery rows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn recovery_head_offer(
         &self,
@@ -1497,33 +1527,29 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
         blocked_mask: u8,
-        ephemeral: Option<crate::runtime::read_planner::EphemeralPartialTraversal>,
+        ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
         witnesses: Option<&HistoricalReceiptWitnessRing>,
         meta: Option<&mut ReconciliationSelectionMeta>,
-    ) -> Result<Option<(i64, bool)>> {
-        let mut eph_peek = ephemeral;
+    ) -> Result<Option<RecoveryHeadOffer>> {
         let candidates = self.reconciliation_select_candidates_in(
             config,
             lane,
             at,
             pass,
             blocked_mask,
-            eph_peek.as_mut(),
+            ephemeral,
             witnesses,
             meta,
-            false,
+            ReconciliationCursorMode::PeekAdvanceEmpty,
         )?;
-        if let Some(blocking_head) = candidates
-            .iter()
-            .filter(|c| c.blocking)
-            .min_by_key(|c| c.due_at)
-        {
-            return Ok(Some((blocking_head.due_at, true)));
-        }
-        Ok(candidates
-            .iter()
-            .min_by_key(|c| c.due_at)
-            .map(|c| (c.due_at, false)))
+        let Some(first) = candidates.first() else {
+            return Ok(None);
+        };
+        let blocking = candidates.iter().find(|c| c.blocking).map(|c| c.due_at);
+        Ok(Some(RecoveryHeadOffer {
+            normal: (first.due_at, first.blocking),
+            blocking,
+        }))
     }
 
     /// Return the latest Mine operation ID for `epoch` iff its state is completed/confirmed/final.
@@ -2127,7 +2153,7 @@ impl Store {
             ephemeral,
             witnesses,
             meta,
-            true,
+            ReconciliationCursorMode::Persist,
         )?
         .into_iter()
         .map(|cand| {
@@ -2556,7 +2582,7 @@ impl Store {
                 ephemeral,
                 witnesses,
                 meta,
-                true,
+                ReconciliationCursorMode::Persist,
             )?
             .into_iter()
             .map(|c| (c.id, c.service))
@@ -2571,10 +2597,10 @@ impl Store {
         at: i64,
         pass: &mut ReconciliationPass,
         blocked_classes_mask: u8,
-        mut ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
+        ephemeral: Option<&mut crate::runtime::read_planner::EphemeralPartialTraversal>,
         witnesses: Option<&HistoricalReceiptWitnessRing>,
         mut meta: Option<&mut ReconciliationSelectionMeta>,
-        persist_cursors: bool,
+        cursor_mode: ReconciliationCursorMode,
     ) -> Result<Vec<ReconciliationCandidate>> {
         const AGGREGATE_BLOCKED_BIT: u8 = 1 << 7;
         let blocked_job =
@@ -2582,7 +2608,6 @@ impl Store {
         let blocked_receipt =
             (blocked_classes_mask & (1 << crate::runtime::read_adapter::CLASS_RECEIPT)) != 0;
         let aggregate_blocked = (blocked_classes_mask & AGGREGATE_BLOCKED_BIT) != 0;
-
         // Pre-selection pressure gate (H1): when aggregate or both recovery classes are
         // blocked, skip selection completely with ZERO SQLite cursor writes.
         if aggregate_blocked || (blocked_job && blocked_receipt) {
@@ -2590,17 +2615,20 @@ impl Store {
         }
 
         let partial_class = blocked_job ^ blocked_receipt;
-        if persist_cursors
+        let persist_all = cursor_mode == ReconciliationCursorMode::Persist;
+        let mut eph_work = ephemeral.as_deref().copied();
+        if persist_all
             && !partial_class
-            && let Some(eph) = ephemeral.as_deref_mut()
+            && let Some(eph) = eph_work.as_mut()
         {
             eph.reset();
         }
 
         // Selection may advance past ineligible rows, but only a successful
-        // claim may consume an eligible fair or missing candidate. Read-only
-        // peeks (`persist_cursors == false`) use a deferred snapshot with zero writes.
-        let behavior = if persist_cursors {
+        // claim may consume an eligible fair or missing candidate. Arbitration
+        // peeks run on a deferred snapshot and commit empty-page cursor progress
+        // only in a separate immediate transaction when zero candidates matched.
+        let behavior = if persist_all {
             TransactionBehavior::Immediate
         } else {
             TransactionBehavior::Deferred
@@ -2645,6 +2673,7 @@ impl Store {
         let mut stmt = self.db.prepare(&reconciliation_sql)?;
         let mut tx_state = SelectionDecayTxState::default();
         let lane_idx = inspection::lane_index(lane);
+        let mut uncached_blocking_ctx: Option<projection::RemoteWorkContext> = None;
         type PagePick = (Option<(i64, i64, bool)>, i64);
         let mut select = |cursor: i64, exclude: i64, missing_only: bool| -> Result<PagePick> {
             let mut page = |ceiling| -> Result<PagePick> {
@@ -2708,21 +2737,17 @@ impl Store {
                                 let row_due_at = fact.read.map_or(fact.next_at, |r| {
                                     fact.next_at.max(r.local).max(r.server).max(r.retained)
                                 });
-                                let blocking = fact.state != "confirmed"
-                                    && pass.lanes[lane_idx].as_ref().map_or_else(
-                                        || {
-                                            fact.epoch.is_none()
-                                                || snapshot.latest_epoch.is_none()
-                                                || fact.epoch == snapshot.latest_epoch
-                                                || config.participation(lane).mode
-                                                    == crate::config::ParticipationMode::Strict
-                                        },
-                                        |l| {
-                                            !l.context
-                                                .nonblocking(&fact.state, fact.epoch, &fact.key)
-                                                .unwrap_or(false)
-                                        },
-                                    );
+                                let cached_ctx = (!pass.invalidated)
+                                    .then(|| pass.lanes[lane_idx].as_ref().map(|l| &l.context))
+                                    .flatten();
+                                let blocking = self.classify_candidate_blocking(
+                                    config,
+                                    lane,
+                                    at,
+                                    &fact,
+                                    cached_ctx,
+                                    &mut uncached_blocking_ctx,
+                                )?;
                                 candidate = Some((id, row_due_at, blocking));
                                 break;
                             }
@@ -2730,21 +2755,17 @@ impl Store {
                                 let row_due_at = fact.read.map_or(fact.next_at, |r| {
                                     fact.next_at.max(r.local).max(r.server).max(r.retained)
                                 });
-                                let blocking = fact.state != "confirmed"
-                                    && pass.lanes[lane_idx].as_ref().map_or_else(
-                                        || {
-                                            fact.epoch.is_none()
-                                                || snapshot.latest_epoch.is_none()
-                                                || fact.epoch == snapshot.latest_epoch
-                                                || config.participation(lane).mode
-                                                    == crate::config::ParticipationMode::Strict
-                                        },
-                                        |l| {
-                                            !l.context
-                                                .nonblocking(&fact.state, fact.epoch, &fact.key)
-                                                .unwrap_or(false)
-                                        },
-                                    );
+                                let cached_ctx = (!pass.invalidated)
+                                    .then(|| pass.lanes[lane_idx].as_ref().map(|l| &l.context))
+                                    .flatten();
+                                let blocking = self.classify_candidate_blocking(
+                                    config,
+                                    lane,
+                                    at,
+                                    &fact,
+                                    cached_ctx,
+                                    &mut uncached_blocking_ctx,
+                                )?;
                                 candidate = Some((id, row_due_at, blocking));
                                 break;
                             }
@@ -2780,7 +2801,7 @@ impl Store {
                 // Partial-class ephemeral traversal (H3): keep descending pagination progress
                 // in memory so blocked heads do not starve older eligible opposite-class rows,
                 // and NEVER advance persisted `head_cursor` or `recent_cursor` past blocked work.
-                let cursor = if let Some(eph) = ephemeral.as_deref_mut() {
+                let cursor = if let Some(eph) = eph_work.as_mut() {
                     if newest > eph.seen_newest_id {
                         eph.seen_newest_id = newest;
                         eph.recent_continuation_cursor = 0;
@@ -2798,7 +2819,7 @@ impl Store {
                     recent.1
                 };
                 let (candidate, last) = select(cursor, 0, false)?;
-                if let Some(eph) = ephemeral.as_deref_mut() {
+                if let Some(eph) = eph_work.as_mut() {
                     eph.recent_continuation_cursor =
                         candidate.map_or(last, |(id, _, _)| id.saturating_add(1));
                 }
@@ -2834,18 +2855,18 @@ impl Store {
         if fair.0 <= at {
             let exclude = candidates.first().map_or(0, |c| c.id);
             if partial_class {
-                let fair_start = ephemeral
-                    .as_deref()
+                let fair_start = eph_work
+                    .as_ref()
                     .filter(|e| e.fair_continuation_cursor > 0)
                     .map_or(fair.1, |e| e.fair_continuation_cursor);
                 let (ordinary, ordinary_last) = select(fair_start, exclude, false)?;
                 let historical = if missing.0 <= at && (!fair.2 || ordinary.is_none()) {
-                    let missing_start = ephemeral
-                        .as_deref()
+                    let missing_start = eph_work
+                        .as_ref()
                         .filter(|e| e.missing_continuation_cursor > 0)
                         .map_or(missing.1, |e| e.missing_continuation_cursor);
                     let (candidate, last) = select(missing_start, exclude, true)?;
-                    if let Some(eph) = ephemeral.as_deref_mut() {
+                    if let Some(eph) = eph_work.as_mut() {
                         eph.missing_continuation_cursor =
                             candidate.map_or(last, |(id, _, _)| id.saturating_add(1));
                     }
@@ -2853,27 +2874,25 @@ impl Store {
                 } else {
                     None
                 };
-                if let Some(eph) = ephemeral {
+                if let Some(eph) = eph_work.as_mut() {
                     eph.fair_continuation_cursor =
                         ordinary.map_or(ordinary_last, |(id, _, _)| id.saturating_add(1));
                 }
-                if let Some((id, row_due_at, _)) = historical.or(ordinary) {
-                    let (service, sched_due) = if historical.is_some() {
-                        (ReconciliationService::Missing, missing.0)
+                if let Some((id, row_due_at, selected_blocking)) = historical.or(ordinary) {
+                    let (service, sched_due, blocking) = if historical.is_some() {
+                        (ReconciliationService::Missing, fair.0.max(missing.0), false)
                     } else {
-                        (ReconciliationService::Fair, fair.0)
+                        (ReconciliationService::Fair, fair.0, selected_blocking)
                     };
                     candidates.push(ReconciliationCandidate {
                         id,
                         service,
                         due_at: row_due_at.max(sched_due),
-                        blocking: false,
+                        blocking,
                     });
                 }
             } else {
                 let (ordinary, ordinary_last) = select(fair.1, exclude, false)?;
-                // Missing work owns a separate descending walk. Alternation and
-                // its sparse service floor are independent of traversal progress.
                 let historical = if missing.0 <= at && (!fair.2 || ordinary.is_none()) {
                     let (candidate, last) = select(missing.1, exclude, true)?;
                     missing_cursor =
@@ -2884,17 +2903,17 @@ impl Store {
                 };
                 fair_cursor =
                     Some(ordinary.map_or(ordinary_last, |(id, _, _)| id.saturating_add(1)));
-                if let Some((id, row_due_at, _)) = historical.or(ordinary) {
-                    let (service, sched_due) = if historical.is_some() {
-                        (ReconciliationService::Missing, missing.0)
+                if let Some((id, row_due_at, selected_blocking)) = historical.or(ordinary) {
+                    let (service, sched_due, blocking) = if historical.is_some() {
+                        (ReconciliationService::Missing, fair.0.max(missing.0), false)
                     } else {
-                        (ReconciliationService::Fair, fair.0)
+                        (ReconciliationService::Fair, fair.0, selected_blocking)
                     };
                     candidates.push(ReconciliationCandidate {
                         id,
                         service,
                         due_at: row_due_at.max(sched_due),
-                        blocking: false,
+                        blocking,
                     });
                 }
             }
@@ -2906,7 +2925,11 @@ impl Store {
             candidates.swap(0, 1);
         }
         drop(stmt);
-        if persist_cursors {
+        let commit_cursors = persist_all || candidates.is_empty();
+        if commit_cursors && let (Some(dst), Some(updated)) = (ephemeral, eph_work) {
+            *dst = updated;
+        }
+        if persist_all {
             // Delay our cursor writes until all source reuse checks have finished.
             let before_writes = self.db.total_changes();
             if !partial_class {
@@ -2923,8 +2946,57 @@ impl Store {
             }
             self.reconciliation_own_writes(pass, before_writes);
             tx.commit()?;
+        } else if candidates.is_empty()
+            && !partial_class
+            && (recent_cursor.is_some()
+                || head_cursor.is_some()
+                || fair_cursor.is_some()
+                || missing_cursor.is_some())
+        {
+            // Release the deferred read snapshot before opening an immediate write
+            // transaction to advance past an entirely ineligible 64-row page.
+            drop(tx);
+            let write_tx =
+                rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+            let before_writes = self.db.total_changes();
+            for (name, cursor) in [
+                (&recent_name, recent_cursor),
+                (&head_name, head_cursor),
+                (&fair_name, fair_cursor),
+                (&missing_name, missing_cursor),
+            ] {
+                if let Some(cursor) = cursor {
+                    self.set_reconciliation_cursor(name, cursor)?;
+                }
+            }
+            self.reconciliation_own_writes(pass, before_writes);
+            write_tx.commit()?;
         }
         Ok(candidates)
+    }
+
+    fn classify_candidate_blocking(
+        &self,
+        config: &Config,
+        lane: LaneId,
+        at: i64,
+        fact: &inspection::PageFact,
+        cached_context: Option<&projection::RemoteWorkContext>,
+        uncached: &mut Option<projection::RemoteWorkContext>,
+    ) -> Result<bool> {
+        if fact.state == "confirmed" {
+            return Ok(false);
+        }
+        if let Some(ctx) = cached_context {
+            return Ok(ctx.blocking_current(config, &fact.state, fact.epoch, &fact.key));
+        }
+        if uncached.is_none() {
+            *uncached = Some(self.remote_observation_context(config, lane, at, true)?);
+        }
+        Ok(uncached
+            .as_ref()
+            .expect("initialized blocking context")
+            .blocking_current(config, &fact.state, fact.epoch, &fact.key))
     }
 
     pub(crate) fn manual_recovery_read_started(

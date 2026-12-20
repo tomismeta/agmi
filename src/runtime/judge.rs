@@ -129,6 +129,7 @@ struct JudgeRead {
     flight: ReadFlight,
     kind: JudgeReadKind,
     target: Option<Target>,
+    targeted: bool,
 }
 struct Selected {
     assignment: Assignment,
@@ -193,7 +194,7 @@ impl JudgeLane {
     }
     pub(super) fn read_source(&self) -> Option<u8> {
         self.read.as_ref().map(|r| {
-            if r.target.is_some() {
+            if r.targeted {
                 crate::runtime::read_adapter::SOURCE_TARGET
             } else {
                 crate::runtime::read_adapter::SOURCE_ORDINARY
@@ -206,6 +207,17 @@ impl JudgeLane {
             || !host.active(LaneId::Judge)?
         {
             return Ok(false);
+        }
+        if let Some(inv) = self
+            .inventory
+            .as_ref()
+            .filter(|inv| inv.target.is_some() && inv.more)
+        {
+            for source in inv.sources.iter().flatten() {
+                if host.scoped_observation_current(LaneId::Judge, &source.observation)? {
+                    return Ok(true);
+                }
+            }
         }
         if self.selected.is_none()
             && let Some(pending) = self.model.pending_work()
@@ -223,7 +235,7 @@ impl JudgeLane {
     }
     pub(super) fn ordinary_inventory_flight_launch_order(&self) -> Option<u64> {
         self.read.as_ref().and_then(|r| {
-            (matches!(r.kind, JudgeReadKind::Page { .. }) && r.target.is_none())
+            (matches!(r.kind, JudgeReadKind::Page { .. }) && !r.targeted)
                 .then_some(r.flight.launch_order)
         })
     }
@@ -670,6 +682,7 @@ impl JudgeLane {
                 flight,
                 kind: JudgeReadKind::Page { offset },
                 target: None,
+                targeted,
             });
             Ok(true)
         } else {
@@ -690,7 +703,8 @@ impl JudgeLane {
             None if self.target_cursor.is_some() => self.ordinary_offset.unwrap_or(0),
             None => services.inventory_offset()?,
         };
-        if let Some(flight) = services.begin_discovery(Some(offset), target.is_some())? {
+        let targeted = target.is_some();
+        if let Some(flight) = services.begin_discovery(Some(offset), targeted)? {
             if target.is_none() {
                 services.discovered()?;
             }
@@ -700,6 +714,7 @@ impl JudgeLane {
                 flight,
                 kind: JudgeReadKind::Page { offset },
                 target,
+                targeted,
             });
             Ok(true)
         } else {
@@ -1174,10 +1189,12 @@ impl JudgeLane {
                     if let Some(flight) =
                         services.begin_hydration(&id, inventory.target.is_none())?
                     {
+                        let targeted = inventory.target.is_some();
                         self.read = Some(JudgeRead {
                             flight,
                             kind: JudgeReadKind::Hydration { id },
                             target: None,
+                            targeted,
                         });
                         return Ok(());
                     }

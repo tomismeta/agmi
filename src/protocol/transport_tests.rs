@@ -2389,4 +2389,117 @@ mod authority_tests {
         );
         assert!(proto.reserve_read_lease(Endpoint::Job).is_some());
     }
+
+    #[tokio::test]
+    async fn f08_pre_response_stale_socket_stays_neutral_while_connect_outage_opens_breaker() {
+        use tokio::io::AsyncWriteExt;
+
+        // First server accepts a keep-alive request, then immediately closes the pooled socket
+        // before sending any bytes on the reused connection (stale pooled socket -> neutral).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+            let body = r#"{"state":"queued"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+            // Drop the pooled socket before a second request arrives, then close the next
+            // fresh connection immediately with zero response bytes as well.
+            drop(sock);
+            if let Ok((mut s2, _)) = listener.accept().await {
+                let _ = tokio::io::AsyncReadExt::read(&mut s2, &mut req).await;
+                drop(s2);
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.network.base_url = format!("http://{addr}");
+        cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+        let proto = Protocol::new(&cfg).unwrap();
+        let meta = RequestMeta {
+            request_id: "req-f08".into(),
+            database_id: "db".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Judge),
+            operation_id: None,
+            read_key: None,
+            binding_revision: None,
+            dispatch_sequence: None,
+        };
+
+        // Prime the keep-alive connection.
+        let l0 = proto.reserve_read_lease(Endpoint::Job).unwrap();
+        let _ = proto
+            .get_with_slot(
+                Endpoint::Job,
+                Some("job-prime"),
+                ReadDeadline::seconds(5).unwrap(),
+                meta.clone(),
+                Some(HeaderRestrictionsSlot::new()),
+                Some(proto.capture_fence_token()),
+                None,
+                Some(l0),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Reused pooled socket hits EOF / stale-connection error; must remain neutral.
+        let l1 = proto.reserve_read_lease(Endpoint::Job).unwrap();
+        let err = proto
+            .get_with_slot(
+                Endpoint::Job,
+                Some("job-stale"),
+                ReadDeadline::seconds(5).unwrap(),
+                meta.clone(),
+                Some(HeaderRestrictionsSlot::new()),
+                Some(proto.capture_fence_token()),
+                None,
+                Some(l1),
+            )
+            .await;
+        assert!(err.is_err(), "closed socket with zero bytes must fail read");
+        assert_eq!(
+            proto.blocked_classes_mask(),
+            0,
+            "F-08: stale/EOF pre-response socket failure must stay neutral"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+
+        // Now connect to an unbound refused port twice: genuine PreConnectFailure MUST open breaker.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let mut cfg_dead = Config::default();
+        cfg_dead.network.base_url = format!("http://{dead_addr}");
+        cfg_dead.network.trusted_origins = vec![cfg_dead.network.base_url.clone()];
+        let proto_dead = Protocol::new(&cfg_dead).unwrap();
+        for _ in 0..2 {
+            let l = proto_dead.reserve_read_lease(Endpoint::Job).unwrap();
+            let _ = proto_dead
+                .get_with_slot(
+                    Endpoint::Job,
+                    Some("job-refused"),
+                    ReadDeadline::seconds(2).unwrap(),
+                    meta.clone(),
+                    Some(HeaderRestrictionsSlot::new()),
+                    Some(proto_dead.capture_fence_token()),
+                    None,
+                    Some(l),
+                )
+                .await;
+        }
+        assert_ne!(
+            proto_dead.blocked_classes_mask(),
+            0,
+            "F-08: two genuine pre-connect outages MUST open the breaker"
+        );
+    }
 }
