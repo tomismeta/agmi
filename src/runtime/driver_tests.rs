@@ -5004,6 +5004,13 @@ async fn judge_target_launchability_parity_terminal_stale_and_hydration() {
         .origin_router()
         .open_aggregate_probe_ready_for_test();
     rt.plan().unwrap();
+    assert!(
+        !rt.lanes.has_read(LaneId::Judge)
+            && !rt.lanes.has_read(LaneId::Answer)
+            && !rt.lanes.has_read(LaneId::Mine)
+            && rt.ctx.staged_challenges.is_empty(),
+        "R6-L1/R8-L1: full rt.plan() after real operator pause must synchronously hold zero read flights across all lanes"
+    );
     assert_eq!(
         (
             tx_hits.load(Ordering::Relaxed),
@@ -5581,6 +5588,10 @@ async fn r7_wordless_selection_deferred_activity_and_mid_tick_off_reload() {
         .origin_router()
         .open_aggregate_probe_ready_for_test();
     rt.plan().unwrap();
+    assert!(
+        !rt.lanes.has_read(LaneId::Judge),
+        "R7-Terra/R8-L1: class-blocked hydration must synchronously hold no Judge read flight"
+    );
     let deferred_after = rt
         .ctx
         .request_activity_snapshot()
@@ -5715,6 +5726,114 @@ async fn r7_wordless_selection_deferred_activity_and_mid_tick_off_reload() {
     );
     rt2.shutdown().await.unwrap();
     r7m1_server.abort();
+
+    let r8_asgn_hits = Arc::new(AtomicUsize::new(0));
+    let r8_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r8_addr = r8_listener.local_addr().unwrap();
+    let r8_ah = Arc::clone(&r8_asgn_hits);
+    let r8_wid = wordless_id.clone();
+    let r8_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = r8_listener.accept().await else {
+                break;
+            };
+            let ah = Arc::clone(&r8_ah);
+            let wid = r8_wid.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.contains("/api/hosted/me") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"address":"poa1{}","registered":true}}"#,
+                            "1".repeat(32)
+                        ),
+                    )
+                } else if path.contains("/api/hosted/assignments") {
+                    ah.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"assignments":[{{"answer_txid":"{wid}","answer_epoch":500,"answer":"alpha","words":[]}}],"has_more":true}}"#
+                        ),
+                    )
+                } else {
+                    ("200 OK", r#"{}"#.to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let mut cfg3 = Config::default();
+    cfg3.network.base_url = format!("http://{r8_addr}");
+    cfg3.network.trusted_origins = vec![cfg3.network.base_url.clone()];
+    cfg3.capabilities.answer.mode = Mode::Off;
+    cfg3.capabilities.mine.mode = Mode::Off;
+    cfg3.capabilities.judge.mode = Mode::Active;
+    cfg3.capabilities.judge.schedule.poll_seconds = 300;
+    cfg3.capabilities.judge.schedule.retry_seconds = 1;
+    let (_tmp3, mut rt3, _stop3) = fixture_with(cfg3);
+    let t3 = now();
+    rt3.ctx.start_identity(LaneId::Judge).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt3.ctx.identity.is_some() && tokio::time::Instant::now() < dl {
+        rt3.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let db3 = rusqlite::Connection::open(rt3.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    db3.execute(
+        "INSERT OR REPLACE INTO schedule (kind, next_at, cursor) VALUES ('judge', ?1, 0)",
+        [t3 - 10],
+    )
+    .unwrap();
+    drop(db3);
+    rt3.plan().unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while rt3.lanes.has_read(LaneId::Judge) && tokio::time::Instant::now() < dl {
+        rt3.collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        r8_asgn_hits.load(Ordering::Relaxed),
+        1,
+        "R8-M1 setup: ordinary Judge must fetch initial partial page with wordless row"
+    );
+    let mut off_cfg = rt3.ctx.config.clone();
+    off_cfg.capabilities.judge.mode = Mode::Off;
+    std::fs::write(&rt3.ctx.config_path, toml::to_string(&off_cfg).unwrap()).unwrap();
+    rt3.plan().unwrap();
+    assert_eq!(
+        rt3.ctx.config.capabilities.judge.mode,
+        Mode::Off,
+        "R8-M1 setup: record_grade_abstention during prepare must reload judge.mode = Off"
+    );
+    assert!(
+        !rt3.lanes.has_read(LaneId::Judge),
+        "R8-M1: ordinary non-probe Judge pagination must not dispatch page 2 after mid-prepare Off reload"
+    );
+    rt3.collect().await.unwrap();
+    assert_eq!(
+        r8_asgn_hits.load(Ordering::Relaxed),
+        1,
+        "R8-M1: zero extra assignment HTTP requests may fire after mid-prepare Off reload"
+    );
+    rt3.shutdown().await.unwrap();
+    r8_server.abort();
 }
 
 #[cfg(unix)]

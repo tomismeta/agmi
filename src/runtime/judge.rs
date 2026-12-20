@@ -1153,6 +1153,7 @@ impl JudgeLane {
         }
         self.prepare(services)?;
         if !self.read_pending()
+            && services.config().mode != Mode::Off
             && self
                 .inventory
                 .as_ref()

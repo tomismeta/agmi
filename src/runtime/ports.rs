@@ -143,6 +143,9 @@ impl HostContext {
         targeted: bool,
         blocked_mask: u8,
     ) -> Result<bool> {
+        if self.config.capabilities.judge.mode == Mode::Off {
+            return Ok(false);
+        }
         if !targeted && offset.unwrap_or(0) == 0 {
             let backoff = self
                 .store
@@ -159,9 +162,7 @@ impl HostContext {
             return Ok(false);
         }
         if !self.endpoint_class_open(Endpoint::Assignments, blocked_mask) {
-            if self.controller && self.once.is_none() {
-                self.record_deferred_transition(Self::inventory_activity_kind(offset, targeted));
-            }
+            self.record_deferred_transition(Self::inventory_activity_kind(offset, targeted));
             return Ok(false);
         }
         Ok(true)
@@ -172,6 +173,9 @@ impl HostContext {
         ordinary: bool,
         blocked_mask: u8,
     ) -> Result<bool> {
+        if self.config.capabilities.judge.mode == Mode::Off {
+            return Ok(false);
+        }
         if ordinary
             && self
                 .once
@@ -190,9 +194,7 @@ impl HostContext {
             return Ok(false);
         }
         if !self.endpoint_class_open(Endpoint::ExplorerTx, blocked_mask) {
-            if self.controller && self.once.is_none() {
-                self.record_deferred_transition(crate::protocol::ActivityKind::Hydration);
-            }
+            self.record_deferred_transition(crate::protocol::ActivityKind::Hydration);
             return Ok(false);
         }
         Ok(true)
@@ -295,6 +297,9 @@ impl HostContext {
         offset: Option<u64>,
         targeted: bool,
     ) -> Result<Option<ReadFlight>> {
+        if self.config.capabilities.judge.mode == Mode::Off {
+            return Ok(None);
+        }
         let ordinary_first_page = !targeted && offset.unwrap_or(0) == 0;
         if ordinary_first_page {
             let backoff = self
@@ -325,6 +330,9 @@ impl HostContext {
         id: &str,
         ordinary: bool,
     ) -> Result<Option<ReadFlight>> {
+        if self.config.capabilities.judge.mode == Mode::Off {
+            return Ok(None);
+        }
         if ordinary
             && self
                 .once
