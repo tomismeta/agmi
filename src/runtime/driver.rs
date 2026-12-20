@@ -3128,12 +3128,11 @@ impl OncePlan {
                     )? <= entry_at,
                 model: runtime.config.mode(kind) == Mode::Active,
                 effect: runtime.config.mode(kind) == Mode::Active,
-                recovery: runtime
-                    .store
-                    .reconciliation_batch(&runtime.config, kind, &mut runtime.reconciliation_pass)?
-                    .into_iter()
-                    .map(|op| op.id)
-                    .collect(),
+                recovery: runtime.store.reconciliation_ids(
+                    &runtime.config,
+                    kind,
+                    &mut runtime.reconciliation_pass,
+                )?,
                 reads: Vec::new(),
                 hydrations: 0,
                 fresh: std::collections::HashSet::new(),
