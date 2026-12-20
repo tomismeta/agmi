@@ -5,7 +5,7 @@ set -euo pipefail
 if [[ ${AGMI_MUSL_FINAL_LINK:-} = 1 ]]; then
   unset AGMI_MUSL_FINAL_LINK
   exec "$AGMI_MUSL_CLANG" --target=x86_64-unknown-linux-musl \
-    "-fuse-ld=$AGMI_MUSL_LLD" "$@" -Wl,--gc-sections -Wl,--icf=safe \
+    "-fuse-ld=$AGMI_MUSL_LLD" "$@" -Wl,--gc-sections -Wl,--icf=safe -Wl,--no-eh-frame-hdr \
     -Xlinker -Map -Xlinker "$AGMI_MUSL_MAP"
 fi
 if [[ ${AGMI_MUSL_RUSTC_WRAPPER:-} = 1 ]]; then
@@ -21,9 +21,9 @@ if [[ ${AGMI_MUSL_RUSTC_WRAPPER:-} = 1 ]]; then
     done
     if [[ $name = agmi && $kind = bin ]]; then
         export AGMI_MUSL_FINAL_LINK=1
-        exec "$compiler" "$@" -C "linker=$AGMI_MUSL_SCRIPT"
+        exec "$compiler" "$@" -C force-unwind-tables=no -C "linker=$AGMI_MUSL_SCRIPT"
     fi
-    exec "$compiler" "$@"
+    exec "$compiler" "$@" -C force-unwind-tables=no
 fi
 
 if (( $# != 0 )); then
@@ -65,7 +65,7 @@ trap 'rm -rf "$proof"' EXIT
 export AGMI_MUSL_MAP="$proof/link.map"
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ZIG_LIB_DIR
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C force-unwind-tables=no'
+export RUSTFLAGS='-C force-unwind-tables=no'
 export CFLAGS_x86_64_unknown_linux_musl='-fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections'
 export LIBSQLITE3_FLAGS='-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX'
 export RUSTUP_TOOLCHAIN=$rust RUSTC="$sysroot/bin/rustc"
@@ -110,4 +110,5 @@ rust_info=$(rustc -Vv)
 } > "$proof/provenance.txt"
 mv "$AGMI_MUSL_MAP" "$CARGO_TARGET_DIR/agmi-linux-musl.map"
 mv "$proof/provenance.txt" "$CARGO_TARGET_DIR/agmi-linux-musl-provenance.txt"
+llvm-readelf -S "$binary" | awk '/\.(text|rodata|eh_frame|eh_frame_hdr|rela\.dyn|data\.rel\.ro)[[:space:]]/ { print }' || true
 printf 'Verified native musl malloc/free and static x86-64 ELF: %s\n' "$binary"

@@ -90,7 +90,7 @@ sha2 = "0.10"
 [profile.release]
 opt-level = "z"
 lto = "thin"
-codegen-units = 4
+codegen-units = 2
 panic = "abort"
 
 [lints.rust]

@@ -543,7 +543,7 @@ def seamless(binary, old, expected_old_hash, home, maintenance=False, config_onl
         else:
             command = ['strace', '-f', '-o', str(trace),
                        '-e', 'trace=rename,renameat,renameat2',
-                       '-e', 'inject=rename,renameat,renameat2:delay_exit=2s', *command]
+                       '-e', 'inject=rename,renameat,renameat2:delay_exit=500ms', *command]
         with (home / f'seamless-interrupted-{boundary}.stdout').open('w') as output, \
                 (home / f'seamless-interrupted-{boundary}.stderr').open('w') as errors:
             child = subprocess.Popen(command, stdout=output, stderr=errors,

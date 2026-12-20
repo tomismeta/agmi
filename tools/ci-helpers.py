@@ -105,8 +105,11 @@ def cmd_run_core_tests(args: argparse.Namespace) -> int:
     for key in sorted(EXPECTED_CORE_TEST_TARGETS):
         log_path = log_dir / f"{key.replace(':', '_')}.log"
         fh = log_path.open("wb")
+        cmd = [found[key]]
+        if key == "lib:agmi":
+            cmd.append("--test-threads=8")
         proc = subprocess.Popen(
-            [found[key]],
+            cmd,
             stdout=fh,
             stderr=subprocess.STDOUT,
             env=env,
