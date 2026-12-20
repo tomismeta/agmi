@@ -65,6 +65,8 @@ pub(crate) use epoch::EpochPageQuery;
 mod inspection;
 pub mod migration;
 mod projection;
+#[cfg(test)]
+pub(crate) use projection::REMOTE_CONTEXT_CONSTRUCTIONS;
 pub(crate) use projection::{JudgeInventory, judge_inventory};
 mod reads;
 mod schema;

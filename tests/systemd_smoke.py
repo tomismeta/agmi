@@ -70,8 +70,9 @@ def kill_process_group(child):
         try:
             os.killpg(child.pid, 0)
         except ProcessLookupError:
-            break
+            return
         time.sleep(0.01)
+    raise AssertionError(f'process group {child.pid} survived SIGKILL reap timeout')
 
 
 def systemctl(*words):

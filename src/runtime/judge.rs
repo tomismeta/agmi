@@ -226,9 +226,12 @@ impl JudgeLane {
         inv: &Inventory,
         target: &Target,
         host: &super::host::HostContext,
+        blocked_mask: u8,
     ) -> Result<bool> {
         let id = target.id();
-        if inv.skipped_ungradable.contains(id) {
+        if inv.skipped_ungradable.contains(id)
+            || !host.endpoint_class_open(crate::endpoints::Endpoint::ExplorerTx, blocked_mask)
+        {
             return Ok(false);
         }
         let mut any_current = false;
@@ -251,7 +254,41 @@ impl JudgeLane {
             Some(id),
         )
     }
-    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+    fn predict_target_step(
+        step: TargetStep,
+        effective_inventory: Option<&Inventory>,
+        inv_open: bool,
+        blocked_mask: u8,
+        host: &super::host::HostContext,
+    ) -> Result<(bool, bool)> {
+        use crate::decision::reconciliation::{JudgeAction, Page};
+        match step.action {
+            JudgeAction::Consume => {
+                if let Some(inv) = effective_inventory
+                    && let Some(target) = inv.target.as_ref()
+                    && Self::target_consume_would_hydrate(inv, target, host, blocked_mask)?
+                {
+                    return Ok((true, true));
+                }
+                Ok((false, true))
+            }
+            JudgeAction::ConfirmAbsent => Ok((false, true)),
+            JudgeAction::Pace => Ok((step.matched && step.more && step.current && inv_open, true)),
+            JudgeAction::Refresh => {
+                if step.matched && step.more && step.current && step.page == Page::Partial {
+                    Ok((inv_open, true))
+                } else {
+                    Ok((inv_open, false))
+                }
+            }
+            JudgeAction::Idle => Ok((false, false)),
+        }
+    }
+    pub(super) fn has_launchable_target(
+        &self,
+        host: &super::host::HostContext,
+        blocked_mask: u8,
+    ) -> Result<bool> {
         use crate::decision::reconciliation::{JudgeAction, Page, Target as KTarget};
         if self.read.is_some() || host.stopping() {
             return Ok(false);
@@ -283,7 +320,8 @@ impl JudgeLane {
             None
         };
         let active = host.active(LaneId::Judge)?;
-        let discovery_open = !host.discovery_backed_off(LaneId::Judge)?;
+        let inv_open = !host.discovery_backed_off(LaneId::Judge)?
+            && host.endpoint_class_open(crate::endpoints::Endpoint::Assignments, blocked_mask);
         let pending_cleared = if active
             && let Some(selected) = effective_selected
             && let Some(pending) = self.model.pending_work()
@@ -325,39 +363,17 @@ impl JudgeLane {
                     base_due,
                     host,
                 )?;
-                let (matched, page, current, more) =
-                    (step.matched, step.page, step.current, step.more);
-                match step.action {
-                    JudgeAction::Consume => {
-                        if let Some(inv) = effective_inventory
-                            && let Some(target) = inv.target.as_ref()
-                            && Self::target_consume_would_hydrate(inv, target, host)?
-                        {
-                            return Ok(true);
-                        }
-                        targeted_handled = true;
-                    }
-                    JudgeAction::ConfirmAbsent => {
-                        targeted_handled = true;
-                    }
-                    JudgeAction::Pace => {
-                        if matched && more && current && discovery_open {
-                            return Ok(true);
-                        }
-                        targeted_handled = true;
-                    }
-                    JudgeAction::Refresh => {
-                        if matched && more && current && page == Page::Partial {
-                            if discovery_open {
-                                return Ok(true);
-                            }
-                            targeted_handled = true;
-                        } else if discovery_open {
-                            return Ok(true);
-                        }
-                    }
-                    JudgeAction::Idle => {}
+                let (launchable, handled) = Self::predict_target_step(
+                    step,
+                    effective_inventory,
+                    inv_open,
+                    blocked_mask,
+                    host,
+                )?;
+                if launchable {
+                    return Ok(true);
                 }
+                targeted_handled = handled;
             }
         }
         if !targeted_handled
@@ -376,48 +392,31 @@ impl JudgeLane {
                 base_due,
                 host,
             )?;
-            let (matched, page, current, more) = (step.matched, step.page, step.current, step.more);
-            match step.action {
-                JudgeAction::Consume => {
-                    if let Some(inv) = effective_inventory
-                        && let Some(target) = inv.target.as_ref()
-                        && Self::target_consume_would_hydrate(inv, target, host)?
-                    {
-                        return Ok(true);
-                    }
-                    targeted_handled = true;
-                }
-                JudgeAction::ConfirmAbsent => {
-                    targeted_handled = true;
-                }
-                JudgeAction::Pace => {
-                    if matched && more && current && discovery_open {
-                        return Ok(true);
-                    }
-                    targeted_handled = true;
-                }
-                JudgeAction::Refresh => {
-                    if matched && more && current && page == Page::Partial {
-                        if discovery_open {
-                            return Ok(true);
-                        }
-                        targeted_handled = true;
-                    } else if discovery_open {
-                        return Ok(true);
-                    }
-                }
-                JudgeAction::Idle => {}
+            let (launchable, handled) =
+                Self::predict_target_step(step, effective_inventory, inv_open, blocked_mask, host)?;
+            if launchable {
+                return Ok(true);
             }
+            targeted_handled = handled;
         }
         if !targeted_handled
-            && discovery_open
             && host.config().capabilities.judge.mode != Mode::Off
             && let Some(inv) = effective_inventory
             && let Some(target) = inv.target.as_ref()
         {
             let (page, current) = Self::classify_target_page_with(inv, target, host)?;
             if inv.more && current && page == Page::Partial {
-                return Ok(true);
+                return Ok(inv_open);
+            }
+            if !active
+                && crate::decision::reconciliation::judge(
+                    target.kernel_kind(),
+                    page,
+                    current,
+                    false,
+                ) == JudgeAction::Consume
+            {
+                return Self::target_consume_would_hydrate(inv, target, host, blocked_mask);
             }
         }
         Ok(false)

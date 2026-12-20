@@ -98,6 +98,19 @@ impl HostContext {
                 <= cutoff
             && self.store.read_backoff(key)?.next_at <= cutoff)
     }
+    pub(in crate::runtime) fn endpoint_class_open(
+        &self,
+        endpoint: Endpoint,
+        blocked_mask: u8,
+    ) -> bool {
+        if !self.controller || self.once.is_some() {
+            return true;
+        }
+        let Some(class_id) = crate::runtime::read_adapter::endpoint_class(endpoint) else {
+            return true;
+        };
+        (blocked_mask & ((1u8 << 7) | (1u8 << class_id))) == 0
+    }
     pub(in crate::runtime) fn discovery_backed_off(&self, lane: LaneId) -> Result<bool> {
         let key = Self::discovery_key(lane);
         let endpoint = match lane {

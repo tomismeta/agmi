@@ -46,11 +46,16 @@ impl NativeLanes {
         }
     }
 
-    pub(super) fn has_launchable_target(&self, id: LaneId, host: &HostContext) -> Result<bool> {
+    pub(super) fn has_launchable_target(
+        &self,
+        id: LaneId,
+        host: &HostContext,
+        blocked_mask: u8,
+    ) -> Result<bool> {
         match id {
-            LaneId::Answer => self.answer.has_launchable_target(host),
-            LaneId::Judge => self.judge.has_launchable_target(host),
-            LaneId::Mine => self.mine.has_launchable_target(host),
+            LaneId::Answer => self.answer.has_launchable_target(host, blocked_mask),
+            LaneId::Judge => self.judge.has_launchable_target(host, blocked_mask),
+            LaneId::Mine => self.mine.has_launchable_target(host, blocked_mask),
         }
     }
 

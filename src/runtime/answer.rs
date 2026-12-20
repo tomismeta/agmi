@@ -66,10 +66,15 @@ impl AnswerLane {
             None => None,
         }
     }
-    pub(super) fn has_launchable_target(&self, host: &super::host::HostContext) -> Result<bool> {
+    pub(super) fn has_launchable_target(
+        &self,
+        host: &super::host::HostContext,
+        blocked_mask: u8,
+    ) -> Result<bool> {
         if self.read.is_some()
             || host.discovery_backed_off(LaneId::Answer)?
             || !host.active(LaneId::Answer)?
+            || !host.endpoint_class_open(crate::endpoints::Endpoint::Challenge, blocked_mask)
         {
             return Ok(false);
         }

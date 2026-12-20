@@ -409,7 +409,7 @@ impl Store {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static REMOTE_CONTEXT_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static REMOTE_CONTEXT_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Default)]
