@@ -6,6 +6,7 @@ if [[ ${AGMI_MUSL_FINAL_LINK:-} = 1 ]]; then
   unset AGMI_MUSL_FINAL_LINK
   exec "$AGMI_MUSL_CLANG" --target=x86_64-unknown-linux-musl \
     "-fuse-ld=$AGMI_MUSL_LLD" "$@" -Wl,--gc-sections -Wl,--icf=safe -Wl,--no-eh-frame-hdr \
+    "-Wl,-T,$AGMI_MUSL_DISCARD_LD" \
     -Xlinker -Map -Xlinker "$AGMI_MUSL_MAP"
 fi
 if [[ ${AGMI_MUSL_RUSTC_WRAPPER:-} = 1 ]]; then
@@ -63,6 +64,12 @@ rm -f "$CARGO_TARGET_DIR/agmi-linux-musl-provenance.txt" "$CARGO_TARGET_DIR/agmi
 proof=$(mktemp -d "$CARGO_TARGET_DIR/.musl-link.XXXXXXXX")
 trap 'rm -rf "$proof"' EXIT
 export AGMI_MUSL_MAP="$proof/link.map"
+export AGMI_MUSL_DISCARD_LD="$proof/discard-eh.ld"
+cat >"$AGMI_MUSL_DISCARD_LD" <<'EOF'
+SECTIONS {
+  /DISCARD/ : { *(.eh_frame) *(.eh_frame.*) *(.eh_frame_hdr) *(.gcc_except_table*) }
+} INSERT AFTER .text;
+EOF
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ZIG_LIB_DIR
 export RUSTFLAGS='-C force-unwind-tables=no'
