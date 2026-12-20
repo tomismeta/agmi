@@ -1,4 +1,3 @@
-//! Operator recovery inspection, refusal handling, and paged operation listing.
 use super::*;
 
 struct BatchAckResponse<'a> {
@@ -12,14 +11,12 @@ struct BatchAckResponse<'a> {
     ack_at: Option<i64>,
 }
 
-/// Hard ceiling on operations acknowledged in a single `recover ack --bucket` batch.
 pub const MAX_BULK_ACK_BATCH: usize = 500;
 const MAX_DURATION_SECONDS: u64 = 3_650 * 86_400;
 const MAX_PRELAUNCH_STORMS: usize = 10;
 const PRELAUNCH_STORM_MIN_ATTEMPTS: u64 = 5;
 const PRELAUNCH_STORM_WINDOW_SECONDS: i64 = 86_400;
 
-/// Parse a strict positive human duration string such as `30s`, `15m`, `6h`, `7d`, or bare seconds.
 pub fn parse_human_duration_seconds(raw: &str) -> Result<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -58,13 +55,10 @@ pub fn parse_human_duration_seconds(raw: &str) -> Result<u64> {
     Ok(secs)
 }
 
-/// Parse `--since` against the current wall-clock Unix timestamp.
 pub fn parse_since_timestamp_now(raw: &str) -> Result<i64> {
     parse_since_timestamp(raw, now())
 }
 
-/// Parse `--since` accepting either a relative lookback duration with unit (`30m`, `6h`, `7d`, `3600s`)
-/// or an explicit non-negative Unix timestamp in seconds.
 pub fn parse_since_timestamp(raw: &str, reference_now: i64) -> Result<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -191,8 +185,6 @@ fn safe_native_reason_code(value: &Value) -> Option<&'static str> {
         .map(crate::solver::contract::NativeReasonCode::as_str)
 }
 
-/// Closed allowlist for `operation_evidence.evidence` (`error_category` / `reason`)
-/// so unrecognized or corrupted journal text can never leak onto public diagnostic views.
 fn is_positive_outcome_label(label: &str) -> bool {
     matches!(
         label,
@@ -292,9 +284,6 @@ struct PlannedAckCandidate {
     binding_revision: Option<i64>,
 }
 
-/// Read-only preselected bulk-ack plan bound to verified journal file identity, an
-/// independent SQLite `PRAGMA data_version` change observer, and an O(1) change witness
-/// covering all eligibility inputs so writer-locked apply performs strictly O(<= 500) PK checks.
 pub struct BulkAckPlan {
     bucket: BulkAckBucket,
     candidates: Vec<PlannedAckCandidate>,
@@ -379,8 +368,6 @@ pub fn recovery_refusal_with_guard(
     store.resolve_refusal_with_guard(operation, &revision, token, guard)
 }
 
-/// Apply only the frozen preview. The stopped-writer guards and each operation's
-/// token determine whether that exact candidate can still be repaired.
 pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Result<Value> {
     let _configuration = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load_metadata(config_path)?;
@@ -414,8 +401,6 @@ pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Resul
     let eligible = apply["eligible"]
         .as_array()
         .context(RefusalRecoveryError("repair_report_invalid"))?;
-    // Writer acquisition may bind a new routing profile. That must not reset
-    // observations as a side effect of local identity normalization.
     if eligible.iter().any(|row| row["kind"] == "identity")
         && store.routing_status(&config)?["matches_config"] != true
     {
@@ -1217,8 +1202,6 @@ impl Store {
         Ok(json!({"operations":operations,"next_before":next_before}))
     }
 
-    /// Lazily evaluate whether a single bound `queued`/`unknown` operation is currently
-    /// dynamically retired after 14d+ 404 streak inside an already-open read snapshot.
     fn is_op_currently_retired_404(
         &self,
         config: &Config,
@@ -1392,9 +1375,6 @@ impl Store {
         Ok(json!({"grant_id":grant_id,"revoked":true,"revoked_at":revoked_at}))
     }
 
-    /// Capture an O(1) change witness covering every journal input that can affect bulk-ack
-    /// eligibility (authority, control, routing, applied runtime policy, judge participation,
-    /// lane observations, and PK high-water marks on operations and events).
     fn capture_bulk_ack_witness(&self) -> Result<BulkAckChangeWitness> {
         let identity = self.journal_identity()?;
         let (database_id, dispatch_sequence) = self.database_identity()?;
@@ -1512,8 +1492,6 @@ impl Store {
         let mut selected = Vec::new();
         let mut total_matching = 0usize;
         let mut truncated = false;
-        // Memoize per-epoch Answer permanent-ineligibility checks during read-only scan so
-        // multiple candidates in the same epoch never repeat epoch-wide sibling aggregates.
         let mut answer_epoch_ineligible: std::collections::HashMap<u64, bool> =
             std::collections::HashMap::new();
         let mut rows = stmt.query(params![lane.map(|l| l.as_str())])?;
@@ -1526,7 +1504,6 @@ impl Store {
             let updated_at: i64 = r.get(5)?;
             let policy_raw: Option<String> = r.get(6)?;
 
-            // Cheap exclusions FIRST before any expensive retry/history checks.
             let Some(kind) = parse_lane_id(&kind_raw) else {
                 continue;
             };
@@ -1535,8 +1512,6 @@ impl Store {
             {
                 continue;
             }
-            // Fast-path skip ONLY cleanly valid, duplicate-free, already-acknowledged policies
-            // (JSON null, strings, floats, booleans, oversized integers, or malformed JSON fail closed).
             if policy_raw.is_some()
                 && matches!(
                     parse_policy_ack_timestamp(policy_raw.as_deref(), id),
@@ -1585,9 +1560,6 @@ impl Store {
                 continue;
             }
 
-            // Strictly validate policy JSON, unique top-level keys, & absent-vs-present ack
-            // timestamp on every eligible historical op (refuses malformed JSON, non-object,
-            // JSON null, strings, floats, booleans, and oversized integers).
             let (_, existing_ack) = parse_policy_ack_timestamp(policy_raw.as_deref(), id)?;
             if existing_ack.is_some() {
                 continue;
@@ -1614,9 +1586,6 @@ impl Store {
         Ok((selected, count_all.then_some(total_matching), truncated))
     }
 
-    /// Collect bound `queued`/`unknown` operations whose current `binding_revision` is
-    /// dynamically retired after 14d+ 404 streak under canonical `SnapshotFacts::eval_polling_disposition`,
-    /// excluding bindings already acknowledged for the exact same `binding_revision`.
     fn collect_retired_404_ack_candidates(
         &self,
         config: &Config,
@@ -1842,8 +1811,6 @@ impl Store {
         })
     }
 
-    /// Enforce exact binding-witness parity between preview, preselection, and bounded apply
-    /// whenever an independent `.binding` exists for this account.
     fn check_bulk_ack_binding_parity(&self, config: &Config) -> Result<()> {
         if let Some(binding) = authority::read_binding(config)? {
             let state_location = fs::canonicalize(&config.state_dir)?
@@ -1862,11 +1829,6 @@ impl Store {
         Ok(())
     }
 
-    /// Read-only pre-selection of at most `MAX_BULK_ACK_BATCH` candidates bound to verified
-    /// journal file identity, a dedicated SQLite `PRAGMA data_version` change observer, and
-    /// an O(1) change witness covering every eligibility input. Executed OUTSIDE managed,
-    /// config-directory, admission, and writer locks so sparse or multi-epoch scans never
-    /// hold mutation locks.
     #[cfg(test)]
     pub(crate) fn preselect_historical_ack_plan_for_config(
         config: &Config,
@@ -1898,8 +1860,6 @@ impl Store {
             observer_data_version,
         ) = {
             let snapshot = observer.db.unchecked_transaction()?;
-            // Run read queries first to pin the exact WAL read snapshot before reading
-            // `PRAGMA data_version`, journal file identity, witness, and candidates.
             observer.check_config_identity(config)?;
             anyhow::ensure!(
                 observer.routing_matches_config(config)?,
@@ -1987,9 +1947,6 @@ impl Store {
         Self::preselect_historical_ack_plan_for_config(config, lane, older_than_seconds)
     }
 
-    /// Read-only preview of `recover ack --bucket <bucket> --dry-run`.
-    /// Validates account identity AND API routing match inside the read snapshot so preview
-    /// refuses whenever apply would.
     #[cfg(test)]
     pub(crate) fn preview_acknowledge_historical_batch(
         &self,
@@ -2048,13 +2005,6 @@ impl Store {
         }))
     }
 
-    /// Verify the preselected `BulkAckPlan` file identity, SQLite `PRAGMA data_version`
-    /// change observer, change witness, and time-sensitive Judge expiry, then point-check
-    /// strictly the frozen `<= MAX_BULK_ACK_BATCH` candidate PKs inside `BEGIN IMMEDIATE`
-    /// (strictly O(<= 500) PK rows examined under writer lock; zero epoch-wide sibling scans,
-    /// zero index backfills, and zero unbounded event-log pruning). Fails closed with zero
-    /// mutations on any database write, file replacement, expired Judge proof, malformed
-    /// policy or non-`i64` ack fields.
     #[cfg(test)]
     pub(crate) fn acknowledge_historical_batch_with_plan(
         &mut self,
@@ -2107,9 +2057,6 @@ impl Store {
             live_witness == plan_witness,
             "journal state changed during bulk acknowledgement preselection; rerun to reselect"
         );
-        // Verify that the preselection observer still points to the exact same un-moved
-        // file object AND that ZERO SQLite writes (including eventless in-place sibling
-        // updates such as `bound_job_expiry_conflict_revision`) committed since preselection.
         let observer_identity = observer.journal_identity().with_context(
             || "journal state changed during bulk acknowledgement preselection; rerun to reselect",
         )?;
@@ -2126,7 +2073,6 @@ impl Store {
             live_data_version == observer_data_version,
             "journal state changed during bulk acknowledgement preselection; rerun to reselect"
         );
-        // Release the read-only observer connection before mutating or committing.
         drop(observer);
 
         let at = now();
@@ -2224,7 +2170,6 @@ impl Store {
                     );
                 }
             }
-            // For Retired404, revalidate dynamic retirement inside the write transaction at commit time `at`.
             let retired_eval = if bucket == BulkAckBucket::Retired404 {
                 let facts_snapshot = inspection::SnapshotFacts::load(&tx, at)?;
                 let rt_policy =
@@ -2444,9 +2389,6 @@ impl Store {
         }))
     }
 
-    /// Convenience batch ack that pre-selects outside `BEGIN IMMEDIATE` and then applies
-    /// via O(1) file-identity + `PRAGMA data_version` + O(<= 500) PK-only verification under
-    /// `BEGIN IMMEDIATE`.
     #[cfg(test)]
     pub(crate) fn acknowledge_historical_batch(
         &mut self,
@@ -2458,10 +2400,6 @@ impl Store {
         self.acknowledge_historical_batch_with_plan(config, lane, older_than_seconds, plan)
     }
 
-    /// Read-only aggregation of recent (24h window) `prelaunch_failed` rows grouped by
-    /// `(kind, reason)` when `attempts >= PRELAUNCH_STORM_MIN_ATTEMPTS`. Pre-filters in SQL
-    /// and verifies in Rust strictly by retained failure completion timestamp
-    /// (`cutoff <= failure_at <= checked_at`) using closed enum allowlists.
     pub(crate) fn prelaunch_storms(&self) -> Result<Vec<Value>> {
         let snapshot = self.db.unchecked_transaction()?;
         let checked_at = now();
@@ -2470,8 +2408,6 @@ impl Store {
             snapshot.commit()?;
             return Ok(Vec::new());
         }
-        // Guarded SQL pre-filter on retained failure timestamp avoids deserializing historical
-        // rows outside the 24h window while never falling back to operation creation time.
         let failure_ts_expr = "COALESCE(
             CASE WHEN json_type(e.model_attempt,'$.completion.collected_at')='integer'
                   AND typeof(json_extract(e.model_attempt,'$.completion.collected_at'))='integer'
@@ -2564,13 +2500,6 @@ impl Store {
             .collect())
     }
 
-    /// Merge retained diagnostic observations by attributable observation timestamp using
-    /// strictly closed enum/static-label allowlists. Observations without an attributable
-    /// timestamp retain unknown timing (never synthesized from creation, update, read-start,
-    /// or cancellation timestamps) and cannot outrank dated observations; when undated and
-    /// dated observations coexist, `observations_ordered` is `false` so renderers do not
-    /// present a fake chronological timeline. Positive outcome reasons (`included`, `queued`,
-    /// `completed`) are separated into `last_outcome_reason` rather than `last_error_category`.
     fn build_triage_diagnostic_tail(
         evidence_observed_at: Option<i64>,
         evidence_raw: Option<&str>,
@@ -2636,9 +2565,6 @@ impl Store {
             }
         }
         dated.sort_by_key(|(ts, seq, _, _, _)| (*ts, *seq));
-        // Collapse a redundant bare-status `read_state` observation (seq=1, no error/outcome)
-        // that shares the exact timestamp and HTTP status with an `operation_evidence` entry
-        // (seq=0) so one successful receipt never synthesizes `200:included -> 200`.
         let op_ev_dated_statuses: Vec<(i64, u16)> = dated
             .iter()
             .filter(|(_, seq, _, _, _)| *seq == 0)
@@ -2707,9 +2633,6 @@ impl Store {
         }
     }
 
-    /// Read-only uncertainty triage grouped by current vs. historical, bound vs. unbound,
-    /// acknowledgement status, per-lane counts, oldest age, and safe recovery path.
-    /// Strictly informational; never mutates the ledger or authorizes replay.
     #[cfg(test)]
     pub(crate) fn uncertainty_triage(&self, config: &Config) -> Result<Value> {
         self.uncertainty_triage_filtered(config, TriageFilter::default())
@@ -2727,8 +2650,6 @@ impl Store {
         Ok(report)
     }
 
-    /// Compute the exact canonical disjoint `OperationalDisposition` inside an already-open
-    /// read snapshot transaction, sharing the exact classification rules of `uncertainty_triage`.
     pub(super) fn operational_disposition_in_tx(
         &self,
         config: &Config,
@@ -2928,12 +2849,6 @@ impl Store {
                                 .get::<_, Option<i64>>(1)?
                                 .and_then(|s| u16::try_from(s).ok());
                             let cat: Option<String> = r.get(2)?;
-                            // Match `health::api::project` provenance strictly: in `read_state`,
-                            // ONLY 2xx HTTP responses have an independent persisted timestamp
-                            // (`last_http_success_at`). Non-2xx HTTP status and `failure_category`
-                            // are updated across separate finish/evaluate transitions and never
-                            // inherit `last_failure_at`, eliminating misattribution under forward,
-                            // regressed, or same-second clocks.
                             let is_2xx = status.is_some_and(|s| (200..300).contains(&s));
                             if is_2xx {
                                 if cat.is_some() {
@@ -3234,8 +3149,6 @@ impl Store {
                     )?;
                     polling_retired = disp.retired;
                 }
-                // Dynamically revalidate binding-scoped retired_404 acknowledgement:
-                // honored ONLY while the exact same binding_revision stays dynamically retired.
                 let retired_acknowledged = polling_retired
                     && parse_policy_retired_binding_ack(row.policy_raw.as_deref(), id)
                         .ok()

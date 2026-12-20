@@ -1,4 +1,3 @@
-//! Read-only local epoch evidence and explicitly requested public-source refreshes.
 use crate::config::Config;
 use crate::protocol::reports::{self, ReportInterest, ReportSource};
 use crate::store::Store;
@@ -343,8 +342,6 @@ async fn persist_cache_bytes(
 pub const MAX_RECENT_EPOCHS: usize = 20;
 pub const MAX_AUTO_CLOSE_PROBES: usize = 4;
 
-/// Bounded local multi-epoch overview across the most recent distinct local work epochs.
-/// Never queries the network or guesses settlement close epochs.
 pub fn view_recent(
     config: &Config,
     count: usize,
@@ -392,9 +389,6 @@ pub fn view_recent(
     }))
 }
 
-/// Pure local view: missing/corrupt/foreign report cache is unavailable, never an account error.
-/// When neither selector is supplied, resolves the latest locally evidenced work epoch from the
-/// read-only store (returning an explicit unobserved/empty result if no local work exists yet).
 pub fn view(config: &Config, mut query: EpochQuery) -> Result<Value> {
     ensure!(
         (1..=100).contains(&query.limit) && query.before.is_none_or(|n| n > 0),
@@ -859,8 +853,6 @@ fn render_with_store(
     }
     Ok(output)
 }
-/// Explicit refresh only. Failures preserve every component's original last-good observation.
-/// Callers must return nonzero when refresh_ok is false, even with retained positive evidence.
 pub async fn refresh_with_plan(
     config: &Config,
     query: EpochQuery,
@@ -934,7 +926,7 @@ async fn refresh_with_source(
             ))
         })
         .await
-        .context("epoch interest task panicked")??; // Drop the read-only connection before HTTP.
+        .context("epoch interest task panicked")??;
     if need_discovery {
         query.work_epoch = resolved_work;
     }
@@ -1246,7 +1238,6 @@ async fn refresh_with_source(
         };
         apply(component, "raw", attempt, &mut errors);
     }
-    // Bounded retention preserves positives, explicitly marks partial coverage, and never asserts absence.
     let mut bytes = serde_json::to_vec(&cache)?;
     while bytes.len() > CACHE_BYTES {
         let settled = cache

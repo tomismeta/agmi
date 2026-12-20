@@ -20,15 +20,10 @@ pub(in crate::runtime) enum Target {
     Prepared(Box<Operation>),
     Pending(PendingWorkKey),
 }
-/// Retained challenge hint for discovery and single-shot preflight revalidation.
-/// Deliberately type-distinct from `FreshSubmissionProof` so cached observations
-/// can never satisfy final submission (`Target::Prepared`).
 struct CachedChallengeHint {
     challenge: Challenge,
     observation: Observation,
 }
-/// Fresh `/challenge` proof obtained exclusively from a dedicated `Target::Prepared`
-/// fetch immediately before emitting a dispatchable `ReadyEffect`.
 struct FreshSubmissionProof {
     challenge: Challenge,
     observation: Observation,
@@ -210,16 +205,11 @@ impl AnswerLane {
         else {
             return Ok(None);
         };
-        // Targeted read evidence never grants or rebases ordinary cadence, but an
-        // unanswered challenge may withdraw any active ordinary idle extension immediately.
         if !challenge.answered {
             services.withdraw_ordinary_idle_extension()?;
         }
         match target {
             Target::Prepared(op) => {
-                // M1: Always refresh or invalidate the cached preparation hint on every
-                // accepted targeted response so an epoch rollover or `answered=true`
-                // cannot leave a stale `self.observed` that restarts obsolete work.
                 if challenge.answered {
                     self.observed = None;
                 } else if services.observation_current(&observation)? {
@@ -412,8 +402,6 @@ impl AnswerLane {
                 }
             }
         }
-        // Revalidation may retire a superseded draft even when effect admission
-        // is closed. Capacity and dispatch floors do not invalidate reusable work.
         let preparation = services.preparation()?;
         if let Some(op) = preparation
             && self.ready.is_none()
@@ -520,8 +508,6 @@ impl AnswerLane {
                 Err(error) => return Err(error),
             }
         };
-        // M1: Preserve exact single-shot launch parity by consuming the cached hint once
-        // single-shot preparation starts; AnswerLoop retains `self.observed` across outages.
         if begun && !services.answerloop_enabled() {
             self.observed = None;
         }
@@ -813,7 +799,6 @@ mod tests {
             serde_json::to_value(runtime.challenge_input(lane, &challenge).unwrap()).unwrap();
         let observed = observation(&runtime, lane);
         let journal = store(&mut runtime);
-        // Only the targeted refresh should run, not the ordinary read.
         journal.defer(lane, 3600).unwrap();
         let mut op = journal
             .seed_operation_for_test(

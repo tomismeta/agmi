@@ -223,7 +223,6 @@ fn recovery_round_robin_is_lane_owned_and_includes_off_finality() {
         .reconciliation_batch(&config, LaneId::Judge, &mut Default::default())
         .unwrap();
     assert_eq!(batch.len(), 2);
-    // Newest-first service with a fair cursor that cannot be overtaken.
     assert_eq!(batch[0].id, ids[3]);
     assert_eq!(batch[1].id, ids[2]);
     for op in &batch {
@@ -241,7 +240,6 @@ fn recovery_round_robin_is_lane_owned_and_includes_off_finality() {
                 .unwrap()
         );
     }
-    // Both slots are durably occupied until their reads finish or fail.
     assert!(
         store
             .reconciliation_batch(&config, LaneId::Judge, &mut Default::default())
@@ -258,8 +256,6 @@ fn recovery_round_robin_is_lane_owned_and_includes_off_finality() {
     drop(store);
     let mut store = Store::open(&config).unwrap();
     store.recover().unwrap();
-    // Occupied slots are not refunded by restart: recovery clears in-flight
-    // reads but the durable service reservation stands.
     assert!(
         store
             .reconciliation_batch(&config, LaneId::Judge, &mut Default::default())
@@ -609,11 +605,8 @@ fn mining_interval_starts_at_first_dispatch_not_preparation_or_retry() {
     let mut mine = prepared(&mut store, LaneId::Mine, 11);
     assert!(store.dispatch_intent(&mut mine, &config).unwrap());
     let due = store.participation_next_at(LaneId::Mine).unwrap();
-    // Persisted deadlines round upward so the interval cannot expire early.
     assert!((before + 3600..=now() + 3601).contains(&due));
 
-    // Proven nonacceptance permits this operation's retry even while the
-    // ordinary interval forbids creating another mining operation.
     mine.state = "retry".into();
     store.save(&mine, "submission_backoff").unwrap();
     config.capabilities.mine.schedule.interval_seconds = 7200;

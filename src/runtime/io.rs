@@ -194,7 +194,6 @@ impl Recovery {
                 .and_then(|hosted| hosted.class_settlement.clone());
             let response = runtime.finish_read(&read.flight, result)?;
             let flight_stamp = (read.flight.authority_epoch, read.flight.sequence);
-            // Safety floors are retained even when finish_read discards an obsolete response.
             if !runtime.store.read_current(&read.flight.key)? {
                 runtime.historical_receipts.finish_non_open(
                     read.op.id,
@@ -237,8 +236,6 @@ impl Recovery {
             return Ok(0);
         }
         let claimed_before = self.reads.len();
-        // Run-once owns its entry selection. Later fresh bindings must not
-        // displace that finite plan when the live priority order changes.
         let operations = if let Some(plan) = runtime.once.as_ref() {
             plan.lane(kind)
                 .recovery
@@ -329,7 +326,6 @@ impl Recovery {
                     (Endpoint::Receipt, _) => crate::protocol::ActivityKind::ReceiptCurrent,
                     _ => HostContext::infer_activity_kind(kind, &key, endpoint, None),
                 };
-                // Pure read-demand admission before lease & SQLite claim.
                 let demand = crate::runtime::read_adapter::build_recovery_demand(
                     &sample,
                     kind,
@@ -738,8 +734,6 @@ impl HostContext {
         }
     }
 
-    /// Persist restriction evidence from a completed assembled response and clear any redundant
-    /// slot copy before acknowledging the fence (poisoning fail-closed on SQLite ingest failure).
     pub(in crate::runtime) fn settle_assembled_header_restrictions(
         &self,
         slot: &crate::protocol::HeaderRestrictionsSlot,
@@ -756,10 +750,6 @@ impl HostContext {
         Ok(())
     }
 
-    /// Drain retained header restriction evidence from `slot` exactly once and persist it.
-    /// Acknowledges the fence only when `producer_stopped` is true AND ingest succeeded without
-    /// any prior ingest failure on this slot; poisons fail-closed on ingest failure or when
-    /// evidence was observed from an unfinished producer.
     pub(in crate::runtime) fn drain_and_settle_header_restrictions(
         &self,
         slot: &crate::protocol::HeaderRestrictionsSlot,
@@ -783,9 +773,6 @@ impl HostContext {
         Ok(())
     }
 
-    /// Drain any retained header restriction evidence from an aborted/cancelled read flight,
-    /// persist it to the store (releasing the `RetryAdmissionFence` pending counter only if the
-    /// producer has actually stopped), and cancel the matching ordinary or reconciliation flight.
     pub(in crate::runtime) fn cancel_read_flight(&mut self, flight: &ReadFlight) -> Result<()> {
         let ingest_result = self.drain_and_settle_header_restrictions(
             &flight.header_restrictions,
@@ -802,8 +789,6 @@ impl HostContext {
         cancel_result
     }
 
-    /// Abort an in-flight read up to `deadline`, finalizing any response that completed
-    /// before cancellation or otherwise draining header restrictions and cancelling the flight.
     pub(in crate::runtime) async fn abort_and_finalize_read(
         &mut self,
         flight: &mut ReadFlight,
@@ -818,9 +803,6 @@ impl HostContext {
         }
     }
 
-    /// Unified current-credential `401` denial handler invoked BEFORE per-lane
-    /// `observation_current()` checks for every authenticated `/challenge` completion
-    /// (both coalesced ordinary flights and unshared targeted preflights).
     pub(in crate::runtime) fn handle_challenge_auth_denial(
         &mut self,
         flight_authority_epoch: u64,
@@ -1092,9 +1074,6 @@ impl HostContext {
             self.jitter(kind, "retry")
         };
         let backoff = self.store.fail_read(key, base, cap, jitter)?;
-        // Failed targeted or ordinary discovery reads record live failure anchor metadata
-        // and withdraw any known ordinary idle extension so a subsequent targeted reset
-        // cannot re-expose it.
         if let ReadKey::Discovery { lane, .. } = key {
             self.last_discovery_failure[crate::runtime::registry::lane_index(*lane)] = backoff
                 .last_failure_at
@@ -1134,8 +1113,6 @@ impl HostContext {
             && claim.lane_stamp == self.admission_stamp(lane)?)
     }
 
-    /// Settle every ready physical ordinary `/challenge` flight once (persisting restrictions
-    /// and running unified `401` credential-denial handling before `collect_identity()`).
     pub(in crate::runtime) fn collect_physical_challenge_flights(&mut self) -> Result<()> {
         let mut first_error: Option<anyhow::Error> = None;
         for idx in 0..self.physical_challenges.len() {
@@ -1201,9 +1178,6 @@ impl HostContext {
                     });
                 }
                 Err(()) => {
-                    // Intentional abort/cancellation drains retained restrictions without charging
-                    // a synthetic failure backoff; unexpected task closure settles as error so
-                    // attached subscribers never wedge busy.
                     match self.drain_and_settle_header_restrictions(&slot, true) {
                         Ok(()) if !slot.ingest_failed() => {
                             self.physical_challenges[idx].restrictions_settled = true;
@@ -1277,7 +1251,6 @@ impl HostContext {
             },
             admission,
         )?;
-        // Valid JSON with a regressed epoch is NOT usable; apply conservative read backoff.
         self.evaluate_read_with_phase(key, applied, shared_retry_phase)?;
         if applied {
             self.record_accepted_challenge_version(
@@ -1288,8 +1261,6 @@ impl HostContext {
                 admission,
             );
             if lane == LaneId::Answer && !challenge.answered {
-                // Epoch-223 guardrail: fresh `answered: false` always revokes any scheduled-idle
-                // grant (and paired Mine grant if paired) without touching floors or history.
                 self.revoke_scheduled_idle(LaneId::Answer);
             }
         }
@@ -1396,11 +1367,6 @@ impl HostContext {
         }
     }
 
-    /// Fail-closed cancellation for a subscriber's `/challenge` claim (ordinary or targeted):
-    /// preserve any already-assembled result, detach non-last subscribers without aborting
-    /// siblings, abort the last subscriber up to `deadline` (retaining the flight if not
-    /// stopped or ingest fails), settle header restrictions fail-closed, and finalize this
-    /// lane's `read_state` reservation.
     pub(in crate::runtime) async fn cancel_challenge_claim(
         &mut self,
         lane: LaneId,
@@ -1667,8 +1633,6 @@ impl HostContext {
             };
             let binding = self.store.operation_binding(op)?;
             self.store.complete_reconciliation(&binding, op, event)?;
-            // Populate runtime open-receipt witness ONLY after current stamped automatic receipt
-            // settlement and successful application of `Receipt::Included` to `confirmed` (Section 7.1).
             let automatic_controller = self.controller && self.once.is_none();
             let mut recorded_open_witness = false;
             if automatic_controller
@@ -2000,8 +1964,6 @@ mod recovery_tests {
                 .unwrap()
                 .is_some()
         );
-        // Crash cut: a separate connection sees the completed read, fence and
-        // floor, before recovery_response or any outcome transition.
         drop(flight);
         drop(runtime);
         assert_eq!(
@@ -2066,7 +2028,6 @@ mod recovery_tests {
                 completion.context.meta.request_id.clone(),
             )
         );
-        // Exercise both arrival orders for equally saturated deadlines.
         let mut latest = completion.clone();
         latest.observed_at += 1;
         latest.context.meta.request_id.push_str(":later");
@@ -2146,8 +2107,6 @@ mod recovery_tests {
                 .unwrap();
             }
             seed(&mut runtime, &db, "recent");
-            // Advance the durable cadence, not wall time, while the first
-            // actual HTTP request remains outstanding.
             db.execute(
                 "UPDATE schedule SET next_at=1 WHERE kind='reconciliation:judge'",
                 [],
@@ -2544,7 +2503,6 @@ mod recovery_tests {
         server.await.unwrap();
         assert!(recovery.reads.is_empty());
 
-        // 1. Confirmed -> confirmed Receipt::Included must preserve `updated_at` (no reset).
         let after_updated_at: i64 = db
             .query_row(
                 "SELECT updated_at FROM operations WHERE id=?1",
@@ -2557,14 +2515,12 @@ mod recovery_tests {
             "repeated confirmed Receipt::Included must NOT reset operations.updated_at"
         );
 
-        // 2. Witness ring recorded repeats=1 for op.id.
         let witness = runtime
             .historical_receipts
             .get(op.id)
             .expect("confirmed open-receipt read must record historical receipt witness");
         assert_eq!(witness.repeats, 1);
 
-        // 3. Immediate follow-up automatic Recovery::plan must defer op.id (0 claimed) under C5 tier 1.
         let claimed_again = recovery
             .plan(&mut runtime, LaneId::Answer, 2, false)
             .unwrap();

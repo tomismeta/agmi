@@ -1,10 +1,3 @@
-//! Domain-free, inference-free, brand-neutral read-demand planner and clock model.
-//!
-//! Coordinates pure admission (`decision::read_demand::admit_read`), 3-group fairness
-//! (`decision::fairness::choose` + `fair_commit_mask`), two-pool single-probe alternation,
-//! intra-group oldest-last-served foreground ordering, sampled wall/monotonic clock
-//! conversion, and bounded per-group ephemeral partial-class traversal state.
-
 #![forbid(unsafe_code)]
 
 use crate::decision::fairness;
@@ -13,17 +6,12 @@ use crate::decision::read_demand::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Maximum tolerated wall/monotonic drift (ms) between consecutive clock samples before
-/// discretionary waits and cached history are revoked while preserving mandatory floors.
 pub(crate) const CLOCK_DRIFT_TOLERANCE_MS: i128 = 2_000;
 
-/// Default strictly-future reconsider interval (ms) for busy or invalidated resources.
 pub(crate) const DEFAULT_RECONSIDER_MS: Tick = 1_000;
 
-/// Number of fixed foreground source slots per group (`0`, `1`, `2`).
 pub(crate) const FOREGROUND_SOURCES: usize = 3;
 
-/// One sampled `(unix_ms, now_tick)` observation captured per controller turn (Section 4.1 M4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClockSample {
     pub now_tick: Tick,
@@ -32,8 +20,6 @@ pub(crate) struct ClockSample {
 }
 
 impl ClockSample {
-    /// Convert a monotonic `Tick` deadline into a conservative ceiling Unix timestamp (seconds).
-    /// Never converts a relative monotonic tick by `div_ceil(1000)` alone.
     #[cfg(test)]
     pub(crate) fn tick_to_unix_s(&self, deadline_tick: Tick) -> i64 {
         let remaining_ms = deadline_tick.saturating_sub(self.now_tick);
@@ -42,14 +28,11 @@ impl ClockSample {
         secs.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
-    /// Convert a wall-clock Unix timestamp (seconds) to a monotonic `Tick` without rounding
-    /// down a positive fractional remainder.
     pub(crate) fn unix_s_to_tick(&self, wall_s: i64) -> Tick {
         let wall_ms = (wall_s as i128).saturating_mul(1_000);
         self.unix_ms_to_tick_i128(wall_ms)
     }
 
-    /// Convert a wall-clock Unix timestamp (milliseconds) to a monotonic `Tick`.
     #[cfg(test)]
     pub(crate) fn unix_ms_to_tick(&self, wall_ms: i64) -> Tick {
         self.unix_ms_to_tick_i128(wall_ms as i128)
@@ -65,13 +48,10 @@ impl ClockSample {
         }
     }
 
-    /// True when the monotonic tick counter has saturated at `u64::MAX`: callers must
-    /// park for an external notification/rebase rather than fabricating progress.
     pub(crate) fn at_max_tick(&self) -> bool {
         self.now_tick == u64::MAX
     }
 
-    /// Return a strictly-future reconsider tick unless `now_tick == u64::MAX`.
     pub(crate) fn reconsider_at(&self, hint: Option<Tick>) -> Tick {
         if self.at_max_tick() {
             return u64::MAX;
@@ -81,7 +61,6 @@ impl ClockSample {
     }
 }
 
-/// Monotonic planner clock with explicit wall/monotonic drift detection.
 #[derive(Debug)]
 pub(crate) struct PlannerClock {
     origin: Instant,
@@ -144,9 +123,6 @@ impl Default for PlannerClock {
     }
 }
 
-/// Bounded per-group ephemeral traversal state used only under partial-class pressure
-/// so descending page walks make progress across blocked rows without advancing persisted
-/// head/channel cursors past unexamined work (Section 4.2 H3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EphemeralPartialTraversal {
     pub seen_newest_id: i64,
@@ -158,7 +134,6 @@ pub(crate) struct EphemeralPartialTraversal {
 }
 
 impl EphemeralPartialTraversal {
-    /// Reset traversal cursors when pressure eligibility or generation changes.
     pub(crate) fn sync_pressure(&mut self, blocked_mask: u8, pressure_generation: u64) {
         if self.blocked_mask != blocked_mask || self.pressure_generation != pressure_generation {
             *self = Self {
@@ -174,7 +149,6 @@ impl EphemeralPartialTraversal {
     }
 }
 
-/// Summary of route/circuit pressure for a single endpoint class as viewed by the planner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClassPressureState {
     pub pressure_until: Tick,
@@ -182,7 +156,6 @@ pub(crate) struct ClassPressureState {
     pub probe_free: bool,
 }
 
-/// Candidate head offered to a contended pool (3 fixed service groups `0..2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GroupOffer {
     pub due_ms: Tick,
@@ -190,7 +163,6 @@ pub(crate) struct GroupOffer {
     pub source: u8,
 }
 
-/// Result of single-probe two-pool arbitration (foreground vs recovery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProbeArbitration {
     pub is_recovery: bool,
@@ -198,18 +170,13 @@ pub(crate) struct ProbeArbitration {
     pub source: u8,
 }
 
-/// Stateful, domain-free controller planner holding fairness masks, clock, and ephemeral
-/// partial-class traversal cursors.
 #[derive(Debug)]
 pub(crate) struct ReadPlanner {
     clock: PlannerClock,
-    /// Sticky clock-drift flag (R1-05): survives intermediate `sample_clock()` calls
-    /// until the driver consumes it via `take_clock_drift()`.
     pending_drift: bool,
     recovery_fair_mask: u8,
     probe_fair_mask: u8,
     probe_pool_next_recovery: bool,
-    /// Per-group oldest-last-served permutation of foreground source ordinals `0..3`.
     foreground_source_order: [[u8; FOREGROUND_SOURCES]; MAX_GROUPS as usize],
     ephemeral_traversals: [EphemeralPartialTraversal; MAX_GROUPS as usize],
 }
@@ -245,7 +212,6 @@ impl ReadPlanner {
         sample
     }
 
-    /// Consume any sticky clock-drift signal accumulated across intermediate clock samples.
     pub(crate) fn take_clock_drift(&mut self) -> bool {
         std::mem::replace(&mut self.pending_drift, false)
     }
@@ -259,12 +225,10 @@ impl ReadPlanner {
         sample
     }
 
-    /// Evaluate the pure admission kernel for one read demand.
     pub(crate) fn admit(&self, now: Tick, demand: ReadDemand, admission: Admission) -> Plan {
         admit_read(now, demand, admission)
     }
 
-    /// Choose a winning group among contended recovery heads using `decision::fairness::choose`.
     pub(crate) fn choose_recovery_group(
         &self,
         now: Tick,
@@ -285,7 +249,6 @@ impl ReadPlanner {
         fairness::choose(&bids)
     }
 
-    /// Update recovery fairness mask ONLY after a successful physical claim.
     pub(crate) fn commit_recovery_choice(
         &mut self,
         winner: Option<u8>,
@@ -296,9 +259,6 @@ impl ReadPlanner {
             fair_commit_mask(self.recovery_fair_mask, winner, reset_mask, committed);
     }
 
-    /// Arbitrate a single-probe bottleneck across foreground and recovery pools:
-    /// - Alternates foreground/recovery pools when both are eligible (foreground first).
-    /// - Within the selected pool, runs `decision::fairness::choose` against `probe_fair_mask`.
     pub(crate) fn choose_probe(
         &self,
         now: Tick,
@@ -357,7 +317,6 @@ impl ReadPlanner {
         fairness::choose(&bids)
     }
 
-    /// Commit a single-probe arbitration choice only after a successful physical claim.
     pub(crate) fn commit_probe_choice(&mut self, arb: ProbeArbitration, committed: bool) {
         if !committed {
             return;
@@ -374,8 +333,6 @@ impl ReadPlanner {
         }
     }
 
-    /// Return the oldest-last-served eligible foreground source within `group` (`0..3`),
-    /// where `eligible_sources_mask` has bit `s` set for each overdue competing source.
     pub(crate) fn oldest_foreground_source(
         &self,
         group: u8,
@@ -388,7 +345,6 @@ impl ReadPlanner {
             .find(|&src| (eligible_sources_mask & (1u8 << src)) != 0)
     }
 
-    /// Move `source` to the newest-served tail for `group`, preserving relative order of others.
     pub(crate) fn record_foreground_source_served(&mut self, group: u8, source: u8) {
         let Some(order) = self.foreground_source_order.get_mut(usize::from(group)) else {
             return;
@@ -402,8 +358,6 @@ impl ReadPlanner {
         }
     }
 
-    /// Borrow mutable per-group ephemeral partial-class traversal state, automatically
-    /// resetting it if pressure eligibility or generation changed.
     pub(crate) fn ephemeral_traversal_mut(
         &mut self,
         group: u8,
@@ -416,14 +370,12 @@ impl ReadPlanner {
         entry
     }
 
-    /// Reset all ephemeral partial-class traversal cursors (e.g., on reload or full reopen).
     pub(crate) fn reset_ephemeral_traversals(&mut self) {
         for entry in &mut self.ephemeral_traversals {
             entry.reset();
         }
     }
 
-    /// Reset ephemeral planner state when authority, credentials, or origin policy changes.
     pub(crate) fn reset_for_generation(&mut self) {
         self.pending_drift = false;
         self.recovery_fair_mask = 0;
@@ -454,14 +406,9 @@ mod tests {
         let mut clock = PlannerClock::new();
         let s1 = clock.sample_raw(10_000, 1_700_000_000_250);
         assert!(!s1.drift_detected);
-        // 250ms + 0ms remaining => ceil(1_700_000_000.250) = 1_700_000_001
         assert_eq!(s1.tick_to_unix_s(10_000), 1_700_000_001);
-        // Exact second boundary: 250ms + 750ms => 1_700_000_001 (no extra +1)
         assert_eq!(s1.tick_to_unix_s(10_750), 1_700_000_001);
-        // 250ms + 751ms => 1_700_000_002
         assert_eq!(s1.tick_to_unix_s(10_751), 1_700_000_002);
-        // Wall -> tick never rounds down a positive fraction:
-        // wall = 1_700_000_001_000 vs unix_ms = 1_700_000_000_250 -> delta = +750ms -> tick 10_750.
         assert_eq!(s1.unix_s_to_tick(1_700_000_001), 10_750);
         assert_eq!(s1.unix_ms_to_tick(1_700_000_001_250), 11_000);
         assert_eq!(s1.unix_s_to_tick(1_700_000_000), 10_000);
@@ -471,19 +418,15 @@ mod tests {
             2_000
         );
 
-        // Normal 1s advance: no drift.
         let s2 = clock.sample_raw(11_000, 1_700_000_001_250);
         assert!(!s2.drift_detected);
 
-        // Wall jump >2s ahead of monotonic: drift detected!
         let s3 = clock.sample_raw(12_000, 1_700_000_005_000);
         assert!(s3.drift_detected);
 
-        // Wall regression: drift detected!
         let s4 = clock.sample_raw(13_000, 1_700_000_004_999);
         assert!(s4.drift_detected);
 
-        // u64::MAX saturation: at_max_tick is true and reconsider_at stays u64::MAX (no wrap).
         let s_max = clock.sample_raw(u64::MAX, 1_700_000_010_000);
         assert!(s_max.at_max_tick());
         assert_eq!(s_max.reconsider_at(None), u64::MAX);
@@ -539,20 +482,17 @@ mod tests {
             } else {
                 fg_wins[usize::from(arb.choice.winner)] += 1;
             }
-            // Denied commit never mutates alternation or masks.
             planner.commit_probe_choice(arb, false);
             assert_eq!(planner.choose_probe(now, &fg, &rec), Some(arb));
             planner.commit_probe_choice(arb, true);
         }
 
-        // Foreground goes first, then strictly alternates with recovery.
         assert_eq!(
             pool_seq,
             vec![
                 false, true, false, true, false, true, false, true, false, true
             ]
         );
-        // Every continuously eligible group wins within 10 committed probes across two pools.
         for g in 0..3 {
             assert!(
                 fg_wins[g] + rec_wins[g] >= 1,
@@ -614,10 +554,8 @@ mod tests {
         ];
         let c1 = planner.choose_recovery_group(1_000, &offers).unwrap();
         assert_eq!(c1.winner, 0);
-        // Stale/denied claim leaves mask unchanged.
         planner.commit_recovery_choice(Some(c1.winner), c1.reset_mask, false);
         assert_eq!(planner.recovery_fair_mask(), 0);
-        // Committed claim marks group 0 served; next choice picks group 1.
         planner.commit_recovery_choice(Some(c1.winner), c1.reset_mask, true);
         assert_eq!(planner.recovery_fair_mask(), 0b001);
         let c2 = planner.choose_recovery_group(1_000, &offers).unwrap();

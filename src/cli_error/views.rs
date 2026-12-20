@@ -79,8 +79,6 @@ fn de_u64_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u64>, 
         .collect())
 }
 
-// Shared / diagnostic / health / status
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct StatusFieldView {
@@ -892,8 +890,6 @@ pub(super) struct HealthSummaryView {
     pub(super) next_actions: Vec<Value>,
 }
 
-// Doctor / repairs
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ServiceCheckView {
@@ -984,8 +980,6 @@ pub(super) struct DoctorView {
     #[serde(flatten)]
     pub(super) diag: DiagnosticView,
 }
-
-// Epoch / operations / logs / agents
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -1326,8 +1320,6 @@ pub(super) struct AgentsView {
     pub(super) note: Option<String>,
 }
 
-// Reads
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ReadRowView {
@@ -1425,8 +1417,6 @@ pub(super) struct ReadsView {
     #[serde(deserialize_with = "de_vec")]
     pub(super) reads: Vec<ReadRowView>,
 }
-
-// Recovery
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -1620,8 +1610,6 @@ pub(super) struct RecoveryAckView {
     pub(super) binding_scoped: Option<bool>,
 }
 
-// Simulate
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct SimulateFailedSlotView {
@@ -1780,8 +1768,6 @@ pub(super) struct SimulateBatchView {
     pub(super) aggregate_output: Option<String>,
     pub(super) next_action: Option<String>,
 }
-
-// Update / commands / releases / install & service
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]

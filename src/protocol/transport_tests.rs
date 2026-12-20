@@ -448,13 +448,9 @@ mod authority_tests {
         protocol.key = Some(reqwest::header::HeaderValue::from_static("pk_fixture"));
         protocol.address = "configured-account".into();
 
-        // 1. Prime keep-alive pool with one successful GET /challenge, then drop the pooled
-        //    connection immediately when the second GET arrives (simulating idle NAT/CDN close)
-        //    and answer the transparent retry on a fresh socket.
         let challenge_hits = Arc::new(AtomicUsize::new(0));
         let hits = Arc::clone(&challenge_hits);
         let server = tokio::spawn(async move {
-            // Connection 1: serve request 1 (keep-alive), then close abruptly on request 2.
             let (mut s1, _) = listener.accept().await.unwrap();
             receive_headers(&mut s1).await;
             hits.fetch_add(1, Ordering::SeqCst);
@@ -469,12 +465,10 @@ mod authority_tests {
             )
             .await
             .unwrap();
-            // Read request 2 on the same socket and drop without replying (stale keep-alive EOF).
             receive_headers(&mut s1).await;
             hits.fetch_add(1, Ordering::SeqCst);
             drop(s1);
 
-            // Connection 2 (retry): succeed.
             let (mut s2, _) = listener.accept().await.unwrap();
             receive_headers(&mut s2).await;
             hits.fetch_add(1, Ordering::SeqCst);
@@ -488,13 +482,11 @@ mod authority_tests {
             .await
             .unwrap();
 
-            // Connection 3 (Endpoint::Mine effectful GET): drop abruptly; MUST NOT retry.
             let (mut s3, _) = listener.accept().await.unwrap();
             receive_headers(&mut s3).await;
             hits.fetch_add(1, Ordering::SeqCst);
             drop(s3);
 
-            // Confirm no retry connection arrives for Mine.
             let extra = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
             assert!(
                 extra.is_err(),
@@ -537,7 +529,6 @@ mod authority_tests {
         assert_eq!(r2.response.status, 200);
         assert_eq!(challenge_hits.load(Ordering::SeqCst), 3);
 
-        // Now test Endpoint::Mine (effectful GET): must fail immediately with zero retry.
         let mine_meta = RequestMeta {
             request_id: "m1".into(),
             database_id: "journal".into(),
@@ -604,7 +595,7 @@ mod authority_tests {
             Some(3),
             2,
             2,
-            0, // disable stickiness so each case exercises primary first
+            0,
             true,
         )
         .unwrap();
@@ -615,7 +606,6 @@ mod authority_tests {
         let mh = Arc::clone(&mirror_hits);
         let th = Arc::clone(&trap_hits);
 
-        // Unauthorized trap C must NEVER receive a single connection.
         let trap_task = tokio::spawn(async move {
             if tokio::time::timeout(Duration::from_millis(600), trap.accept())
                 .await
@@ -626,20 +616,14 @@ mod authority_tests {
         });
 
         let primary_responses: Vec<(&'static str, String)> = vec![
-            // 1. 502 HTML edge outage -> advances to mirror.
             ("502 Bad Gateway", "<html>502</html>".into()),
-            // 2. 522 Cloudflare edge outage -> advances to mirror.
             ("522 Origin Timed Out", String::new()),
-            // 3. 503 with Retry-After header -> MUST STOP (mirror_hits unchanged).
             ("503 Service Unavailable\r\nRetry-After: 45", "{}".into()),
-            // 4. 503 with malformed Retry-After header -> MUST STOP.
             ("503 Service Unavailable\r\nRetry-After: nope", "{}".into()),
-            // 5. 503 with body retry_after_seconds -> MUST STOP.
             (
                 "503 Service Unavailable",
                 r#"{"retry_after_seconds":30}"#.into(),
             ),
-            // 6. 503 with HALT_MIDDLEWARE_ERROR -> MUST STOP.
             (
                 "503 Service Unavailable",
                 format!(
@@ -647,20 +631,14 @@ mod authority_tests {
                     crate::protocol::HALT_MIDDLEWARE_ERROR
                 ),
             ),
-            // 7. 502 with duplicate-key JSON -> MUST STOP.
             ("502 Bad Gateway", r#"{"error":"a","error":"b"}"#.into()),
-            // 8. 502 echoing API key in plain HTML -> MUST STOP and redact!
             (
                 "502 Bad Gateway",
                 "oops pk_secret_failover_token_999".into(),
             ),
-            // 9. 500 internal error -> MUST STOP.
             ("500 Internal Server Error", r#"{"error":"boom"}"#.into()),
-            // 10. 429 rate limit -> MUST STOP.
             ("429 Too Many Requests", r#"{"error":"slow down"}"#.into()),
-            // 11. 404 not found -> MUST STOP.
             ("404 Not Found", r#"{"error":"missing"}"#.into()),
-            // 12. 302 redirect to trap C -> NEVER follow and MUST STOP.
             ("302 Found", format!("redirect:{trap_url}")),
         ];
 
@@ -731,7 +709,6 @@ mod authority_tests {
             dispatch_sequence: None,
         };
 
-        // Cases 1 & 2 succeed via mirror while preserving canonical primary RequestContext.origin!
         for case_id in ["c1", "c2"] {
             let resp = protocol
                 .get(
@@ -747,7 +724,6 @@ mod authority_tests {
         }
         assert_eq!(mirror_hits.load(Ordering::SeqCst), 2);
 
-        // Cases 3..=12 MUST stay terminal on primary with ZERO additional mirror hits.
         let r3 = protocol
             .get(
                 Endpoint::Challenge,
@@ -860,8 +836,6 @@ mod authority_tests {
             std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        // Part 1: Closed primary port (immediate TCP ECONNREFUSED) -> Answer POST advances once to mirror,
-        // UNLESS EffectDispatchCutoff is already expired (then 0 mirror hits).
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_primary_url = format!("http://{}", closed_listener.local_addr().unwrap());
         drop(closed_listener);
@@ -945,7 +919,6 @@ mod authority_tests {
         assert_eq!(ok.response.status, 200);
         assert_eq!(ok.context.origin, dead_primary_url);
 
-        // Expired cutoff blocks pre-connect advance completely.
         let blocked = intent
             .prepare_with_header_slot_and_cutoff(
                 &proto1,
@@ -965,8 +938,6 @@ mod authority_tests {
         mirror1_task.await.unwrap();
         assert_eq!(mirror1_hits.load(Ordering::SeqCst), 1);
 
-        // Part 2: Live primary accepts connection, reads headers, then drops socket OR returns 502:
-        // Answer POST, Grade POST, and Mine GET MUST NEVER touch mirror (0 mirror hits)!
         let primary2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mirror2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p2_url = format!("http://{}", primary2.local_addr().unwrap());
@@ -975,11 +946,9 @@ mod authority_tests {
         let m2h = Arc::clone(&mirror2_hits);
 
         let p2_task = tokio::spawn(async move {
-            // 1. Answer POST: read then drop socket abruptly.
             let (mut s1, _) = primary2.accept().await.unwrap();
             receive_headers(&mut s1).await;
             drop(s1);
-            // 2. Grade POST: return 502 Bad Gateway.
             let (mut s2, _) = primary2.accept().await.unwrap();
             receive_headers(&mut s2).await;
             s2.write_all(
@@ -987,7 +956,6 @@ mod authority_tests {
             )
             .await
             .unwrap();
-            // 3. Mine GET: read then drop socket abruptly.
             let (mut s3, _) = primary2.accept().await.unwrap();
             receive_headers(&mut s3).await;
             drop(s3);
@@ -1097,7 +1065,6 @@ mod authority_tests {
     fn edge_classifier_rejects_json_halt_rate_limit_and_unknown_plain_text() {
         use crate::protocol::{is_edge_failover_body_safe, is_edge_failover_response_safe};
 
-        // Positive unambiguous gateway pages / empty responses allowed.
         assert!(is_edge_failover_response_safe(None, b"", None));
         assert!(is_edge_failover_response_safe(
             Some("text/html; charset=utf-8"),
@@ -1115,7 +1082,6 @@ mod authority_tests {
             None,
         ));
 
-        // JSON content-type, structured errors, scalars, malformed JSON, and halt/rate-limit text rejected.
         assert!(!is_edge_failover_response_safe(
             Some("application/json"),
             b"",
@@ -1245,7 +1211,6 @@ mod authority_tests {
         });
 
         arrived_rx.await.unwrap();
-        // Reload revokes mirror B while old_proto's request is in flight on A.
         let mut downgraded_cfg = config.clone();
         downgraded_cfg.network.trusted_origins = vec![p_url.clone()];
         let primary_only = OriginPlan::primary_only(reqwest::Url::parse(&p_url).unwrap());
@@ -1282,12 +1247,10 @@ mod authority_tests {
         let (y_release_tx, y_release_rx) = tokio::sync::oneshot::channel::<()>();
 
         let p_task = tokio::spawn(async move {
-            // Connection 1 (read Y): hold until read X completes with body-only retry_after_seconds.
             let (mut sy, _) = primary.accept().await.unwrap();
             receive_headers(&mut sy).await;
             let _ = y_arrived_tx.send(());
 
-            // Connection 2 (read X): return 503 with NO Retry-After header and body retry_after_seconds: 120.
             let (mut sx, _) = primary.accept().await.unwrap();
             receive_headers(&mut sx).await;
             let body_x = br#"{"retry_after_seconds":120}"#;
@@ -1302,7 +1265,6 @@ mod authority_tests {
             .unwrap();
             sx.write_all(body_x).await.unwrap();
 
-            // Wait until X has finished decoding and returned (slot still uncollected!).
             let _ = y_release_rx.await;
             let body_y = b"<html>502 Bad Gateway</html>";
             sy.write_all(
@@ -1395,11 +1357,9 @@ mod authority_tests {
             .unwrap();
         assert_eq!(resp_x.response.status, 503);
         assert_eq!(resp_x.response.retry_after_seconds, Some(120));
-        // Even before coordinator drains slot_x, fence MUST already block sibling read Y.
         let _ = y_release_tx.send(());
         let resp_y = task_y.await.unwrap().unwrap();
         assert_eq!(resp_y.response.status, 502);
-        // Drain slot_x afterward and verify captured body restriction evidence.
         let drained = slot_x.take_evidence();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].server_minimum_seconds, Some(120));
@@ -1442,9 +1402,6 @@ mod authority_tests {
         let ok_body = format!(r#"{{"address":"{addr}","chain_id":"poa-mainnet-1"}}"#);
 
         let a_task = tokio::spawn(async move {
-            // Req 1: A returns 502 -> fails over to B returning 401 (F13: must NOT promote B!).
-            // Req 2: A returns 502 -> fails over to B returning 200 (promotes B with sticky_seconds=1).
-            // Req 3 (after sticky TTL expires): probe hits A -> A returns 502, B returns 502, C returns 200!
             for _ in 0..3 {
                 let (mut s, _) = a.accept().await.unwrap();
                 receive_headers(&mut s).await;
@@ -1463,7 +1420,6 @@ mod authority_tests {
         });
         let ok_b = ok_body.clone();
         let b_task = tokio::spawn(async move {
-            // Req 1: 401 Unauthorized (F13: denied mirror must NOT become preferred!).
             let (mut s1, _) = b.accept().await.unwrap();
             receive_headers(&mut s1).await;
             s1.write_all(
@@ -1471,7 +1427,6 @@ mod authority_tests {
             )
             .await
             .unwrap();
-            // Req 2: 200 OK (establishes B as preferred!).
             let (mut s2, _) = b.accept().await.unwrap();
             receive_headers(&mut s2).await;
             s2.write_all(
@@ -1484,7 +1439,6 @@ mod authority_tests {
             .await
             .unwrap();
             s2.write_all(ok_b.as_bytes()).await.unwrap();
-            // Req 3 (during probe): B returns 502 -> advances to C!
             let (mut s3, _) = b.accept().await.unwrap();
             receive_headers(&mut s3).await;
             let body = b"<html>502 Bad Gateway</html>";
@@ -1528,13 +1482,12 @@ mod authority_tests {
             None,
             5,
             15,
-            1, // 1s sticky TTL so we can deterministically exercise expired probe
+            1,
             true,
         )
         .unwrap();
         let proto = Protocol::with_credential_and_plan(&config, b"pk_f8_f13_secret", plan).unwrap();
 
-        // Req 1: A 502 -> B 401 -> preferred_index MUST remain 0 (F13).
         let r1 = proto
             .get(
                 Endpoint::Identity,
@@ -1547,7 +1500,6 @@ mod authority_tests {
         assert_eq!(r1.response.status, 401);
         assert_eq!(proto.origin_router().delivery_snapshot().preferred_index, 0);
 
-        // Req 2: A 502 -> B 200 -> preferred_index becomes 1 (B).
         let r2 = proto
             .get(
                 Endpoint::Identity,
@@ -1560,10 +1512,8 @@ mod authority_tests {
         assert_eq!(r2.response.status, 200);
         assert_eq!(proto.origin_router().delivery_snapshot().preferred_index, 1);
 
-        // Wait for 1s sticky TTL to expire so Req 3 claims primary probe.
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
-        // Req 3: Probe tries A (502) -> B (502) -> C (200) -> F8: router MUST commit C (index 2)!
         let r3 = proto
             .get(
                 Endpoint::Identity,
@@ -1602,7 +1552,6 @@ mod authority_tests {
         let mh = Arc::clone(&mirror_hits);
 
         let p_task = tokio::spawn(async move {
-            // Req 1: primary returns 502 so mirror B becomes sticky-preferred.
             let (mut s, _) = primary.accept().await.unwrap();
             receive_headers(&mut s).await;
             let body = b"<html>502 Bad Gateway</html>";
@@ -1619,7 +1568,6 @@ mod authority_tests {
         });
         let ok_m = ok_body.clone();
         let m_task = tokio::spawn(async move {
-            // Req 1: mirror serves 200 OK -> establishes sticky preference for B.
             let (mut s1, _) = mirror.accept().await.unwrap();
             mh.fetch_add(1, Ordering::SeqCst);
             receive_headers(&mut s1).await;
@@ -1634,7 +1582,6 @@ mod authority_tests {
             .unwrap();
             s1.write_all(ok_m.as_bytes()).await.unwrap();
 
-            // After revocation, NO second request may ever reach mirror B!
             if let Ok(Ok((mut s2, _))) =
                 tokio::time::timeout(Duration::from_millis(300), mirror.accept()).await
             {
@@ -1675,7 +1622,6 @@ mod authority_tests {
             binding_revision: None,
             dispatch_sequence: None,
         };
-        // Step 1: Establish sticky preference on mirror B.
         let r1 = old_proto
             .get(
                 Endpoint::Identity,
@@ -1694,7 +1640,6 @@ mod authority_tests {
             1
         );
 
-        // Step 2: Capture token BEFORE reload (simulating queued task whose first poll runs AFTER revocation).
         let queued_token = old_proto.capture_fence_token();
         let slot = HeaderRestrictionsSlot::new();
         let mut downgraded_cfg = config.clone();
@@ -1703,8 +1648,6 @@ mod authority_tests {
         let _new_proto =
             Protocol::reload_with_plan(&downgraded_cfg, &old_proto, primary_only, true).unwrap();
 
-        // Step 3: Now poll the queued request using old_proto + queued_token:
-        // MUST refuse before sending initial credentials to revoked sticky mirror B!
         let res = old_proto
             .get_with_header_slot_and_token(
                 Endpoint::Identity,
@@ -1922,7 +1865,6 @@ mod authority_tests {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let p_task = tokio::spawn(async move {
-            // Part A: Primary edge 503 without Retry-After -> advances GET read to fallback 200.
             let (mut s_edge, _) = primary.accept().await.unwrap();
             receive_headers(&mut s_edge).await;
             let edge_body = "503 Service Unavailable";
@@ -1937,12 +1879,10 @@ mod authority_tests {
                 .await
                 .unwrap();
 
-            // Part B Conn 1 (sibling Judge lane read Y): hold open until Answer lane X gets 429.
             let (mut sy, _) = primary.accept().await.unwrap();
             receive_headers(&mut sy).await;
             let _ = y_arrived_tx.send(());
 
-            // Part B Conn 2 (Answer lane read X): return 429 with Retry-After: 45.
             let (mut sx, _) = primary.accept().await.unwrap();
             receive_headers(&mut sx).await;
             let body_429 = r#"{"error":"rate_limited"}"#;
@@ -1956,8 +1896,6 @@ mod authority_tests {
             .await
             .unwrap();
 
-            // After X has recorded the 429 restriction on the shared fence, reply 503 edge outage
-            // to sibling Y; the cross-lane fence MUST veto Y's secondary origin attempt immediately.
             let _ = y_release_rx.await;
             sy.write_all(
                 format!(
@@ -1971,7 +1909,6 @@ mod authority_tests {
         });
 
         let m_task = tokio::spawn(async move {
-            // Serve Part A fallback 200 OK.
             let (mut s1, _) = mirror.accept().await.unwrap();
             mh.fetch_add(1, Ordering::SeqCst);
             receive_headers(&mut s1).await;
@@ -1986,7 +1923,6 @@ mod authority_tests {
             .await
             .unwrap();
 
-            // Must receive ZERO connections during Part B.
             tokio::select! {
                 accepted = mirror.accept() => {
                     if let Ok((mut s2, _)) = accepted {
@@ -2012,7 +1948,7 @@ mod authority_tests {
             None,
             5,
             15,
-            0, // keep primary first for Part B
+            0,
             true,
         )
         .unwrap();
@@ -2032,7 +1968,6 @@ mod authority_tests {
             dispatch_sequence: None,
         };
 
-        // Part A: Primary edge 503 without Retry-After advances GET read to fallback 200.
         let r_edge = proto
             .get(
                 Endpoint::Challenge,
@@ -2056,8 +1991,6 @@ mod authority_tests {
         );
         assert_eq!(snap_a.origins[1].usable_completions, 1);
 
-        // Part B: Sibling Judge lane read Y starts on primary; Answer lane read X receives
-        // primary 429 with Retry-After -> trips cross-lane RetryAdmissionFence immediately.
         let tok_y = proto.capture_fence_token();
         let slot_y = HeaderRestrictionsSlot::new();
         let meta_y = mk_meta("c4-sibling-y", LaneId::Judge);
@@ -2174,8 +2107,6 @@ mod authority_tests {
         .restrictions();
         assert!(!evidence.is_empty());
 
-        // Dropping an un-acknowledged slot must not fail open: the pending
-        // restriction keeps both stale and newly captured tokens fenced.
         let fence = Arc::new(RetryAdmissionFence::new());
         let prior = fence.capture_token();
         assert!(fence.secondary_attempt_allowed(prior));
@@ -2195,8 +2126,6 @@ mod authority_tests {
             "dropping an unacknowledged slot must keep the fence fail-closed"
         );
 
-        // Poisoning ingest failure revokes authority and leaves both an existing
-        // token and any later capture blocked.
         let poisoned = Arc::new(RetryAdmissionFence::new());
         let poisoned_slot = HeaderRestrictionsSlot::new();
         let before_poison = poisoned.capture_token();
@@ -2209,8 +2138,6 @@ mod authority_tests {
         drop(poisoned_slot);
         assert!(!poisoned.secondary_attempt_allowed(poisoned.capture_token()));
 
-        // A clean fence with durable ingestion then explicit acknowledgment restores
-        // secondary admission for a newly captured token, never for a stale token.
         let clean = Arc::new(RetryAdmissionFence::new());
         let stale = clean.capture_token();
         assert!(clean.secondary_attempt_allowed(stale));
@@ -2227,9 +2154,6 @@ mod authority_tests {
     #[tokio::test]
     async fn r1_02_neutral_body_read_failures_do_not_open_circuit_breakers() {
         use tokio::io::AsyncWriteExt;
-        // Serve two 200 OK responses whose Content-Length exceeds the transmitted bytes
-        // (EOF mid-body -> ReadFailure::BodyInterrupted). R1-02 / A8 requires post-send
-        // body-read errors to settle as Neutral without opening origin or aggregate breakers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2292,7 +2216,6 @@ mod authority_tests {
             .expect("server must accept both HTTP requests without hanging")
             .unwrap();
 
-        // Both aggregate and job class must remain Closed (unblocked) after 2 body errors.
         assert_eq!(proto.blocked_classes_mask(), 0);
         assert!(
             proto.reserve_read_lease(Endpoint::Job).is_some(),
@@ -2304,8 +2227,6 @@ mod authority_tests {
     async fn r1_02_neutral_body_timeout_and_too_large_do_not_open_circuit_breakers() {
         use tokio::io::AsyncWriteExt;
 
-        // Serve 2 responses: (1) ResponseTooLarge (Content-Length > MAX_RESPONSE_BYTES),
-        // (2) BodyTimeout (200 headers sent, body stalls past 1s ReadDeadline).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2394,8 +2315,6 @@ mod authority_tests {
     async fn f08_pre_response_stale_socket_stays_neutral_while_connect_outage_opens_breaker() {
         use tokio::io::AsyncWriteExt;
 
-        // First server accepts a keep-alive request, then immediately closes the pooled socket
-        // before sending any bytes on the reused connection (stale pooled socket -> neutral).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2410,8 +2329,6 @@ mod authority_tests {
             );
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.flush().await;
-            // Drop the pooled socket before a second request arrives, then close the next
-            // fresh connection immediately with zero response bytes as well.
             drop(sock);
             if let Ok((mut s2, _)) = listener.accept().await {
                 let _ = tokio::io::AsyncReadExt::read(&mut s2, &mut req).await;
@@ -2434,7 +2351,6 @@ mod authority_tests {
             dispatch_sequence: None,
         };
 
-        // Prime the keep-alive connection.
         let l0 = proto.reserve_read_lease(Endpoint::Job).unwrap();
         let _ = proto
             .get_with_slot(
@@ -2451,7 +2367,6 @@ mod authority_tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Reused pooled socket hits EOF / stale-connection error; must remain neutral.
         let l1 = proto.reserve_read_lease(Endpoint::Job).unwrap();
         let err = proto
             .get_with_slot(
@@ -2473,7 +2388,6 @@ mod authority_tests {
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 
-        // Now connect to an unbound refused port twice: genuine PreConnectFailure MUST open breaker.
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead.local_addr().unwrap();
         drop(dead);

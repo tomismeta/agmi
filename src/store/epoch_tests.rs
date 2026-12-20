@@ -157,7 +157,6 @@ fn mining_zero_requires_classified_completion_not_legacy_absence() {
 fn latest_work_epoch_selects_highest_numeric_epoch_not_last_inserted_row() {
     let (_dir, store) = fixture();
     assert_eq!(store.latest_work_epoch().unwrap(), None);
-    // Insert epoch 15 first, then an older epoch 11 row later.
     seed(&store, 1, "answer:15", json!(15), "answer", None, None);
     seed(&store, 2, "answer:11", json!(11), "answer", None, None);
     assert_eq!(store.latest_work_epoch().unwrap(), Some(15));
@@ -303,7 +302,6 @@ fn epoch_page_answerloop_projects_null_honest_stage_routes_headroom_and_local_se
         al["stage_routes"]["pitch"]["requested"]["model"],
         "qwen/qwen3-max"
     );
-    // OMP null-honesty: observed.model stays null while winner_model is projected.
     assert_eq!(
         al["stage_routes"]["pitch"]["observed"]["model"],
         Value::Null
@@ -323,9 +321,6 @@ fn epoch_page_answerloop_projects_null_honest_stage_routes_headroom_and_local_se
     assert!(!encoded.contains("/home/secret/private-path"));
     assert!(!encoded.contains("secret.internal.example"));
 
-    // End-to-end R1-01 regression: harness envelope carrying a local filesystem path
-    // in `winner_model` must be dropped by public `epoch_page(private=false)` while
-    // valid `vendor/model:tag` identifiers remain visible.
     let path_reported = crate::solver::contract::NativeReportedEvidence {
         provider: Some(crate::solver::contract::Reported {
             value: "openrouter".into(),
@@ -389,50 +384,42 @@ fn uncertainty_triage_groups_current_historical_bound_unbound_and_acknowledged()
              VALUES ('answer',1,1,1,5000,5000,161,5000,0,'fp','{}')",
             [],
         ).unwrap();
-    // Current bound (queued with job_id)
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,job_id,request,created_at,updated_at,generation,revision)
              VALUES (1,'answer','161:a','queued','job-1','{\"solver\":{\"epoch\":161}}',4990,4995,1,'r')",
             [],
         ).unwrap();
-    // Current unbound unknown
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
              VALUES (2,'mine','161:m','unknown','{\"solver\":{\"epoch\":161}}',4980,4980,1,'r')",
             [],
         ).unwrap();
-    // Historical bound unknown (Answer epoch 155 < latest 161)
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,txid,request,created_at,updated_at,generation,revision)
              VALUES (3,'answer','155:a','unknown','0x1111111111111111111111111111111111111111111111111111111111111111','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
             [],
         ).unwrap();
-    // Unassessed Judge unknown without inventory proof must stay current_unbound (never guess E+2)
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
              VALUES (8,'judge','155:j','unknown','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
             [],
         ).unwrap();
-    // Historical unbound unacknowledged
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
              VALUES (4,'mine','155:m','unknown','{\"solver\":{\"epoch\":155}}',1000,1000,1,'r')",
             [],
         ).unwrap();
-    // Historical unbound acknowledged
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
              VALUES (5,'mine','154:m','unknown','{\"solver\":{\"epoch\":154}}',900,900,1,'r')",
             [],
         ).unwrap();
     store.acknowledge_uncertain_operation(5).unwrap();
-    // Open-window confirmed awaiting checkpoint
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,txid,request,created_at,updated_at,generation,revision)
              VALUES (6,'answer','160:c','confirmed','0x2222222222222222222222222222222222222222222222222222222222222222','{\"solver\":{\"epoch\":160}}',4900,4950,1,'r')",
             [],
         ).unwrap();
-    // Superseded model unknown
     store.db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,created_at,updated_at,generation,revision)
              VALUES (7,'answer','159:s','superseded_model_unknown','{\"solver\":{\"epoch\":159}}',4800,4800,1,'r')",
@@ -487,7 +474,6 @@ fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
         .participation
         .max_unresolved_operations = crate::config::CountLimit::Bounded(5);
 
-    // Ensure control identity matches strict_cfg / permissive_cfg and admission is unpaused.
     let identity = json!({
         "chain": strict_cfg.network.chain,
         "address": strict_cfg.network.address,
@@ -508,7 +494,6 @@ fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
                 [],
             )
             .unwrap();
-    // Older unbound Answer unknown (epoch 155 < latest 161).
     store
             .db
             .execute(
@@ -530,8 +515,6 @@ fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
             .unwrap()
     };
 
-    // 1. No applied runtime_policy captured yet + strict on-disk config:
-    //    status, uncertainty_triage, AND routing_busy MUST all fail closed (not historical).
     assert!(!status_hist(&strict_cfg));
     let triage_none = store.uncertainty_triage(&strict_cfg).unwrap();
     assert_eq!(triage_none["buckets"]["current_unbound"]["count"], 1);
@@ -541,8 +524,6 @@ fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
     );
     assert!(store.routing_busy(&strict_cfg).unwrap());
 
-    // 2. Permissive runtime_policy captured + strict unapplied on-disk config:
-    //    all three must use the captured applied policy and keep the Answer retry-eligible!
     store.runtime_state(&permissive_cfg, false).unwrap();
     assert!(!status_hist(&strict_cfg));
     let triage_perm = store.uncertainty_triage(&strict_cfg).unwrap();
@@ -553,8 +534,6 @@ fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
     );
     assert!(store.routing_busy(&strict_cfg).unwrap());
 
-    // 3. Strict runtime_policy actually applied:
-    //    all three agree that the older unbound Answer is historical and non-blocking.
     store.runtime_state(&strict_cfg, false).unwrap();
     assert!(status_hist(&strict_cfg));
     let triage_strict = store.uncertainty_triage(&strict_cfg).unwrap();
@@ -588,7 +567,6 @@ fn epoch_page_aggregates_answerloop_and_judge_usage_without_fabricating_missing_
                 [],
             )
             .unwrap();
-    // Slot 0 reports usage; slot 1 executed without reporting usage -> reported_calls = 1/2.
     store
             .db
             .execute(
@@ -601,7 +579,6 @@ fn epoch_page_aggregates_answerloop_and_judge_usage_without_fabricating_missing_
                 ],
             )
             .unwrap();
-    // Judge row reports usage via operation_evidence.model_attempt.
     store
             .db
             .execute(
@@ -656,7 +633,6 @@ fn b9_u1_u4_c3_c5_epoch_page_projects_reused_answerloop_lineage_timings_restrict
             "history": []
         }
     });
-    // Crammed answer triggers `crammed_all_words_single_sentence` lint tag.
     let crammed_answer =
         "The amber harbor compass guides every night crossing. Safe passage follows.";
     store
@@ -712,7 +688,6 @@ fn b9_u1_u4_c3_c5_epoch_page_projects_reused_answerloop_lineage_timings_restrict
             [],
         )
         .unwrap();
-    // Linked retry #2622 reuses #2607's AnswerLoop payload and confirms via receipt_included event.
     let txid = "a".repeat(64);
     store
         .db
@@ -806,8 +781,6 @@ fn b9_u1_u4_c3_c5_epoch_page_projects_reused_answerloop_lineage_timings_restrict
     );
     assert_eq!(orig_row["capture_to_dispatch_seconds"], 712);
     assert!(orig_row["dispatch_to_confirm_seconds"].is_null());
-    // Unbound `unknown` has no next request scheduled on itself, while bound `confirmed` #2622
-    // awaits checkpoint receipt polling and carries the active read restriction.
     assert!(orig_row.get("active_restriction_reason").is_none());
     assert_eq!(retry_row["active_restriction_reason"], "server_restriction");
     assert_eq!(retry_row["active_restriction_not_before"], restriction_at);
@@ -901,8 +874,6 @@ fn b1_b3_u1_u11_triage_separates_retired_past_epoch_bound_jobs_and_surfaces_retr
         .unwrap();
     store.runtime_state(&cfg, false).unwrap();
 
-    // Past-epoch bound Judge job without inventory absence proof -> enters `current_bound`,
-    // yet 14d+ 404 decay has retired its automatic background polling.
     store
         .db
         .execute(
@@ -928,7 +899,6 @@ fn b1_b3_u1_u11_triage_separates_retired_past_epoch_bound_jobs_and_surfaces_retr
     p.last_result_at = Some(at - 60);
     store.save_reconciliation_provenance(266, &p).unwrap();
 
-    // Current unbound Answer unknown (#2607) with linked confirmed retry (#2622).
     store
         .db
         .execute(
@@ -1031,7 +1001,6 @@ fn r1_6_final_op_without_confirmation_evidence_omits_dispatch_to_confirm_seconds
             [],
         )
         .unwrap();
-    // Only finality event remains for #3001 and #3002 (receipt_included aged out).
     store
         .db
         .execute(
@@ -1041,7 +1010,6 @@ fn r1_6_final_op_without_confirmation_evidence_omits_dispatch_to_confirm_seconds
             [],
         )
         .unwrap();
-    // #3002 preserves a confirmed resolution timestamp; #3001 only recorded final state.
     store
         .db
         .execute(
@@ -1057,20 +1025,16 @@ fn r1_6_final_op_without_confirmation_evidence_omits_dispatch_to_confirm_seconds
     let page = store.epoch_page(205, true, &[], None, 50, false).unwrap();
     let rows = page["rows"].as_array().unwrap();
 
-    // #3001 (`final`, no receipt_included, no confirmed resolution) must return None rather than
-    // fabricating confirmation latency (4000s) from finality time.
     let row_3001 = rows.iter().find(|r| r["operation_id"] == 3001).unwrap();
     assert!(row_3001.get("dispatch_to_confirm_seconds").is_none());
     let insp_3001 = store.inspect(3001).unwrap();
     assert!(insp_3001["dispatch_to_confirm_seconds"].is_null());
 
-    // #3002 (`final`, aged-out event, preserved confirmed resolution timestamp) uses 1045 - 1000 = 45.
     let row_3002 = rows.iter().find(|r| r["operation_id"] == 3002).unwrap();
     assert_eq!(row_3002["dispatch_to_confirm_seconds"], 45);
     let insp_3002 = store.inspect(3002).unwrap();
     assert_eq!(insp_3002["dispatch_to_confirm_seconds"], 45);
 
-    // #3003 (`confirmed`, no events or resolution) still uses confirmed updated_at (1030 - 1000 = 30).
     let row_3003 = rows.iter().find(|r| r["operation_id"] == 3003).unwrap();
     assert_eq!(row_3003["dispatch_to_confirm_seconds"], 30);
     let insp_3003 = store.inspect(3003).unwrap();
@@ -1129,7 +1093,6 @@ fn r1_8_linked_answer_retry_mode_distinguishes_disabled_budget_and_manual_grant(
         )
         .unwrap();
 
-    // Case 1: max_answer_attempts_per_epoch = 1 makes linked retries impossible -> "disabled".
     cfg.capabilities.answer.participation.mode = ParticipationMode::ParticipationFirst;
     cfg.capabilities
         .answer
@@ -1164,7 +1127,6 @@ fn r1_8_linked_answer_retry_mode_distinguishes_disabled_budget_and_manual_grant(
     assert!(path_cap1.contains("disabled under the current Answer policy"));
     assert!(!path_cap1.contains("policy-authorized"));
 
-    // Case 2: ParticipationMode::Manual with budget >= 2 -> "manual_grant_required".
     cfg.capabilities.answer.participation.mode = ParticipationMode::Manual;
     cfg.capabilities
         .answer
@@ -1237,8 +1199,6 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
     store.runtime_state(&cfg, false).unwrap();
     let at = crate::store::now();
 
-    // 1. Dispatched AnswerLoop run (op 501) with partial usage, slow pitch slot (95s),
-    //    Select rationale_too_long (2501/2500), and Sharpen wall_headroom timeout.
     let tx1 = "1".repeat(64);
     seed(
         &store,
@@ -1282,7 +1242,6 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
         )
         .unwrap();
 
-    // 2. Unsent single-shot Answer op (502) timed out (execution=unknown) via slot_timeout on hermes/answer with no usage.
     seed(&store, 502, "answer:50:2", json!(50), "answer", None, None);
     store
         .db
@@ -1312,7 +1271,6 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
         )
         .unwrap();
 
-    // 3. Complete-coverage AnswerLoop op (503) in epoch 51 with output_tokens >= 6000 -> high_output_tokens fires!
     let tx3 = "3".repeat(64);
     seed(
         &store,
@@ -1353,7 +1311,6 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
         )
         .unwrap();
 
-    // Inspect epoch 50 through full epoch::view pipeline.
     let ep50 = crate::epoch::view(
         &cfg,
         crate::epoch::EpochQuery {
@@ -1369,7 +1326,7 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
     assert_eq!(s50["unknown_answer_outcomes"], 2);
     assert_eq!(s50["dispatched_unknown_answer_outcomes"], 1);
     let us50 = &s50["usage_summary"];
-    assert_eq!(us50["executed_calls"], 4); // 3 slots on 501 + 1 completed call on 502
+    assert_eq!(us50["executed_calls"], 4);
     assert_eq!(us50["reported_calls"], 1);
     assert_eq!(us50["missing_usage_calls"], 3);
     assert_eq!(us50["coverage"], "partial");
@@ -1379,8 +1336,6 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
     let row501 = rows50.iter().find(|r| r["operation_id"] == 501).unwrap();
     let row502 = rows50.iter().find(|r| r["operation_id"] == 502).unwrap();
 
-    // Row 501 (AnswerLoop): rationale length on slot 1, timeout attribution on slot 2,
-    // partial usage coverage -> missing_usage_telemetry + slow_slot, high_output_tokens SUPPRESSED!
     let al501 = &row501["answerloop"];
     assert_eq!(al501["usage_coverage"], "partial");
     assert_eq!(al501["slots"][1]["rationale_chars"], 2501);
@@ -1402,14 +1357,12 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
         "high_output_tokens must be suppressed under partial usage coverage: {hl501:?}"
     );
 
-    // Row 502 (single-shot): timeout attribution + usage_coverage=unavailable.
     assert_eq!(
         row502["timeout_attribution"],
         json!({"controlling_limit": "slot_timeout", "adapter": "hermes", "stage": "answer"})
     );
     assert_eq!(row502["usage_coverage"], "unavailable");
 
-    // Epoch 51 (complete coverage): high_output_tokens DOES fire!
     let ep51 = crate::epoch::view(
         &cfg,
         crate::epoch::EpochQuery {
@@ -1429,7 +1382,6 @@ fn wave3_timeout_attribution_rationale_length_usage_coverage_and_observability()
     assert!(hl503.contains(&"high_output_tokens"), "{hl503:?}");
     assert!(!hl503.contains(&"missing_usage_telemetry"), "{hl503:?}");
 
-    // Health summary projects answerloop.observability read-only (never degrades health).
     store
         .db
         .execute(
@@ -1543,7 +1495,6 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
         .heartbeat_with_diagnostics(Some(&delivery), Some(&windows), None, None)
         .unwrap();
 
-    // Verify policy["origin_delivery"] remains 100% prior-release round-trip clean (zero extra keys!).
     let raw_policy: String = store
         .db
         .query_row(
@@ -1562,7 +1513,6 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
         "legacy origin_delivery must stay byte-for-byte N-1 compatible"
     );
 
-    // Verify status, reads, and health --summary project sibling origin_delivery_windows.
     let status = store.status(&cfg).unwrap();
     assert_eq!(
         status["origin_delivery_windows"]["preference_explanation"],
@@ -1583,7 +1533,6 @@ fn wave3_origin_delivery_windows_heartbeat_projection_and_v050_origin_delivery_i
         "sticky_fallback_active"
     );
 
-    // Stopped controller drops origin_delivery_windows (same live-instance gate as origin_delivery).
     store
         .db
         .execute(
@@ -1631,8 +1580,6 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
         .unwrap();
     let at = crate::store::now();
 
-    // W3-03: Active AnswerLoop run with 1 completed slot (with usage) + 1 in-flight reserved slot
-    // must report complete coverage and zero missing_usage_telemetry in BOTH epoch and health.
     seed(&store, 601, "answer:60:1", json!(60), "answer", None, None);
     store
         .db
@@ -1694,7 +1641,6 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
         "complete"
     );
 
-    // W3-10: compact projection preserves work.answer.answerloop.observability!
     let mut compact_st = st60.clone();
     crate::health::compact_diagnostics(&mut compact_st);
     assert_eq!(
@@ -1702,7 +1648,6 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
         "compact_diagnostics must preserve nested observability object: {compact_st}"
     );
 
-    // W3-04: recovery-interrupted slot with 10-minute crash downtime must NOT emit slow_slot.
     seed(&store, 602, "answer:61:1", json!(61), "answer", None, None);
     store
         .db
@@ -1752,7 +1697,6 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
         "crash downtime must not fire slow_slot: {hl61:?}"
     );
 
-    // W3-05: partial output-token telemetry (slot 1 reports input_tokens only) suppresses high_output_tokens.
     seed(&store, 603, "answer:62:1", json!(62), "answer", None, None);
     store
         .db
@@ -1800,8 +1744,6 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
         "partial output_tokens telemetry must suppress high_output_tokens: {hl62:?}"
     );
 
-    // W3-09: stale rolling windows (>300s old after unclean exit with controller_stopped=0)
-    // and process_identity=mismatch both drop origin_delivery_windows.
     let fence = Arc::new(RetryAdmissionFence::new());
     let plan = OriginPlan::validated(
         reqwest::Url::parse("https://primary.example").unwrap(),
@@ -1849,7 +1791,6 @@ fn wave3_r1_fixes_live_coverage_interrupted_latency_output_gate_compact_and_stal
             .is_none()
     );
 
-    // W3-11: dense report over compact budget drops origin_delivery_windows atomically rather than slicing origins.
     let mut dense = store.status(&cfg).unwrap();
     let big_warnings: Vec<Value> = (0..120)
         .map(|i| {
@@ -1912,7 +1853,6 @@ fn wave4_operations_list_outstanding_matches_non_terminal_and_preserves_cursor_p
     let store = Store::open(&cfg).unwrap();
     let at = crate::store::now();
 
-    // Exhaustively prove NON_TERMINAL_SQL_IN_LIST stays 100% aligned with !is_terminal() across all 24 states.
     let expected_sql: Vec<String> = OperationState::ALL
         .iter()
         .filter(|s| !s.is_terminal())
@@ -1923,8 +1863,6 @@ fn wave4_operations_list_outstanding_matches_non_terminal_and_preserves_cursor_p
         expected_sql.join(",")
     );
 
-    // Seed 8 non-terminal ops interleaved beneath 12 newer terminal ops so naive post-LIMIT
-    // filtering would return 0 rows on page 1.
     let non_terminal = [
         (601_i64, "queued"),
         (602, "prepared"),
@@ -1968,7 +1906,6 @@ fn wave4_operations_list_outstanding_matches_non_terminal_and_preserves_cursor_p
             .unwrap();
     }
 
-    // Reject conflicting --outstanding + --state filter at store boundary too.
     assert!(
         store
             .operations_list_query(
@@ -1982,7 +1919,6 @@ fn wave4_operations_list_outstanding_matches_non_terminal_and_preserves_cursor_p
             .is_err()
     );
 
-    // Page 1 (limit=3): returns top 3 non-terminal ops (608, 607, 606), skipping all 12 newer terminal rows!
     let page1 = store
         .operations_list_query(
             &cfg,
@@ -2002,7 +1938,6 @@ fn wave4_operations_list_outstanding_matches_non_terminal_and_preserves_cursor_p
         .collect();
     assert_eq!(ids1, vec![608, 607, 606]);
 
-    // Walk remaining pages with cursor pagination and verify exact full set of non-terminal ops.
     let mut collected = ids1;
     let mut cursor = page1["next_before"].as_i64();
     while let Some(before_id) = cursor {
@@ -2107,7 +2042,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
         )
         .unwrap();
 
-    // Op 801: retired 404 bound unknown (binding_revision=1, 15d old, consecutive_404=2).
     let retired_pol = json!({
         "reconciliation": {
             "binding_revision": 1,
@@ -2145,7 +2079,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
         )
         .unwrap();
 
-    // Op 802: active non-retired bound unknown (consecutive_404=1) — MUST NOT be selected by retired_404!
     let active_pol = json!({
         "reconciliation": {
             "binding_revision": 1,
@@ -2183,7 +2116,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
         )
         .unwrap();
 
-    // Dry-run preview selects ONLY Op 801.
     let preview = store
         .preview_acknowledge_batch(&cfg, BulkAckBucket::Retired404, None, None)
         .unwrap();
@@ -2193,7 +2125,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
     assert_eq!(preview["matched_count"], 1);
     assert_eq!(preview["operation_ids"], json!([801]));
 
-    // Live apply via preselected plan acknowledges Op 801 under sibling $.retired_binding_acknowledged ONLY.
     let plan =
         Store::preselect_ack_plan_for_config(&cfg, BulkAckBucket::Retired404, None, None).unwrap();
     let applied = store
@@ -2206,7 +2137,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
     assert_eq!(applied["ledger_mutated"], false);
     assert_eq!(applied["replay_authorized"], false);
 
-    // Verify Op 801 ledger & legacy $.operator_acknowledged_at untouched; sibling key written cleanly.
     let (st801, job801, pol801_raw): (String, Option<String>, String) = store
         .db
         .query_row(
@@ -2229,13 +2159,11 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
             .is_some()
     );
 
-    // Second preview is idempotent (0 remaining retired_404 unacknowledged).
     let preview2 = store
         .preview_acknowledge_batch(&cfg, BulkAckBucket::Retired404, None, None)
         .unwrap();
     assert_eq!(preview2["matched_count"], 0);
 
-    // Triage without --hide-retired shows Op 801 with retired_acknowledged=true.
     let triage_default = store
         .uncertainty_triage_filtered(&cfg, TriageFilter::default())
         .unwrap();
@@ -2252,7 +2180,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
     assert_eq!(item801["polling_retired"], true);
     assert_eq!(item801["retired_acknowledged"], true);
 
-    // Triage WITH --hide-retired suppresses retired samples while preserving ALL counts!
     let triage_hidden = store
         .uncertainty_triage_filtered(
             &cfg,
@@ -2273,7 +2200,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
         json!([802])
     );
 
-    // Automatic resurface 1: advancing binding_revision from 1 -> 2 invalidates old ack!
     let mut pol_rev2 = pol801.clone();
     pol_rev2["reconciliation"]["binding_revision"] = json!(2);
     store
@@ -2311,8 +2237,6 @@ fn wave4_retired_404_binding_scoped_ack_hide_retired_and_automatic_resurface() {
     assert_eq!(preview_resurfaced["matched_count"], 1);
     assert_eq!(preview_resurfaced["operation_ids"], json!([801]));
 
-    // Automatic resurface 2: if retirement clears (consecutive_404=0 on same binding_revision=1),
-    // retired_acknowledged MUST be false and item MUST NOT be hidden by --hide-retired.
     store
         .db
         .execute("UPDATE operations SET binding_revision=1 WHERE id=801", [])
@@ -2478,7 +2402,6 @@ fn wave4_r1_w4_06_07_retired_ack_o1_writer_lock_and_unacknowledged_filters() {
                 params![at - 60, at + 60],
             )
             .unwrap();
-        // Seed unrelated Answer backlog (not Mine!).
         store.db.execute_batch("BEGIN").unwrap();
         for i in 1..=unrelated_answers {
             let id = 10_000 + i;
@@ -2523,9 +2446,6 @@ fn wave4_r1_w4_06_07_retired_ack_o1_writer_lock_and_unacknowledged_filters() {
         assert_eq!(applied["applied"], 1);
         assert_eq!(applied["operation_ids"], json!([801]));
 
-        // W4-07: while Op 801 stays dynamically retired & revision-matched, BOTH
-        // `recover triage --unacknowledged` and `operations list --outstanding --unacknowledged`
-        // must exclude Op 801; once retirement clears, Op 801 must resurface in BOTH!
         if unrelated_answers == 20 {
             let tr_unack = store
                 .uncertainty_triage_filtered(
@@ -2558,7 +2478,6 @@ fn wave4_r1_w4_06_07_retired_ack_o1_writer_lock_and_unacknowledged_filters() {
                 "operations list --outstanding --unacknowledged must exclude acked retired op: {ops_unack}"
             );
 
-            // Clear retirement (consecutive_404 = 0) -> Op 801 MUST resurface in BOTH!
             let pol_raw: String = store
                 .db
                 .query_row(
@@ -2618,7 +2537,6 @@ fn wave4_r1_w4_06_07_retired_ack_o1_writer_lock_and_unacknowledged_filters() {
         steps.load(Ordering::Relaxed)
     }
 
-    // W4-06: Writer-locked SQLite VM steps must remain O(1) across 20 vs 500 unrelated Answer rows!
     let steps_small = run_apply_with_backlog(20);
     let steps_large = run_apply_with_backlog(500);
     assert!(
@@ -2685,7 +2603,6 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
         )
         .unwrap();
 
-    // Single-origin runtime writes request_activity with NO origin_delivery / fallbacks.
     store
         .runtime_state_for_instance_with_diagnostics(
             &cfg,
@@ -2699,7 +2616,6 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
         )
         .unwrap();
 
-    // Also inject a dummy read_schedule sibling directly into raw runtime_policy to prove M5 strips BOTH siblings.
     let raw_policy: String = store
         .db
         .query_row(
@@ -2718,7 +2634,6 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
         )
         .unwrap();
 
-    // Verbose status & reads carry top-level request_activity with per-kind rows, while effective_runtime.policy strips both siblings.
     let status = store.status(&cfg).unwrap();
     assert!(
         status["effective_runtime"]["policy"]
@@ -2757,7 +2672,6 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
         "challenge_discovery"
     );
 
-    // Health summary & compact health emit aggregate totals only (no per-kind rows).
     let summary = crate::health::summary_report(&status);
     assert_eq!(summary["request_activity"]["window_15m"]["logical"], 4);
     assert!(
@@ -2776,7 +2690,6 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
         "compact health must omit per-kind rows"
     );
 
-    // Enriching a synthetic status payload with raw effective_runtime.policy siblings must strip them and never fall back.
     let mut polluted = status.clone();
     polluted.as_object_mut().unwrap().remove("request_activity");
     polluted["effective_runtime"]["policy"]["request_activity"] =
@@ -2799,7 +2712,6 @@ fn wave1_request_activity_single_origin_projection_and_effective_policy_sanitiza
         "enrich_status must not resurrect request_activity from raw effective_runtime.policy"
     );
 
-    // Stopped controller suppresses top-level request_activity across status and reads.
     store
         .db
         .execute(
@@ -2823,8 +2735,6 @@ fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
     let (_dir, store) = fixture();
     let cfg = Config::default();
 
-    // Seed 129 blocked receipt rows at IDs 101..=229 above an eligible Job row at ID 100.
-    // This forces >2 pages of `LIMIT 64` scanning to reach the opposite-class eligible row (H3).
     store
         .db
         .execute(
@@ -2845,7 +2755,6 @@ fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
             .unwrap();
     }
 
-    // Aggregate blocked mask (bit 7) must skip selection with ZERO persisted cursor writes (H1).
     let mut pass = crate::store::ReconciliationPass::default();
     let mut eph = crate::runtime::read_planner::EphemeralPartialTraversal::default();
     let agg_mask = 1u8 << 7;
@@ -2863,8 +2772,6 @@ fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
         .ok();
     assert!(head_cursor_before.is_none());
 
-    // Partial-class block on Receipt (bit 5): Job (bit 4) stays open.
-    // Bounded LIMIT 64 pages advance ONLY ephemeral continuation cursors across calls until ID 100 is found.
     let receipt_blocked = 1u8 << crate::runtime::read_adapter::CLASS_RECEIPT;
     let mut found_job = None;
     for _ in 0..4 {
@@ -2887,7 +2794,6 @@ fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
     );
     assert_eq!(found_job.job_id.as_deref(), Some("job-100"));
 
-    // Persisted head_cursor / recent_cursor must remain untouched during partial-class pressure.
     let head_cursor_during: Option<String> = store
         .db
         .query_row(
@@ -2901,7 +2807,6 @@ fn wave2_partial_class_ephemeral_traversal_129_blocked_head_and_reopen() {
         "partial-class traversal must NOT persist head_cursor past blocked receipts"
     );
 
-    // Reopening Receipt (`blocked_mask = 0`) resets ephemeral state and immediately selects newest receipt ID 229.
     let reopened = store
         .reconciliation_plan_filtered(&cfg, LaneId::Answer, &mut pass, 0, Some(&mut eph))
         .unwrap();
@@ -2937,7 +2842,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
     let jdg_rev = cfg.lane_revision(LaneId::Judge).unwrap();
     let min_rev = cfg.lane_revision(LaneId::Mine).unwrap();
 
-    // Worst-case legal 3-lane ReadScheduleSnapshot must stay strictly <= 4 KiB (spec ~1,291 B).
     let max_snap = crate::store::ReadScheduleSnapshot {
         schema: crate::store::READ_SCHEDULE_SCHEMA,
         sampled_at: i64::MAX,
@@ -2993,8 +2897,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
         "worst-case read_schedule {encoded_len} B must be <= 4096 B"
     );
 
-    // M7 validation checks: Answer/Mine settled require non-null source_seq; Judge empty requires None;
-    // ordinary requires null source_seq / wake_at and zero source_at / evidence_until.
     let mut bad_missing_seq = max_snap.clone();
     bad_missing_seq.lanes[0].source_seq = None;
     assert!(!bad_missing_seq.validate());
@@ -3002,8 +2904,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
     bad_judge_seq.lanes[1].source_seq = Some(1);
     assert!(!bad_judge_seq.validate());
 
-    // Seed initial runtime_state + origin_delivery marker, then verify out-of-band
-    // `update_read_schedule_only` updates `read_schedule` WITHOUT overwriting `origin_delivery`.
     let delivery_marker = crate::net::origins::OriginDeliverySnapshot {
         enabled: true,
         policy_revision: "rev-preserve".into(),
@@ -3039,7 +2939,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
         )
         .unwrap();
 
-    // Seed live observations matching Answer (answered=true), Mine (completed op), Judge (atomic empty).
     let t0 = now();
     let ans_stamp = crate::store::LaneObservationStamp {
         authority_epoch: 7,
@@ -3158,7 +3057,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
     bad_paired_ev.lanes[2].evidence_until = t0 + 109;
     assert!(!bad_paired_ev.validate());
 
-    // Wrong authority/instance/generation must be rejected cleanly.
     assert!(
         !store
             .update_read_schedule_only("wrong-inst", 7, control.generation, Some(&live_snap))
@@ -3175,7 +3073,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
             .unwrap()
     );
 
-    // Raw `origin_delivery` must remain completely untouched by out-of-band `read_schedule` write!
     let raw_pol: String = store
         .db
         .query_row(
@@ -3191,8 +3088,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
     );
     assert!(pol_val.get("read_schedule").is_some());
 
-    // Relative guidance files in metadata-only `effective_config` must NOT cause
-    // `status` / `reads_projection` to fail when `policy["lane_revisions"]` matches.
     let mut pol_rel = pol_val.clone();
     pol_rel["capabilities"]["answer"]["model"]["core_guidance_file"] =
         json!("nonexistent-relative-answer-core.md");
@@ -3206,7 +3101,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
         )
         .unwrap();
 
-    // Public `status` and `reads` project qualified scheduled_idle AND strip `read_schedule` from `effective_runtime.policy`.
     let status = store.status(&cfg).unwrap();
     assert!(
         status["effective_runtime"]["policy"]
@@ -3248,7 +3142,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
     assert_eq!(rs_arr[0]["historical_count"], 1);
     assert_eq!(rs_arr[0]["paired"], true);
 
-    // Breaking Answer's proof (`answered=false`) must drop BOTH paired Answer and paired Mine while keeping solo Judge!
     store
         .db
         .execute(
@@ -3273,10 +3166,6 @@ fn wave6_read_schedule_validation_size_bounds_and_out_of_band_isolation() {
         "scheduled_idle"
     );
 
-    // R1-07: Historical-only `read_schedule` entry (`wake_at: None`, `reason: "ordinary"`,
-    // `historical_count: 1`, `earliest_historical_recheck_at: Some(...)`) MUST qualify in
-    // `reads_projection().read_schedule` while NOT emitting `observation_schedule` on `status`
-    // or promoting `health` to `scheduled_idle`.
     let hist_only = crate::store::ReadScheduleSnapshot {
         schema: crate::store::READ_SCHEDULE_SCHEMA,
         sampled_at: t0,

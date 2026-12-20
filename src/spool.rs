@@ -1,8 +1,3 @@
-//! Pure-Rust local POSIX spool engine and standalone worker/operator operations.
-//!
-//! Hard authority boundary: this module operates exclusively on spool directory
-//! files and NEVER touches SQLite, `Protocol`, or MinePOA credentials.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
@@ -22,7 +17,6 @@ pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_TOMBSTONE_MAX_RETAINED: usize = 10_000;
 pub const TMP_GC_MIN_AGE_SECONDS: u64 = 3_600;
 
-/// Normative exit codes for `agmi spool <subcmd>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum SpoolExit {
@@ -264,8 +258,6 @@ impl SpoolTask {
         }
     }
 
-    /// Lower rank = higher wake/claim priority: Answer-lane tasks (`answer`, `sharpen`, `select`)
-    /// beat `judge` because a missed Answer closes the epoch, whereas Judge retries across epochs.
     pub(crate) fn priority_rank(self) -> u8 {
         match self {
             Self::Answer | Self::Sharpen | Self::Select => 0,
@@ -493,8 +485,6 @@ pub struct ResponseDigestInput<'a> {
     pub run_id: Option<&'a str>,
 }
 
-/// Canonical timestamp-free response digest used for idempotent `respond`/`fail`
-/// replay across both `responses/<id>.json` and `tombstones/<id>`.
 pub fn compute_response_sha256(input: &ResponseDigestInput<'_>) -> String {
     let mut h = Sha256::new();
     h.update(b"agmi.spool.response.v1\0");
@@ -543,8 +533,6 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Strict lowercase canonical UUIDv4 validation (`8-4-4-4-12`).
-/// Every spool filename ID passes this check before any path operation.
 pub fn is_strict_uuid_v4(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 36 {

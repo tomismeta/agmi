@@ -419,7 +419,6 @@ async fn selected_hydration_does_not_fetch_other_assignments() {
             body
         );
         stream.write_all(reply.as_bytes()).await.unwrap();
-        // Only this selected lookup is served. A bulk traversal would fail.
     });
     let protocol = Protocol::new(&config).unwrap();
     assert!(assignment_needs_hydration(&page, &txid()).unwrap());
@@ -1072,9 +1071,6 @@ fn bound_expiry_distinguishes_missing_facts_from_contradictions() {
 
 #[test]
 fn outage_diagnostics_do_not_turn_unknown_writes_into_retries() {
-    // Current journals retain 503 + 3600 seconds, but not the original body.
-    // The other forms cover legacy halt fixtures and HTTP status fallbacks;
-    // they are not claims that every synthetic body was captured on the wire.
     for (status, body, category) in [
         (503, json!({}), "service_unavailable"),
         (503, json!({"error":"halted"}), "endpoint_halted"),
@@ -1430,8 +1426,6 @@ fn parse_challenge_enforces_shared_answer_max_chars_ceiling() {
         "max_chars above MAX_CHALLENGE_ANSWER_CHARS (10_000) must fail closed at challenge validation"
     );
 
-    // B6: Wire word length ceiling matches solver's UTF-8 byte ceiling (128 bytes):
-    // 64 × 'é' (128 UTF-8 bytes) passes; 65 × 'é' (130 UTF-8 bytes) fails closed!
     let ok_utf8_word = "é".repeat(64);
     assert_eq!(ok_utf8_word.len(), MAX_CHALLENGE_WORD_BYTES);
     let ok_word_body = json!({
@@ -1456,9 +1450,6 @@ fn parse_challenge_enforces_shared_answer_max_chars_ceiling() {
         "B6: word exceeding MAX_CHALLENGE_WORD_BYTES (128 UTF-8 bytes) must fail closed at wire validation"
     );
 
-    // B2 / M4: A 16,384-scalar maximally JSON-escaped candidate (`\u0001` -> 6 bytes each =
-    // 98,304 bytes!) + 16 × 2,048 4-byte emoji priors MUST be budgeted against remaining
-    // GradeTask capacity so constructing an actual `GradeTask::new(...)` SUCCEEDS within 128 KiB!
     let escaped_candidate = format!("a{}", "\u{0001}".repeat(16_383));
     assert_eq!(escaped_candidate.chars().count(), 16_384);
     assert!(serde_json::to_string(&escaped_candidate).unwrap().len() >= 98_000);

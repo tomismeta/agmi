@@ -73,14 +73,20 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
   process-group teardown, and terminal secrecy.
 - **`src/store.rs` & `src/store/`**: SQLite journal format `5` (WAL + `FULL`), binding-checked
-  transitions, linked uncertainty accounting, AnswerLoop storage, stopped-writer `2/3/4 -> 5`
-  conversions, and crash-recoverable `recover rebind` authority re-anchoring (`src/store/rebind.rs`).
-- **`src/runtime.rs` & `src/runtime/`**: single-coordinator loop, served-in-round arbitration, bounded
-  discovery/reconciliation pipelines, and AnswerLoop orchestration (`src/answerloop.rs`).
-- **`src/protocol.rs`, `src/protocol/`, `src/net.rs` & `src/net/origins.rs`**: MinePOA HTTP/1.1 `rustls`-only transport
-  (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries), bounded authorized origin-fallback
-  routing (`<config>.origins.toml`, pre-send-only for mutations, concurrent restriction fencing, single-flight
-  failback probe), duplicate-key-rejecting raw JSON decoding, and scoped restriction ingestion.
+  transitions, modular read scheduling/history/reconciliation (`src/store/reads/{mod,schedule,history,reconciliation}.rs`),
+  read-only operational projections (`src/store/projection.rs`), linked uncertainty accounting,
+  AnswerLoop storage, stopped-writer `2/3/4 -> 5` conversions, and crash-recoverable `recover rebind`
+  authority re-anchoring (`src/store/rebind.rs`).
+- **`src/runtime.rs` & `src/runtime/`**: single-coordinator loop (`driver.rs`), read-demand scheduling
+  and probe arbitration (`scheduling.rs`, `challenge_batch.rs`, `read_planner.rs`, `read_adapter.rs`),
+  served-in-round arbitration, bounded discovery/reconciliation pipelines (`io.rs`), and AnswerLoop
+  orchestration (`src/answerloop.rs`).
+- **`src/protocol.rs`, `src/protocol/`, `src/net.rs` & `src/net/{origins,circuit_breaker,traffic}.rs`**:
+  MinePOA HTTP/1.1 `rustls`-only transport (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries),
+  scoped circuit breakers and AIMD read concurrency, low-cardinality request-activity counters, bounded
+  authorized origin-fallback routing (`<config>.origins.toml`, pre-send-only for mutations, concurrent
+  restriction fencing, single-flight failback probe), duplicate-key-rejecting raw JSON decoding, and
+  scoped restriction ingestion.
 - **`src/solver.rs`, `src/solver/`, `src/spool.rs`, `src/spool_cli.rs` & `adapters/`**: native
   authenticated harness adapters — pure-Rust `omp` stdio gateway (`src/solver/omp.rs`, `omp >= 19.3.0`),
   embedded `adapters/hermes.py` and `adapters/openclaw.mjs` bridges, and the zero-dependency POSIX
@@ -95,7 +101,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   presentation views and modular human/`agmi.cli.v1` renderers (alongside `src/doctor.rs`, `src/epoch.rs`).
 - **`src/config.rs`, `src/admin.rs`, `src/lifecycle/`, `src/registration.rs`**: validated lane config,
   revision-checked atomic patches, account onboarding/rotation, and create-only PoW registration.
-- **`formal/`, `tests/formal_conformance/` & `tools/verify-formal.py`**: pinned Lean 4 (`v4.36.0`)
+- **`formal/`, `tests/formal_conformance/` & `tools/verify-formal.py`**: pinned Lean 4 (`v4.37.1`)
   proofs (`formal/lean/`), private zero-dep Kani crate (`formal/kani/`), modular Rust/Lean lockstep
   oracle (`tests/formal_conformance/`), and CI proof-inventory verifier (`tools/verify-formal.py`).
 

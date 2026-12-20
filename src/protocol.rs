@@ -1,6 +1,3 @@
-//! Hosted API compatibility is based on <https://minepoa.com/go.md>,
-//! <https://minepoa.com/openapi.yaml> and <https://minepoa.com/client/poa.mjs>.
-//! HTTP success is not ledger finality. Unknown write outcomes never authorize replay.
 use crate::capability::LaneId;
 use crate::config::{Config, safe_segment};
 use crate::decision::origin_routing as routing_kernel;
@@ -94,7 +91,6 @@ const MAX_TEXT_CHARS: usize = 16384;
 pub(crate) const MAX_CHALLENGE_ANSWER_CHARS: usize = 10_000;
 pub(crate) const MAX_CHALLENGE_WORD_BYTES: usize = 128;
 
-/// Role-specific validation tokens; canonical payload ownership remains in the journal.
 pub(crate) struct AnswerIntent(());
 pub(crate) struct GradeIntent(());
 pub(crate) struct MineIntent;
@@ -104,8 +100,6 @@ impl AnswerIntent {
         Ok(Self(()))
     }
 
-    /// Validate an Answer payload AND verify the actual outgoing answer satisfies the live
-    /// challenge's UTF-16 length bounds and required seed words (`None` on mismatch).
     pub(crate) fn new_for_challenge(
         payload: &Value,
         challenge: &Challenge,
@@ -125,8 +119,6 @@ impl AnswerIntent {
     }
 }
 impl GradeIntent {
-    /// Validate a Grade payload AND verify its canonical target assignment matches the
-    /// observed assignment that authorized readiness (`None` when targeting a different ID).
     pub(crate) fn new_for_assignment(
         payload: &Value,
         expected_assignment: &str,
@@ -209,7 +201,6 @@ impl EffectIntent {
 const HALT_MIDDLEWARE_ERROR: &str = "endpoint temporarily halted — API hardening in progress";
 pub(crate) const BOUND_JOB_EXPIRY_CONFLICT: &str = "bound_job_expiry_conflict";
 
-/// Bounded diagnostics only; these categories never establish a write outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReadFailure {
@@ -321,7 +312,6 @@ pub(crate) async fn complete_raw_response(request: reqwest::RequestBuilder) -> R
     finish_raw_response(response).await
 }
 
-// Deliberately no Debug: authentication and queued-job identifiers must not enter logs.
 pub(crate) struct Protocol {
     client: Client,
     connect_timeout: Duration,
@@ -353,7 +343,6 @@ pub(crate) enum Outcome {
     Rejected {
         code: String,
     },
-    /// Terminal processed rejection is not proof of unchanged nonce.
     ProcessedRejected {
         code: String,
         next_nonce: Option<u64>,
@@ -368,8 +357,6 @@ pub(crate) enum Outcome {
     Completed,
 }
 
-/// BoundJob is valid only when the identifier was durably learned from this
-/// operation's submit response. An operator-supplied capability is not binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ResponseSource {
@@ -391,16 +378,12 @@ pub(crate) struct DiagnosticEvidence {
     pub reason: String,
     pub retry_after_seconds: Option<u64>,
     pub shape: String,
-    /// Diagnostic vocabulary only; it never grants retry or recovery authority.
     #[serde(default)]
     pub error_category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mining: Option<MiningEvidence>,
 }
 
-/// Private, untrusted leads only. Deliberately no Debug: job IDs are bearer
-/// capabilities. This type must not enter public events/health or authorize
-/// reconciliation. Keep it separate from the dispatch's proven identifiers.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ResponseCandidates {
     pub job_id: Option<String>,
@@ -412,7 +395,6 @@ pub(crate) struct ResponseCandidates {
 pub(crate) enum EvidenceCoverage {
     #[default]
     Missing,
-    /// Supplied by the selected row; not a claim of exhaustive author history.
     Supplied,
     Truncated,
 }
@@ -539,8 +521,6 @@ impl Protocol {
         Self::with_key_client_and_router(config, Some(parse_credential(bytes)?), None, router)
     }
 
-    /// Reloading an unchanged credential retains its opaque authority instance
-    /// and reuses the existing HTTP client / TLS root store.
     #[cfg(test)]
     pub(crate) fn reload(config: &Config, previous: &Self) -> Result<Self> {
         let plan = OriginPlan::primary_only(config.network.origin()?);
@@ -980,7 +960,6 @@ impl Protocol {
             activity,
             pre_reserved_lease,
         };
-        // Validate request construction synchronously before returning (preserves dispatch preflight).
         let _ = Self::build_attempt_request(&self.client, &plan, self.key.as_ref(), 0, deadline)?;
         Ok(Self::complete_request(
             self.client.clone(),
@@ -1108,8 +1087,6 @@ impl Protocol {
         let Some(mut current_origin) = attempt_plan.take_next_origin() else {
             return Err(anyhow::anyhow!(ReadFailure::Request));
         };
-        // F1: Require current authority/fence admission before initial dispatch to any
-        // alternate origin (e.g. a sticky mirror revoked between task spawn and first poll).
         if current_origin != 0 && !router.fence().secondary_attempt_allowed(plan.fence_token) {
             return Err(anyhow::Error::new(ReadFailure::Request));
         }
@@ -1283,9 +1260,6 @@ impl Protocol {
                             continue;
                         }
                         _ => {
-                            // R1-02: Only genuine pre-connect/header transport outages open
-                            // circuit breakers; stale pooled sockets and post-send/body failures
-                            // stay neutral (`ObservationKind::Other`).
                             let obs_kind = if matches!(
                                 outcome,
                                 routing_kernel::AttemptOutcome::PreConnectFailure
@@ -1373,9 +1347,6 @@ impl Protocol {
                         ),
                         Some(elapsed_ms),
                     );
-                    // R1-02: Body-size, body-interruption, and body-read timeout failures stay
-                    // neutral (`ObservationKind::Other`) so they cannot open origin/aggregate
-                    // breakers once response headers were already received.
                     Self::finish_unusable_transport(
                         &router,
                         &mut attempt_plan,
@@ -1389,7 +1360,6 @@ impl Protocol {
                 }
             };
 
-            // Read-only edge outage check delegated to the formally verified routing kernel.
             let http_outcome = if status < 500 && !has_header_restriction {
                 routing_kernel::AttemptOutcome::Success
             } else if crate::net::is_mirror_failover_status(status)
@@ -1484,8 +1454,6 @@ impl Protocol {
                 body.into_response(status, max_delay(header_delay, body_delay)),
                 None,
             );
-            // F2: Publish any body-derived retry restriction to the shared concurrent fence
-            // BEFORE returning the assembled response to the coordinator.
             let discovered_restrictions = hosted.restrictions();
             let has_any_restriction = has_header_restriction || !discovered_restrictions.is_empty();
             if !discovered_restrictions.is_empty() {
@@ -1503,7 +1471,6 @@ impl Protocol {
                     router.fence().acknowledge_restriction_drained();
                 }
             }
-            // Section 5: Tightened structured class-only 503 guard.
             let structured_503 = status == 503
                 && !has_any_restriction
                 && header_delay.is_none()
@@ -1533,8 +1500,6 @@ impl Protocol {
                     has_any_restriction,
                 )
                 .map(Arc::new);
-            // F8 + F13: Only usable 2xx responses qualify for sticky routing promotion;
-            // commit any failed-probe outcome once at exit rather than mid-loop.
             let usable_origin_response =
                 (200..=299).contains(&status) && hosted.response.read_failure.is_none();
             if !attempt_window_recorded {
@@ -1599,12 +1564,6 @@ fn looks_like_json_body(trimmed: &[u8]) -> bool {
     false
 }
 
-/// Conservative positive classifier for read-only `502/503/504/520..=530` edge failover:
-/// - Credential echoes, JSON Content-Types, and any JSON-shaped / scalar / malformed JSON
-///   bodies are strictly rejected (fail closed).
-/// - Empty gateway responses are permitted.
-/// - Non-empty UTF-8 bodies must contain NO application halt/pause/rate-limit/retry markers
-///   and MUST match an unambiguous HTML or concise plain-text gateway/proxy outage page.
 pub(crate) fn is_edge_failover_response_safe(
     content_type: Option<&str>,
     bytes: &[u8],
@@ -2007,16 +1966,12 @@ fn selected_assignment_row<'a>(response: &'a Response, id: &str) -> Result<&'a V
     Ok(row)
 }
 
-/// Present-but-malformed epochs are never repaired using explorer evidence.
-/// The runtime owns all HTTP reads, including their durable read-failure gates.
 pub(crate) fn assignment_needs_hydration(response: &Response, id: &str) -> Result<bool> {
     Ok(selected_assignment_row(response, id)?
         .get("answer_epoch")
         .is_none())
 }
 
-/// Decode only the selected assignment, binding optional explorer evidence to
-/// the exact transaction and answer without assuming a complete inventory page.
 pub(crate) fn parse_selected_assignment(
     response: &Response,
     id: &str,
@@ -2198,7 +2153,6 @@ fn validate_payload(kind: LaneId, payload: &Value) -> Result<()> {
                 .get("answer")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("answer text missing"))?;
-            // Actual dynamic minimum/maximum and words are checked against the fresh challenge by runtime.
             ensure!(
                 !answer.trim().is_empty() && answer.chars().count() <= MAX_TEXT_CHARS,
                 "answer is empty or exceeds safety bound"
@@ -2297,8 +2251,6 @@ fn max_delay(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 pub(crate) fn valid_txid(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-/// Only typed transaction identifiers are canonicalized. Addresses and job
-/// capabilities remain case-sensitive.
 pub(crate) fn canonical_txid(id: &str) -> Result<String> {
     ensure!(valid_txid(id), "invalid transaction identifier");
     Ok(id.to_ascii_lowercase())
@@ -2310,8 +2262,6 @@ pub(crate) enum RecoveryIdentifier {
     Transaction,
 }
 
-/// A matching payload on an unrelated transaction is not request attribution.
-/// Only a capability/txid already durably bound to the dispatch can be used here.
 pub(crate) fn verify_recovery_identifier(
     recorded: Option<&str>,
     candidate: &str,
@@ -3091,7 +3041,6 @@ pub(crate) fn classify_source(
     classify_wallet(kind, response, source, None, true, false).1
 }
 
-/// Sanitized diagnostics, not retry authority or a promise of recovery.
 pub(crate) fn failure_category(response: &Response) -> Option<&'static str> {
     if let Some(failure) = response.read_failure {
         return Some(failure.as_str());
@@ -3154,7 +3103,6 @@ fn response_error_category(kind: LaneId, response: &Response) -> Option<&'static
     }
 }
 
-/// Bounded labels and validated facts only: never copy arbitrary text or identifiers.
 pub(crate) fn response_evidence(
     kind: LaneId,
     source: ResponseSource,
@@ -3209,8 +3157,6 @@ pub(crate) fn response_evidence(
     }
 }
 
-/// Retain bounded syntactically usable leads even when the response is
-/// contradictory. This performs no attribution or outcome classification.
 pub(crate) fn response_candidates(response: &Response) -> ResponseCandidates {
     let job_id = response
         .body
@@ -3256,8 +3202,6 @@ pub(crate) fn parse_challenge(response: &Response) -> Result<Challenge> {
         .get("answered")
         .and_then(Value::as_bool)
         .ok_or_else(|| anyhow::anyhow!("challenge answered flag missing or invalid"))?;
-    // Published hosted protocol currently specifies 120..600. Optional explicit
-    // limits override this fallback; malformed or contradictory limits fail closed.
     let min_chars = challenge_limit(body, "min_chars", 120)?;
     let max_chars = challenge_limit(body, "max_chars", 600)?;
     ensure!(
@@ -3376,14 +3320,11 @@ fn assignment_rows(response: &Response) -> Result<&Vec<Value>> {
     Ok(rows)
 }
 fn assignment_id(row: &Value) -> Result<&str> {
-    // answer_txid is the field emitted by the public reference client's assignments command.
     row.get("answer_txid")
         .and_then(Value::as_str)
         .filter(|id| valid_txid(id))
         .ok_or_else(|| anyhow::anyhow!("assignment answer_txid missing or invalid"))
 }
-/// Bounded row-local evidence only. `Supplied` means this provided list, never
-/// exhaustive lifetime history; an explicit [] differs from a missing field.
 fn parse_author_history(row: &Value, max_history_bytes: usize) -> Result<AuthorHistory> {
     let Some(value) = row.get("author_prior") else {
         return Ok(AuthorHistory::default());
@@ -3404,9 +3345,6 @@ fn parse_author_history(row: &Value, max_history_bytes: usize) -> Result<AuthorH
         .and_then(Value::as_u64)
         .filter(|epoch| *epoch <= i64::MAX as u64)
         .ok_or_else(|| anyhow::anyhow!("author history has no target epoch"))?;
-    // Bound cumulative serialized author-history bytes against the remaining serialized
-    // GradeTask capacity (capped at 32 KiB) so even a maximally JSON-escaped 16,384-scalar
-    // candidate + words + envelope never breaches solver's 128 KiB MAX_TASK_INPUT ceiling.
     let byte_budget = max_history_bytes.min(32 * 1024);
     let mut history = AuthorHistory {
         entries: Vec::with_capacity(values.len().min(16)),
@@ -3438,8 +3376,6 @@ fn parse_author_history(row: &Value, max_history_bytes: usize) -> Result<AuthorH
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("invalid prior answer"))?;
-            // Observed provider excerpts stop at 400 UTF-16 units without a
-            // marker. Treat that boundary conservatively, not as full text.
             let text_truncated = text.encode_utf16().count() >= 400
                 || text.ends_with('…')
                 || text.ends_with("...")
@@ -3473,8 +3409,6 @@ fn parse_author_history(row: &Value, max_history_bytes: usize) -> Result<AuthorH
                 }
                 history.entries.push(entry);
             }
-            // Optional malformed history must not fabricate evidence or stop
-            // all judging. Explicit coverage records the discarded evidence.
             _ => history.coverage = EvidenceCoverage::Truncated,
         }
     }
@@ -3514,8 +3448,6 @@ fn parse_assignment(row: &Value) -> Result<Assignment> {
         .and_then(|s| serde_json::to_string(s).ok())
         .map(|s| s.len())
         .unwrap_or(0);
-    // Reserve 4 KiB for GradeTask JSON keys, request id, assignment txid, epoch, and
-    // AuthorHistory wrapper fields so the complete serialized task fits within MAX_TASK_INPUT.
     let remaining_for_history = crate::solver::MAX_TASK_INPUT
         .saturating_sub(4 * 1024)
         .saturating_sub(candidate_json_bytes)
@@ -3544,8 +3476,6 @@ fn parse_assignment(row: &Value) -> Result<Assignment> {
         author_prior: parse_author_history(row, remaining_for_history)?,
     })
 }
-/// IDs on the current page, without requiring target epochs or explorer reads.
-/// `has_more` may be true: callers must not interpret omission as completion.
 pub(crate) fn assignment_ids(response: &Response) -> Result<Vec<String>> {
     let rows = assignment_rows(response)?;
     let mut seen = std::collections::HashSet::with_capacity(rows.len());

@@ -198,13 +198,10 @@ pub(crate) struct HistoricalUnboundCheck<'a> {
     pub(crate) at: i64,
 }
 
-/// Local-only extension of recover resolve. A preview never opens a writer;
-/// application requires its exact snapshot token and excludes a live controller.
 pub(crate) fn now() -> i64 {
     crate::fs_util::now_unix_seconds()
 }
 
-/// Durable observations are diagnostics, never a submission permit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostedIdentityOutcome {
     Verified,
@@ -232,8 +229,6 @@ impl HostedIdentityOutcome {
         }
     }
 }
-/// Persisted second-resolution deadlines must never expire a fractional second
-/// before Retry-After. Rounding upward is conservative across process restarts.
 pub(crate) fn not_before(seconds: u64) -> i64 {
     now()
         .saturating_add(seconds.min(i64::MAX as u64) as i64)
@@ -268,8 +263,6 @@ pub(crate) struct Operation {
     pub key: String,
     pub state: String,
     pub request: Value,
-    /// Canonical `solver.epoch` decoded from `operations.request` (`0..=i64::MAX`),
-    /// matching SQLite `sql_strict_solver_epoch_expr` identically.
     pub(crate) strict_epoch: Option<u64>,
     pub result: Option<Value>,
     pub payload: Option<Value>,
@@ -282,8 +275,6 @@ pub(crate) struct Operation {
     pub generation: i64,
 }
 
-/// Only retained transition events establish phase starts; updated_at is
-/// intentionally not treated as historical phase evidence.
 #[derive(Default)]
 struct WaitEvidence {
     generating: Option<i64>,
@@ -461,9 +452,6 @@ struct RiskDecision {
 
 const HISTORICAL_EXAMPLE_LIMIT: usize = 20;
 
-// Operations and direct retry linkage remain authoritative; this query never
-// resolves an original or treats age/same-epoch similarity as acceptance.
-// Drive from operation_links so SQLite does not scan every finalized answer.
 pub(super) fn historical_answers_sql() -> String {
     let orig_ep = sql_strict_solver_epoch_expr("original.request");
     let acc_ep = sql_strict_solver_epoch_expr("accepted.request");
@@ -497,15 +485,10 @@ fn sql_strict_solver_epoch_with_extra(req_col: &str, extra: Option<&str>) -> Str
     )
 }
 
-/// Canonical SQLite expression extracting a strict `solver.epoch` (`0..=i64::MAX`)
-/// from an operation's raw JSON `request` column. Returns `NULL` for malformed JSON,
-/// non-object roots or `solver` payloads, non-integer / negative epochs, or oversized
-/// integers that SQLite widens to `real`.
 pub(super) fn sql_strict_solver_epoch_expr(req_col: &str) -> String {
     sql_strict_solver_epoch_with_extra(req_col, None)
 }
 
-/// Variant of `sql_strict_solver_epoch_expr` that also requires `solver.kind` to equal `kind_col`.
 pub(super) fn sql_strict_solver_epoch_for_kind_expr(req_col: &str, kind_col: &str) -> String {
     let safe = format!("CASE WHEN json_valid({req_col}) THEN {req_col} ELSE '{{}}' END");
     sql_strict_solver_epoch_with_extra(
@@ -514,8 +497,6 @@ pub(super) fn sql_strict_solver_epoch_for_kind_expr(req_col: &str, kind_col: &st
     )
 }
 
-/// Extract a strict non-negative `i64` `solver.epoch` (`0..=i64::MAX`) from a parsed
-/// `operations.request` JSON value, matching `sql_strict_solver_epoch_expr` identically.
 pub(crate) fn parse_strict_solver_epoch_value(request: &Value) -> Option<u64> {
     let epoch = request
         .as_object()?
@@ -526,7 +507,6 @@ pub(crate) fn parse_strict_solver_epoch_value(request: &Value) -> Option<u64> {
     u64::try_from(epoch).ok()
 }
 
-/// Extract `solver.epoch` (`0..=i64::MAX`) from a raw JSON `operations.request` string.
 #[cfg(test)]
 pub(crate) fn parse_strict_solver_epoch(raw: &str) -> Option<u64> {
     let value: Value = serde_json::from_str(raw).ok()?;
@@ -536,9 +516,6 @@ pub(crate) fn parse_strict_solver_epoch(raw: &str) -> Option<u64> {
 #[derive(Clone, Default)]
 struct UncertaintyAccounting {
     total: u64,
-    /// False when cumulative historical counts and account-wide grace were
-    /// deliberately not evaluated (unbounded participation-first fresh work).
-    /// Counts read as zero then; evidence must say so instead of implying it.
     history_evaluated: bool,
     own_total: u64,
     own_exempt: u64,
@@ -701,21 +678,6 @@ impl Store {
         )?)
     }
 
-    /// Identity of the database file actually read by this store: the
-    /// authoritative content id from the open connection plus the file object
-    /// identity observed around the open. Diagnostics must match a process
-    /// bracket against this identity, never against a path heartbeat alone.
-    /// Missing file identity reports nulls and never grants attribution.
-    ///
-    /// On unix the identity is verified against the actual open handle at
-    /// projection time, not just the open-time stat: the bundled unix VFS
-    /// reports whether the path was renamed, moved, deleted, or replaced
-    /// since this connection opened it (SQLITE_FCNTL_HAS_MOVED), and the live
-    /// path must still resolve to the pinned file object. An unavailable
-    /// handle answer or any mismatch fails closed instead of attributing a
-    /// different database. The content id is selected on this same handle, so
-    /// callers holding the snapshot transaction across the projection keep
-    /// the rows and the identity describing one view.
     pub(crate) fn journal_identity(&self) -> Result<Value> {
         let (database_id, _) = self.database_identity()?;
         #[cfg(unix)]
@@ -782,7 +744,6 @@ impl Store {
                         .context(LaneControlError::Continuity),
                 );
             }
-            // Unanchored metadata is inspectable, but never grants mutation.
             if binding.writer_inode.is_some() {
                 let writer_path = path.with_extension("writer");
                 let writer =
@@ -1074,9 +1035,6 @@ impl Store {
         if !format_supported {
             bail!("unsupported state schema; stop the runtime and use explicit migration");
         }
-        // Pin the file object actually opened: a path swap between the
-        // pre-open stat and the first read must fail closed, never attribute
-        // the bracket to a different database.
         let reopened = fs::symlink_metadata(&path)?;
         #[cfg(unix)]
         {
@@ -1471,12 +1429,6 @@ pub(crate) fn confirmed_settlement_window_closed(
     })
 }
 
-/// Returns true only when an unbound `unknown` operation is positively proven
-/// historical and no longer active for its lane.
-///
-/// For Answer/Mine, epoch `E` is the work window (`latest > op_epoch`).
-/// For Judge, `answer_epoch` is not assignment expiry; require positive
-/// assignment-specific absence from a complete, valid Judge inventory.
 pub(crate) fn is_strictly_historical_unbound_unknown(
     kind: &str,
     work_key: &str,
@@ -1526,11 +1478,6 @@ fn parse_policy_object(policy_raw: Option<&str>, op_id: i64) -> Result<Value> {
     }
 }
 
-/// Decode `operation_evidence.policy` and any existing `operator_acknowledged_at`.
-/// Returns `Ok((policy_obj, None))` ONLY when the key is ABSENT; `Ok((policy_obj, Some(ts)))`
-/// when it is an exact representable `i64`; and `Err` on malformed JSON, non-object policy,
-/// or ANY present non-`i64` `operator_acknowledged_at` (including JSON `null`, strings,
-/// booleans, floats, or oversized integers).
 pub(super) fn parse_policy_ack_timestamp(
     policy_raw: Option<&str>,
     op_id: i64,
@@ -1548,8 +1495,6 @@ pub(super) fn parse_policy_ack_timestamp(
     Ok((policy, existing_ack))
 }
 
-/// Strictly parse sibling `operation_evidence.policy.retired_binding_acknowledged`
-/// (`{"binding_revision": i64, "acknowledged_at": i64}`), never overloading `operator_acknowledged_at`.
 pub(super) fn parse_policy_retired_binding_ack(
     policy_raw: Option<&str>,
     op_id: i64,
@@ -1593,17 +1538,6 @@ impl Store {
         let _ = self.db.busy_timeout(timeout);
     }
 
-    /// Single authoritative read-time classification for unbound `unknown` operations shared
-    /// by `routing_busy`, `status` projection, `uncertainty_triage`, and bulk acknowledgement.
-    ///
-    /// Returns `Ok(false)` (not permanently historical / still potentially live) whenever:
-    /// - lane kind is unrecognized,
-    /// - Judge lacks >=2 epoch lag, strictly post-operation complete single-page inventory (`observed_at > updated_at`),
-    ///   or positive assignment-specific absence evidence,
-    /// - Answer/Mine is not strictly behind `latest_observed_epoch`, or
-    /// - an Answer unbound `unknown` lacks applied policy (`config.is_none()`) or is NOT
-    ///   permanently ineligible for retry (temporary global pause, timers, and server floors
-    ///   never count as permanent ineligibility).
     pub(crate) fn is_historical_unbound_unknown_op(
         &self,
         check: HistoricalUnboundCheck<'_>,
@@ -1758,9 +1692,6 @@ impl Store {
 impl Store {
     pub(crate) fn routing_busy(&self, config: &Config) -> Result<bool> {
         let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
-        // Active in-flight, local, queued, included, and bound confirmed states always keep
-        // routing busy until authoritative terminal evidence (rebind clears lane_observations,
-        // so bound confirmed ops must stay fenced to their original receipt route).
         let active_unresolved: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM operations WHERE state IN
             ('loop_active','generating','model_unknown','generated','prepared','retry','dispatching','queued','included_pending','confirmed'))",
@@ -1770,7 +1701,6 @@ impl Store {
         if active_unresolved {
             return Ok(true);
         }
-        // Bound unknowns (with job_id or txid) still poll configured endpoints.
         let bound_unknown: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM operations WHERE state='unknown'
              AND (job_id IS NOT NULL OR txid IS NOT NULL))",
@@ -1780,9 +1710,6 @@ impl Store {
         if bound_unknown {
             return Ok(true);
         }
-        // Unbound unknowns (C11): current-epoch, unverified Judge assignments, unobserved-epoch,
-        // or eligible uncertain answer retries always keep routing busy regardless of operator
-        // acknowledgement (acknowledgement is a note, never a live-routing waiver).
         {
             let judge_assessment = self.judge_assessment_snapshot()?;
             let effective_config = self.applied_policy_config(config)?;
@@ -1818,7 +1745,6 @@ impl Store {
                 }
             }
         }
-        // Reusable payloadless attempts use the canonical model retry assessment.
         let mut statement = self.db.prepare(
             "SELECT kind,work_key FROM operations
             WHERE state IN ('rejected','retry_model','superseded_model_unknown')
@@ -1901,8 +1827,6 @@ impl Store {
         self.continuity()
     }
 
-    /// O(1) routing equality check comparing only the recorded routing profile against
-    /// `config.network.api` without running `routing_busy` or enumerating operations.
     pub(crate) fn routing_matches_config(&self, config: &Config) -> Result<bool> {
         let profile = self.routing_profile()?;
         let configured = serde_json::to_string(&config.network.api)?;
@@ -1978,8 +1902,6 @@ impl Store {
             .context("global control commit uncertain; reread pause state and generation before retrying")
     }
 
-    /// Commit only the recorded update transition. Re-entry after an uncertain
-    /// acknowledgment accepts its exact post-state without repeating control.
     pub(crate) fn restore_update_pause(
         &mut self,
         database_id: &str,
@@ -2113,8 +2035,6 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Only inference with no dispatch artifact is eligible. Network uncertainty
-        // remains untouched, even if the operator invokes this command repeatedly.
         tx.execute(
             "INSERT INTO events(at,code,kind,operation_id)
              SELECT ?1,'model_abandoned',kind,id FROM operations
@@ -2204,7 +2124,6 @@ impl Store {
         if unresolved {
             bail!("preparation capacity is already occupied");
         }
-        // Mining has no model payload; publish its complete prepared intent atomically.
         let payload = (kind == LaneId::Mine && state == "prepared").then_some("{}");
         tx.execute("INSERT INTO operations(kind,work_key,state,request,generation,revision,created_at,updated_at,payload)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8)", params![kind.as_str(),key,state,serde_json::to_string(request)?,control.generation,revision,now(),payload])?;
@@ -2253,8 +2172,6 @@ impl Store {
             "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,?2,?3,?4)",
             params![now(), event, kind.as_str(), id],
         )?;
-        // Prepared intent alone proves no model capture. An explicit captured
-        // retry retains the original capture time (including unknown), never now.
         let reused_model = retry
             .filter(|(_, reuse)| *reuse)
             .map(|(original, _)| original.id);
@@ -2333,7 +2250,6 @@ impl Store {
         if matches!(target_state, "queued" | "unknown" | "included_pending") && !was_effect {
             bail!("effect transition requires durable dispatch intent");
         }
-        // Only local static codes enter the public event stream.
         if !event.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
             bail!("invalid local event code");
         }
@@ -2382,8 +2298,6 @@ impl Store {
                 && op.kind == LaneId::Mine
                 && !config.capabilities.mine.schedule.each_epoch
             {
-                // Unsent drafts can fail fresh challenge validation. Consume the
-                // interval only with their first durable dispatch, not a retry.
                 tx.execute(
                     "INSERT INTO schedule(kind,next_at)
                     SELECT 'mine:participation',?1 WHERE NOT EXISTS(
@@ -2400,8 +2314,6 @@ impl Store {
                 VALUES (?1,(SELECT dispatch_sequence FROM authority WHERE singleton=1),?2)
                 ON CONFLICT(operation_id) DO UPDATE SET dispatch_sequence=excluded.dispatch_sequence,
                 blocked_since=excluded.blocked_since", params![op.id,now()])?;
-            // Local polling cadence is not a server-imposed admission minimum.
-            // Keep an explicit zero so reopening cannot inherit op.next_at.
             tx.execute(
                 "INSERT OR IGNORE INTO operation_timing(operation_id,retry_not_before) VALUES (?1,0)",
                 [op.id],
@@ -2417,9 +2329,6 @@ impl Store {
                     || decision.retry_of.is_some()
                     || !decision.accounting.history_evaluated
                 {
-                    // A skipped historical scan must not present zero as a
-                    // measured count: null counts with history_evaluated=false
-                    // say the scan did not run and did not limit this dispatch.
                     let evaluated = decision.accounting.history_evaluated;
                     let own_count = evaluated.then(|| decision.accounting.active());
                     let account_unresolved = evaluated.then_some(decision.accounting.total);
@@ -2434,8 +2343,6 @@ impl Store {
                             "blocker_ids_truncated":decision.accounting.total>decision.accounting.blockers.len() as u64}))?,lane_revision,
                             serde_json::to_string(&decision.accounting.blockers)?,decision.retry_of,decision.grant,now()],
                     )?;
-                    // Snapshots record evaluated counts only. A skipped scan
-                    // reports zeros that would fabricate absence of history.
                     if decision.accounting.history_evaluated
                         && op.kind == LaneId::Answer
                         && config
@@ -2453,7 +2360,6 @@ impl Store {
                                 decision.accounting.eligible,decision.accounting.exempt],
                         )?;
                     } else if decision.accounting.exempt > 0 {
-                        // Legacy bounded admissions retain their original representation.
                         let historical_answers = historical_answers_sql();
                         tx.execute(
                             &format!(
@@ -2618,9 +2524,6 @@ impl Store {
             tx.commit()?;
             return Ok(false);
         }
-        // Pure diagnostic wait transition: preserve prior real-transition high-water
-        // before ring-buffer trim, while `capture_work_revision`/`work_revision`
-        // ignore `prepared_awaiting_%` so wait explanations never bump `work_revision`.
         tx.execute(
             "INSERT INTO events(at,code,kind,operation_id) VALUES (?1,?2,?3,?4)",
             params![now(), code, kind.as_str(), op_id],
@@ -2661,8 +2564,6 @@ impl Store {
         Ok(())
     }
 
-    /// Extract `solver.epoch` from the raw stored `operations.request` TEXT using the canonical
-    /// decoder (matching SQLite `sql_strict_solver_epoch_expr` identically).
     #[cfg(test)]
     pub(crate) fn operation_strict_solver_epoch(&self, id: i64) -> Result<Option<u64>> {
         let raw: Option<String> = self
@@ -2750,11 +2651,6 @@ impl Store {
         Self::has_table_in(&self.db, name)
     }
 
-    /// Shared by preparation, transactional admission, and read-only status.
-    /// Stream narrow evidence columns; never load historical operation payloads.
-    /// Explicit unbounded participation-first skips the cumulative historical
-    /// scan for fresh work; the skip path keeps one local effect, server
-    /// floors, and the same-work retry ceiling on indexed point lookups.
     fn uncertainty_accounting(
         db: &Connection,
         config: &Config,
@@ -2774,8 +2670,6 @@ impl Store {
         accounting::uncertainty_accounting(db, config, kind, excluding, retry_of, capture_blockers)
     }
 
-    /// Append only changed direct witnesses. A NULL witness revokes eligibility.
-    /// Called inside the dispatch transaction; captured revisions are immutable.
     fn capture_historical_revision(db: &Connection) -> Result<i64> {
         let historical_answers = historical_answers_sql();
         db.execute(&format!(
@@ -3243,7 +3137,6 @@ impl Store {
         self.uncertainty_blocker_with_at(config, LaneId::Answer, Some(epoch), &accounting, cutoff)
     }
 
-    // Domain retry policy is shared by preparation and transactional admission.
     fn answer_retry_policy_blocker(
         db: &Connection,
         config: &Config,
@@ -3348,16 +3241,9 @@ impl Store {
                 Some(accounting.retry_not_before),
             ));
         }
-        // Unbounded participation-first never charges cumulative history against
-        // distinct fresh work: allows() admits any active count, while a finite
-        // cap keeps the previous active()+1<=limit admission boundary.
         if !policy.max_unresolved_operations.allows(accounting.active()) {
             return Some(("lane_unresolved_capacity", None));
         }
-        // The same-work retry ceiling binds even when cumulative history was
-        // not evaluated: a skipped scan always reports total zero, so the
-        // grace must be checked before the empty-history fast path. Evaluated
-        // histories keep the previous strict-first precedence below.
         if !accounting.history_evaluated && accounting.retry_grace_until > cutoff.at {
             return Some((
                 "uncertain_answer_retry_delay",
@@ -3421,10 +3307,6 @@ impl Store {
         ))
     }
 
-    /// Evaluate structural fresh-work capacity ignoring only temporary
-    /// single-writer `effect_in_flight` occupancy. All real blockers (finite
-    /// capacity including the live dispatching op, strict/manual modes, retry
-    /// and server floors, grace) remain enforced.
     fn uncertainty_blocker_ignoring_occupancy_with_at(
         &self,
         config: &Config,
@@ -3452,8 +3334,6 @@ impl Store {
         epoch: u64,
         excluding: Option<i64>,
     ) -> Result<bool> {
-        // Adopted journals lack dispatch sequences. A retained creation event
-        // proves complete later history; missing/pruned history is conservative.
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
             WHERE o.kind='mine' AND o.work_key>=?1 AND o.work_key<?3 AND (?2 IS NULL OR o.id!=?2)
@@ -3579,7 +3459,6 @@ impl Store {
         evidence: &Value,
         candidates: &Value,
     ) -> Result<()> {
-        // Request-bound restrictions are ingested before this local evidence CAS.
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         self.record_candidates(id, candidates)?;
         self.record_evidence(id, evidence)?;
@@ -3600,8 +3479,6 @@ impl Store {
         if text.len() > 4096 {
             bail!("private candidate evidence exceeds bound");
         }
-        // Preserve the first nonempty set; differing later sets mark incomplete
-        // coverage rather than turning polling into another unbounded journal.
         self.db.execute(
             "INSERT INTO operation_candidates(operation_id,candidates) VALUES (?1,?2)
             ON CONFLICT(operation_id) DO UPDATE SET truncated=CASE
@@ -3793,7 +3670,6 @@ impl Store {
         self.runtime_state_for_instance(config, reload_blocked, once, None, None)
     }
 
-    /// Release unused SQLite page-cache memory back to the allocator to keep steady-state RSS low.
     pub(crate) fn shrink_memory(&self) {
         let _ = self.db.execute_batch("PRAGMA shrink_memory;");
     }
@@ -3831,7 +3707,6 @@ impl Store {
         read_schedule: Option<&ReadScheduleSnapshot>,
     ) -> Result<()> {
         self.continuity()?;
-        // Reserve the writer before reading metadata that concurrent lane controls can change.
         let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut policy = json!({"capabilities":config.capabilities,
             "identity":config.identity,"runtime":config.runtime,"build":crate::runtime::build_info()});
@@ -3991,10 +3866,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Out-of-band update of ONLY the disposable `runtime_policy.read_schedule` sibling (C6).
-    /// Strictly leaves `origin_delivery`, `origin_delivery_windows`, `request_activity`, and
-    /// `runtime_state.observed_at` untouched, and refuses writes on instance/epoch/generation
-    /// mismatch or when the controller is stopped.
     pub(crate) fn update_read_schedule_only(
         &self,
         instance: &str,
@@ -4056,8 +3927,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Persist the completed read, identity evidence and retry floor together.
-    /// A failed write must never leave a durable rejection paired with old identity.
     pub(crate) fn complete_identity_read(
         &self,
         status: Option<u16>,
@@ -4085,7 +3954,6 @@ impl Store {
         Ok(())
     }
 
-    // Skipped/cancelled reads never call this; only a match clears rejection.
     fn write_identity_outcome(
         tx: &rusqlite::Transaction<'_>,
         outcome: HostedIdentityOutcome,
@@ -4109,7 +3977,6 @@ impl Store {
                     ELSE hosted_identity_evidence.legacy_failure END",
             params![outcome.as_str(), now(), outcome.rejection()],
         )?;
-        // The legacy column is a migration input only, not a second classifier.
         tx.execute(
             "UPDATE health_evidence SET hosted_identity_verified=NULL WHERE singleton=1",
             [],
@@ -4199,8 +4066,6 @@ impl Store {
     }
 
     fn wait_evidence(&self) -> Result<std::collections::BTreeMap<i64, WaitEvidence>> {
-        // Bound work even on legacy databases whose diagnostic pruning lagged.
-        // Filtering happens after LIMIT so absent evidence remains unknown.
         let mut statement = self.db.prepare(
             "SELECT operation_id,code,at FROM
              (SELECT id,operation_id,code,at FROM events ORDER BY id DESC LIMIT 2000)
@@ -4528,8 +4393,6 @@ impl Store {
                 } else {
                     "legacy_429_policy_refusal"
                 }),
-                // Old endpoint_halted also represented broad paused/halted flags
-                // and prefix matches. Only the exact middleware category is proof.
                 (Some(503), Some("halt_middleware"))
                     if e.route != LaneId::Mine && e.reason == "proven_not_accepted" =>
                 {
@@ -4549,8 +4412,6 @@ impl Store {
                 "Retained evidence does not establish an eligible refusal. Generic or legacy endpoint_halted 503 is insufficient; exact halt503 also requires a positive proven_not_accepted classification."
             }
         };
-        // Unknown diagnostic fields may carry newer contradictory evidence. Do
-        // not silently discard them when interpreting an older retained record.
         let known_fields = evidence_value
             .as_ref()
             .and_then(Value::as_object)
@@ -4571,13 +4432,10 @@ impl Store {
         let audit: Option<Value> = resolution
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok());
-        // Retirement removes this row from uncertainty accounting. Never make
-        // an unexpired server (or legacy conservative) floor inert that way.
         let retained_floor = captured["retry_not_before"]
             .as_i64()
             .or_else(|| captured["next_at"].as_i64())
             .unwrap_or(i64::MAX);
-        // Older writers could commit diagnostics before their timing update.
         let diagnostic_floor = evidence_value
             .as_ref()
             .map(|evidence| Self::captured_retry_floor(evidence, captured["observed_at"].as_i64()))

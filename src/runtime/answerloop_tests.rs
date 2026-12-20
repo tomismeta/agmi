@@ -5,8 +5,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 
-/// Writes a Hermes-compatible fake native solver script that dispatches by
-/// envelope `kind` (`answer`, `sharpen`, `select`) and counts total invocations.
 fn write_fake_solver(
     dir: &std::path::Path,
     counter_file: &std::path::Path,
@@ -372,7 +370,6 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
         .trim()
         .parse()
         .unwrap();
-    // 2 pitches + 1 pitch select + 1 sharpen + 1 sharpen select = 5 calls.
     assert_eq!(
         calls, 5,
         "expected 5 AnswerLoop slots (2 pitch + select + sharpen + select)"
@@ -398,7 +395,6 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
     assert_eq!(slots[3].stage, Stage::Sharpen);
     assert_eq!(slots[4].stage, Stage::Select);
 
-    // Private recover inspect exposes full AnswerLoop decision & material evidence.
     let inspected = host.ctx.store.inspect(op_id).unwrap();
     assert_eq!(inspected["private"], true);
     assert_eq!(inspected["answerloop"]["status"], "completed_winner");
@@ -408,7 +404,6 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
         5
     );
     assert!(inspected["answerloop"]["winner_proof_digest"].is_string());
-    // Medium #1: Live private inspect exposes blind A/B grades and rule-preservation flags.
     let sel_slot = &inspected["answerloop"]["slots"][2];
     assert_eq!(sel_slot["stage"], "select");
     assert!(sel_slot["rubric_verdict"]["grade_a"].is_u64());
@@ -416,7 +411,6 @@ async fn answerloop_enabled_once_completes_pitch_sharpen_select_and_submits_winn
     assert_eq!(sel_slot["rubric_verdict"]["preserves_rules_a"], true);
     assert_eq!(sel_slot["rubric_verdict"]["preserves_rules_b"], true);
 
-    // Public status & operations_list MUST NEVER leak drafts, rationales, or rubric text.
     let public_status =
         serde_json::to_string(&host.ctx.store.status(&host.ctx.config).unwrap()).unwrap();
     let public_ops = serde_json::to_string(
@@ -554,7 +548,6 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     );
     let op_id = slot.run.as_ref().unwrap().op.id;
 
-    // Wait for Slot 0 preflight -> Pending, then launch Slot 0 synchronously.
     tokio::time::timeout(Duration::from_secs(5), async {
         while slot.pending_slot().is_none() {
             host.collect_answerloop(&mut slot).unwrap();
@@ -567,7 +560,6 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     slot.launch_pending(&mut host).unwrap();
     assert!(slot.busy(), "Slot 0 must now be Running");
 
-    // Hot-reload disable AnswerLoop while Slot 0 is in flight!
     let mut disabled = host.ctx.config.clone();
     disabled
         .capabilities
@@ -581,7 +573,6 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     host.reload().unwrap();
     assert!(host.ctx.config.effective_answer_loop().is_none());
 
-    // Release Slot 0 and collect completion.
     std::fs::write(&release, b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while slot.occupied() {
@@ -592,7 +583,6 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     .await
     .unwrap();
 
-    // Run MUST be retired and parent op discarded with NULL payload (never dispatchable).
     let op = host.ctx.store.operation(op_id).unwrap().unwrap();
     assert_eq!(op.state, "discarded");
     assert!(op.payload.is_none());
@@ -650,7 +640,6 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     );
     let op_id = slot.run.as_ref().unwrap().op.id;
 
-    // Drive the AnswerLoop to completion (CommitWinner -> state='generated').
     tokio::time::timeout(Duration::from_secs(15), async {
         while slot.occupied() {
             host.collect_answerloop(&mut slot).unwrap();
@@ -668,7 +657,6 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     assert_eq!(op.state, "generated");
     assert!(host.can_reuse_answer_payload(op_id).unwrap());
 
-    // Disable AnswerLoop -> retires unsent winner and stamps retired_at.
     let mut disabled = host.ctx.config.clone();
     disabled
         .capabilities
@@ -684,7 +672,6 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
     assert_eq!(after_off.state, "discarded");
     assert!(after_off.payload.is_none());
 
-    // Re-enable AnswerLoop (Off -> Restart -> On): retired origin MUST NOT be reusable!
     let mut reenabled = disabled.clone();
     reenabled
         .capabilities
@@ -751,7 +738,6 @@ async fn answerloop_once_refuses_fresh_multicall_run_and_dispatches_existing_win
         Arc::clone(&submit_count),
     );
 
-    // Part 1: Under `--once`, fresh multi-call AnswerLoop MUST NOT launch 5 calls (0 launches).
     tokio::time::timeout(Duration::from_secs(10), host.run_loop(true))
         .await
         .unwrap()
@@ -762,8 +748,6 @@ async fn answerloop_once_refuses_fresh_multicall_run_and_dispatches_existing_win
     );
     assert_eq!(submit_count.load(Ordering::SeqCst), 0);
 
-    // Part 2: Seed an already-committed AnswerLoop winner (`state = 'generated'`);
-    // `--once` MUST dispatch the already-authorized payload with 0 model launches.
     let words = vec!["burn".to_owned()];
     let fingerprint =
         crate::store::digest(serde_json::to_vec(&(42u64, &words, 10usize, 200usize)).unwrap());
@@ -1110,7 +1094,6 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
             )
             .unwrap();
 
-        // Incumbent MUST be cleared in SQLite; committing s0 MUST fail closed!
         let run_rec = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
         assert_eq!(run_rec.incumbent_slot_id, None);
         assert!(
@@ -1127,8 +1110,6 @@ async fn answerloop_rule_violating_tie_disqualifies_incumbent_with_zero_dispatch
             "disqualified incumbent must never commit to a dispatchable payload"
         );
 
-        // High #1: A 3rd Pitch reproducing the vetoed draft verbatim MUST be marked
-        // CandidateInvalid and NEVER become incumbent or commit!
         let s2 = reserve_and_finish_pitch(&mut host, 3, "Pitch 0 burn draft violating rule.");
         let run_after_p3 = host.ctx.store.answerloop_run(op.id).unwrap().unwrap();
         assert_eq!(run_after_p3.incumbent_slot_id, None);
@@ -1198,9 +1179,6 @@ async fn answerloop_once_allows_genuine_one_call_pitch_override() {
     )
     .unwrap();
     host.reload().unwrap();
-    // Apply an in-memory 1-call AnswerLoop plan (1 Pitch, 0 Sharpen, max_calls_per_run=1)
-    // to verify `--once` enforces the 1-call allowance rather than rejecting AnswerLoop
-    // unconditionally. (Config::load separately rejects 1/0 + stage overrides at load time.)
     host.ctx.config.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
         enabled: true,
         pitch_count: 1,
@@ -1289,9 +1267,6 @@ async fn answerloop_slot_deadline_starts_at_launch_after_pending_contention() {
     });
     let (temp, mut host, _stop) = fixture_with(config);
 
-    // Fake Hermes interpreter that records stdin payload metadata and sleeps 1.0s
-    // during inference so a truncated preflight-based 3s deadline would fail after a
-    // 3.3s Pending wait, while a fresh 3s launch-based deadline succeeds with headroom.
     let captured_meta = temp.path().join("captured_meta.json");
     let interpreter = temp.path().join("slow-hermes-interpreter.py");
     let py = format!(
@@ -1367,7 +1342,6 @@ print(json.dumps({{
     );
     let op_id = slot.run.as_ref().unwrap().op.id;
 
-    // Wait for Slot 0 preflight -> Pending.
     tokio::time::timeout(Duration::from_secs(5), async {
         while slot.pending_slot().is_none() {
             host.collect_answerloop(&mut slot).unwrap();
@@ -1378,8 +1352,6 @@ print(json.dumps({{
     .unwrap();
     let preflight_done_at = now();
 
-    // Simulate Judge / MinePOA contention holding the slot in Pending for longer than
-    // `slot_timeout_seconds` (3.3s > 3s) while `run_timeout_seconds` (60s) still has headroom.
     tokio::time::sleep(Duration::from_millis(3300)).await;
     host.collect_answerloop(&mut slot).unwrap();
     assert!(
@@ -1389,7 +1361,6 @@ print(json.dumps({{
     slot.launch_pending(&mut host).unwrap();
     assert!(slot.busy(), "Slot 0 must now be Running");
 
-    // Verify persisted `operation_evidence.model_deadline` was anchored to `launch_at`, not preflight.
     let slots_at_launch = host.ctx.store.answerloop_slots(op_id).unwrap();
     let launch_at = slots_at_launch[0]
         .launch_at
@@ -1422,7 +1393,6 @@ print(json.dumps({{
         preflight_done_at + 3
     );
 
-    // Wait for Slot 0's 1.0s inference to finish cleanly within its fresh 3s launch budget.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             host.collect_answerloop(&mut slot).unwrap();
@@ -1532,8 +1502,6 @@ async fn answerloop_pending_slot_retires_when_run_deadline_elapses_and_clamps_bu
     .await
     .unwrap();
 
-    // Wait past the 2s run_deadline_at; pending slot must retire cleanly as NotStarted
-    // without ever launching the model.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     host.collect_answerloop(&mut slot).unwrap();
     assert!(slot.pending_slot().is_none());
@@ -1554,7 +1522,6 @@ async fn answerloop_survives_mid_run_challenge_and_identity_outage_without_stall
     config.capabilities.answer.mode = Mode::Active;
     config.capabilities.judge.mode = Mode::Off;
     config.capabilities.mine.mode = Mode::Off;
-    // Short permit + observation windows force both to expire during Slot 0.
     config.identity.read_http_seconds = 2;
     config.identity.permit_ttl_seconds = Some(1);
     config.identity.retry_seconds = 1;
@@ -1588,8 +1555,6 @@ async fn answerloop_survives_mid_run_challenge_and_identity_outage_without_stall
     });
     let (temp, mut host, stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
-    // Slot 0 sleeps 1.3s so both the 1s identity permit and 1s challenge observation expire
-    // before Slot 1 starts; subsequent slots finish immediately.
     let interpreter = temp.path().join("outage-hermes-interpreter.py");
     let py = format!(
         r#"#!/usr/bin/env python3
@@ -1705,11 +1670,6 @@ print(json.dumps({{
     let post_chal_srv = Arc::clone(&post_outage_challenge_checks);
     let post_id_srv = Arc::clone(&post_outage_identity_checks);
 
-    // Server simulates a total /challenge + /identity 503 outage once Slot 0 finishes
-    // (1 <= calls < 5), then recovers once all 5 slots finish (calls >= 5).
-    // Under the prior two-gate per-slot revalidation, Slots 1..4 stalled indefinitely during the outage.
-    // Under Option A, Slots 1..4 complete during the outage and final Target::Prepared + arbitrate()
-    // revalidates fresh /challenge + /identity once the outage lifts before POST /answer.
     let server = tokio::spawn(async move {
         loop {
             let Ok((stream, req)) =
@@ -1895,7 +1855,6 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
     .await
     .unwrap();
 
-    // 1. Stale older-epoch CDN snapshot MUST NOT supersede epoch 42.
     let stale_old_epoch = Challenge {
         epoch: 41,
         words: vec!["old".into()],
@@ -1912,13 +1871,11 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
         "stale older epoch must not retire pending slot"
     );
 
-    // 2. Matching current-epoch snapshot MUST NOT supersede.
     host.observe_answerloop_challenge(&mut slot, &challenge)
         .unwrap();
     assert!(slot.occupied());
     assert!(slot.pending_slot().is_some());
 
-    // 3. Newer epoch immediately retires pending slot as NotStarted and closes discarded.
     let newer_epoch = Challenge {
         epoch: 43,
         words: vec!["next".into()],
@@ -1937,8 +1894,6 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
     assert_eq!(slots[0].outcome, SlotOutcome::NotStarted);
     assert!(!counter.exists(), "superseded pending slot must not launch");
 
-    // 4. Running slot receiving answered:true on same epoch finishes cleanly (no model_unknown)
-    // and skips all remaining slots.
     let challenge_43 = Challenge {
         epoch: 43,
         words: vec!["burn".into()],
@@ -1970,7 +1925,6 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
     };
     host.observe_answerloop_challenge(&mut slot, &answered_43)
         .unwrap();
-    // Still running Slot 0 cleanly; no abort / model_unknown.
     assert!(slot.busy());
     std::fs::write(&release, b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2052,7 +2006,6 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
     let op_id = slot.run.as_ref().unwrap().op.id;
     let run_deadline_at = slot.run.as_ref().unwrap().run_deadline_at;
 
-    // Wait for Slot 0 preflight -> Pending; verify rollback-safe pending telemetry in status & health.
     tokio::time::timeout(Duration::from_secs(5), async {
         while slot.pending_slot().is_none() {
             host.collect_answerloop(&mut slot).unwrap();
@@ -2104,7 +2057,6 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
         "pending_model_execution_expired"
     );
 
-    // Authoritative 401 rejection recorded in SQLite MUST still fence launch_pending().
     let id_policy = host.ctx.identity_policy();
     host.ctx
         .store
@@ -2122,8 +2074,6 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
     );
     assert!(!counter.exists(), "fenced slot must never spawn model");
 
-    // Once identity verifies again (clearing rejection), launch_pending succeeds and clears
-    // awaiting_admission telemetry immediately.
     host.ctx
         .store
         .complete_identity_read(Some(200), None, HostedIdentityOutcome::Verified, id_policy)
@@ -2142,7 +2092,6 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
         .unwrap();
     assert!(running_row["pending_execution_deadline"].is_null());
 
-    // Wait for Slot 0 completion and verify evidence is cleared cleanly.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             host.collect_answerloop(&mut slot).unwrap();
@@ -2266,7 +2215,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
         .unwrap()
         .unwrap();
 
-    // Slot 0: Completed Pitch with sensitive canary text in draft material.
     let s0 = host
         .ctx
         .store
@@ -2324,7 +2272,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
         )
         .unwrap();
 
-    // Slot 1: Prelaunch fault (Neon C9) recorded as not_started + executable_unavailable.
     let s1 = host
         .ctx
         .store
@@ -2366,8 +2313,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
         )
         .unwrap();
 
-    // Reserve an unlaunched slot (`execution = 'reserved', launch_at = NULL`): must NOT inflate
-    // `slots_executed` in either `status` or `epoch` output (matches ObservedSlot::charges_budget).
     let _s2_unlaunched = host
         .ctx
         .store
@@ -2419,7 +2364,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
         "epoch summary must match ObservedSlot::charges_budget and exclude unlaunched reserved slots"
     );
 
-    // Compact diagnostics must preserve sanitized answerloop summary + prelaunch fault without leaks.
     crate::health::compact_diagnostics(&mut status);
     assert_eq!(
         status["work"]["answer"]["answerloop"]["last_prelaunch_fault"],
@@ -2427,7 +2371,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
     );
     assert!(!status.to_string().contains("PRIVATE_DRAFT_CANARY_999"));
 
-    // Arbitrary free-text persisted reason_code / stop_reason must be allowlisted in public status.
     {
         let conn = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
         conn.execute(
@@ -2461,7 +2404,6 @@ fn status_projects_sanitized_answerloop_progress_neon_c9_fault_and_epoch_filter(
             .contains("ARBITRARY_STOP_TEXT_999")
     );
 
-    // Verify `operations_list_filtered(..., Some(epoch), ...)` filters strictly by solver epoch.
     let ep91 = host
         .ctx
         .store
@@ -2628,13 +2570,8 @@ async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock(
         setup_rejected: false,
     };
 
-    // Capture `--once` budget BEFORE holding the external write lock.
     let once_plan = OncePlan::capture(&mut host.ctx).unwrap();
 
-    // 1. Blocked-stage path under a real SQLite IMMEDIATE write lock:
-    //    - retries < 5 -> returns Ok(()), retains self.run + exact pending_winner!
-    //    - retries exhausted (5) -> propagates Err(busy), NEVER converts to AbortedPrelaunch
-    //      and NEVER drops self.run before a durable outcome!
     let db_path = cfg.state_dir.join("state.sqlite3");
     let blocker = rusqlite::Connection::open(&db_path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
@@ -2642,7 +2579,6 @@ async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock(
         .store
         .db_for_test_busy_timeout(Duration::from_millis(25));
 
-    // Start with pending_winner = None so finalize_stage_blocked derives the incumbent & StopReason itself.
     slot.run.as_mut().unwrap().pending_winner = None;
     slot.finalize_stage_blocked(&mut host.ctx, Stage::Sharpen)
         .expect("transient SQLite busy on blocked-stage must defer, not error");
@@ -2654,7 +2590,6 @@ async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock(
         "pending_winner must preserve exact (slot_id, stop_reason) across transient contention"
     );
 
-    // Exhaust remaining retries while lock is still held -> MUST return Err (never AbortedPrelaunch!).
     slot.run.as_mut().unwrap().commit_retries = 5;
     let exhausted_err = slot
         .finalize_stage_blocked(&mut host.ctx, Stage::Sharpen)
@@ -2670,8 +2605,6 @@ async fn commit_pending_winner_retries_exact_winner_after_real_sqlite_busy_lock(
         "operation must remain loop_active rather than closing as AbortedPrelaunch"
     );
 
-    // 2. --once path under a brief real SQLite write lock released on another thread:
-    //    finalize_stalled_once retries synchronously and commits the exact original winner!
     slot.run.as_mut().unwrap().commit_retries = 0;
     host.ctx.once = Some(once_plan);
     let releaser = std::thread::spawn(move || {
@@ -2852,18 +2785,12 @@ async fn cancel_commits_pending_winner_and_failed_close_retains_run() {
         .store
         .db_for_test_busy_timeout(Duration::from_millis(25));
 
-    // 1. Exhaust blocked-stage winner commit retries under a real SQLite IMMEDIATE lock,
-    //    simulating the exact transient error that triggers driver.shutdown() -> cancel().
     let err = slot
         .finalize_stage_blocked(&mut host.ctx, Stage::Sharpen)
         .expect_err("exhausted contention must propagate");
     assert!(is_transient_sqlite_error(&err));
     assert!(slot.run.is_some());
 
-    // 2. Real SIGNAL-TRIGGERED graceful shutdown cancel():
-    //    Send SIGTERM/Ctrl-C via stop_tx so host.ctx.stopping() == true (and active() == false!).
-    //    Lock releases shortly after cancel begins -> MUST commit the verified pending winner
-    //    with its original StopReason (NEVER InterruptedRecovery!) and start ZERO new work.
     stop_tx.send(true).unwrap();
     assert!(host.ctx.stopping());
     assert!(!host.ctx.active(LaneId::Answer).unwrap());
@@ -2894,14 +2821,11 @@ async fn cancel_commits_pending_winner_and_failed_close_retains_run() {
         host.ctx.store.operation(op.id).unwrap().unwrap().state,
         "generated"
     );
-    // Reset stop channel for part 3 (invalidated close test).
     stop_tx.send(false).unwrap();
 
-    // 3. Failed close_invalidated under SQLite write lock must retain self.run until commit succeeds.
     host.ctx
         .store
         .db_for_test_busy_timeout(Duration::from_secs(5));
-    // Retire op1 so strict participation permits seeding a fresh second run on epoch 102.
     rusqlite::Connection::open(&db_path)
         .unwrap()
         .execute("UPDATE operations SET state='final' WHERE id=?1", [op.id])

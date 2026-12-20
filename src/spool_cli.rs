@@ -1,8 +1,3 @@
-//! Standalone `agmi spool` CLI handler.
-//!
-//! Dispatched directly from `main()` BEFORE `config.toml`, SQLite, `Protocol`,
-//! or MinePOA credentials are ever loaded.
-
 use crate::SCHEMA;
 use agmi::spool::{
     self, ClaimSelector, ContextIsolation, CredentialSeparation, DEFAULT_TOMBSTONE_MAX_RETAINED,
@@ -17,70 +12,88 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub(crate) enum SpoolCommand {
-    /// Initialize a persistent local spool directory and immutable spool.json metadata.
+    #[command(
+        about = "Initialize a persistent local spool directory and immutable spool.json metadata"
+    )]
     Init {
-        /// Persistent local spool directory (default <root>/spool when --root is set, else ~/.local/share/agmi/spool).
+        #[arg(
+            help = "Persistent local spool directory (default <root>/spool when --root is set, else ~/.local/share/agmi/spool)"
+        )]
         #[arg(long)]
         spool_dir: Option<PathBuf>,
-        /// Declarative default preset (`webhook` or `polling`).
+        #[arg(help = "Declarative default preset (`webhook` or `polling`)")]
         #[arg(long, value_parser = ["webhook", "polling"])]
         preset: Option<String>,
-        /// Maximum concurrent in-flight slots (1..=64; default 1; use --slots 2 for shared Answer+Judge spools with concurrent workers).
+        #[arg(
+            help = "Maximum concurrent in-flight slots (1..=64; default 1; use --slots 2 for shared Answer+Judge spools with concurrent workers)"
+        )]
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
         slots: Option<u32>,
-        /// Minimum viable attempt budget in seconds.
+        #[arg(help = "Minimum viable attempt budget in seconds")]
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         min_budget_seconds: Option<u64>,
-        /// Minimum remaining time in seconds required to claim a request.
+        #[arg(help = "Minimum remaining time in seconds required to claim a request")]
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         min_claim_seconds: Option<u64>,
-        /// Declared context isolation (`isolated` or `procedural`).
+        #[arg(help = "Declared context isolation (`isolated` or `procedural`)")]
         #[arg(long, value_parser = ["isolated", "procedural"])]
         context_isolation: Option<String>,
-        /// Declared tool isolation (`disabled`, `transport_only`, or `none`).
+        #[arg(help = "Declared tool isolation (`disabled`, `transport_only`, or `none`)")]
         #[arg(long, value_parser = ["disabled", "transport_only", "none"])]
         tool_isolation: Option<String>,
-        /// Declared credential separation (`os_enforced` or `none`).
+        #[arg(help = "Declared credential separation (`os_enforced` or `none`)")]
         #[arg(long, value_parser = ["os_enforced", "none"])]
         credential_separation: Option<String>,
-        /// Slot behavior on claim timeout (`free` or `hold`).
+        #[arg(help = "Slot behavior on claim timeout (`free` or `hold`)")]
         #[arg(long, value_parser = ["free", "hold"])]
         slot_on_timeout: Option<String>,
     },
-    /// List active spool requests from body-free index metadata (never opens prompt bodies).
+    #[command(
+        about = "List active spool requests from body-free index metadata (never opens prompt bodies)"
+    )]
     List {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Perform a single non-looping wake check (exits 0 when work is ready, 15 when idle).
+    #[command(
+        about = "Perform a single non-looping wake check (exits 0 when work is ready, 15 when idle)"
+    )]
     Poll {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
-        /// Exit 0 with `wake_stuck` if an expired dead-waiter claim is holding a slot.
+        #[arg(help = "Exit 0 with `wake_stuck` if an expired dead-waiter claim is holding a slot")]
         #[arg(long)]
         wake_on_stuck: bool,
     },
-    /// Atomically claim a request and write its private 0600 proof to --claim-file.
+    #[command(
+        about = "Atomically claim a request and write its private 0600 proof to --claim-file"
+    )]
     Claim {
-        /// Specific canonical UUIDv4 request ID (mutually exclusive with --next).
+        #[arg(help = "Specific canonical UUIDv4 request ID (mutually exclusive with --next)")]
         #[arg(conflicts_with = "next", required_unless_present = "next")]
         id: Option<String>,
-        /// Claim the earliest-deadline eligible request.
+        #[arg(help = "Claim the earliest-deadline eligible request")]
         #[arg(long, conflicts_with = "id", required_unless_present = "id")]
         next: bool,
-        /// Optional task filter when using --next (`answer`, `judge`, `sharpen`, `select`).
+        #[arg(
+            help = "Optional task filter when using --next (`answer`, `judge`, `sharpen`, `select`)"
+        )]
         #[arg(long, requires = "next", value_parser = ["answer", "judge", "sharpen", "select"])]
         task: Option<String>,
-        /// Private 0600 file to store the claim proof (never printed to stdout or argv).
+        #[arg(
+            help = "Private 0600 file to store the claim proof (never printed to stdout or argv)"
+        )]
         #[arg(long)]
         claim_file: PathBuf,
-        /// Optional worker provenance label recorded in claims/<id>.
+        #[arg(help = "Optional worker provenance label recorded in claims/<id>")]
         #[arg(long, default_value = "worker")]
         worker: String,
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Print immutable request JSON only after verifying ownership via --claim-file.
+    #[command(
+        about = "Print immutable request JSON only after verifying ownership via --claim-file"
+    )]
     Show {
         id: String,
         #[arg(long)]
@@ -88,30 +101,34 @@ pub(crate) enum SpoolCommand {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Check whether agmi is still waiting on this request (exits 0 iff active and wanted).
+    #[command(
+        about = "Check whether agmi is still waiting on this request (exits 0 iff active and wanted)"
+    )]
     Needed {
         id: String,
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Publish a write-once artifact response (idempotent on canonical semantic replay).
+    #[command(
+        about = "Publish a write-once artifact response (idempotent on canonical semantic replay)"
+    )]
     Respond {
         id: String,
         #[arg(long)]
         claim_file: PathBuf,
-        /// File containing the exact raw model output, or `-` to read from stdin.
+        #[arg(help = "File containing the exact raw model output, or `-` to read from stdin")]
         #[arg(long)]
         response_file: PathBuf,
-        /// Declare whether inference-time tools (excluding `agmi spool`) were invoked.
+        #[arg(help = "Declare whether inference-time tools (excluding `agmi spool`) were invoked")]
         #[arg(long)]
         tools_used: bool,
-        /// Optional safe run identifier reported by the worker.
+        #[arg(help = "Optional safe run identifier reported by the worker")]
         #[arg(long)]
         run_id: Option<String>,
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Publish a write-once typed failure response and release the slot cleanly.
+    #[command(about = "Publish a write-once typed failure response and release the slot cleanly")]
     Fail {
         id: String,
         #[arg(long)]
@@ -121,7 +138,9 @@ pub(crate) enum SpoolCommand {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Explicitly abandon a stuck or corrupt claim and free its slot (requires --confirm).
+    #[command(
+        about = "Explicitly abandon a stuck or corrupt claim and free its slot (requires --confirm)"
+    )]
     Abandon {
         id: String,
         #[arg(long)]
@@ -129,17 +148,19 @@ pub(crate) enum SpoolCommand {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Reconcile orphan responses, dead-waiter unclaimed requests, and expired freeable claims.
+    #[command(
+        about = "Reconcile orphan responses, dead-waiter unclaimed requests, and expired freeable claims"
+    )]
     Repair {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Prune expired tombstones and retired artifacts in safe reverse order.
+    #[command(about = "Prune expired tombstones and retired artifacts in safe reverse order")]
     Gc {
         #[arg(long)]
         spool_dir: Option<PathBuf>,
     },
-    /// Inspect passive read-only spool health and metadata.
+    #[command(about = "Inspect passive read-only spool health and metadata")]
     Health {
         #[arg(long)]
         spool_dir: Option<PathBuf>,

@@ -277,13 +277,10 @@ fn queued_policy_and_all_lane_budget_bounds_validate() {
 fn observation_freshness_is_independent_and_refresh_caps_include_jitter() {
     let mut config = Config::default();
     for kind in LaneId::ALL {
-        // Targeted pacing stays clamped at half observation_max_age_seconds.
         assert_eq!(config.discovery_poll_seconds(kind, 30), 60);
-        // Ordinary background discovery spreads deterministically across [60, 90] at defaults.
         assert_eq!(config.ordinary_discovery_spread_window(kind), 30);
         assert_eq!(config.ordinary_discovery_cadence(kind, 0).delay, 60);
         assert_eq!(config.ordinary_discovery_cadence(kind, 30).delay, 90);
-        // Default policy ceiling = M (90) + E(M=90) (14) = 104.
         assert_eq!(config.ordinary_discovery_max_ceiling_seconds(kind), 104);
     }
     config.capabilities.answer.timeouts.read_http_seconds = 1;
@@ -393,7 +390,6 @@ fn judging_exclusions_default_empty_validate_and_change_revision() {
         assert!(!error.contains(&invalid) || invalid.is_empty());
         assert!(Config::load_metadata(&path).is_err());
     }
-    // The existing whole-configuration size bound is the only count limit.
     let mut many = original.clone();
     many.capabilities.judge.excluded_assignments = (0..512).map(|n| format!("{n:064x}")).collect();
     std::fs::write(&path, toml::to_string(&many).unwrap()).unwrap();
@@ -493,7 +489,6 @@ fn new_account_default_matches_config_resolution_and_relative_fallback() {
             .unwrap()
             .state_dir
     );
-    // The default without a platform data root remains config-relative.
     let fallback = Config::parse_bytes(&file, b"state_dir = './agmi'", false).unwrap();
     assert_eq!(
         fallback.state_dir,
@@ -1210,7 +1205,6 @@ fn answerloop_validation_bounds_ceilings_and_diagnostic_roundtrip() {
         2
     );
 
-    // Timeout ceilings > 3600 and blank rubric file fail closed.
     let blank_rubric = temp.path().join("blank-rubric.md");
     std::fs::write(&blank_rubric, "   \n\t  ").unwrap();
     assert!(
@@ -1238,8 +1232,6 @@ fn answerloop_validation_bounds_ceilings_and_diagnostic_roundtrip() {
         .is_err()
     );
 
-    // Config::load_metadata leaves guidance_loaded = false; admin::validate_complete loads AnswerLoop
-    // guidance and produces the exact same Config::revision() as Config::load.
     let valid_path = temp.path().join("valid-admin.toml");
     std::fs::write(
             &valid_path,
@@ -1269,8 +1261,6 @@ fn answerloop_validation_bounds_ceilings_and_diagnostic_roundtrip() {
     assert!(meta.guidance_loaded);
     assert_eq!(meta.revision().unwrap(), loaded.revision().unwrap());
 
-    // Hand-edited TOML pointing ANY guidance or AnswerLoop file at credential_file,
-    // config.toml, or anything inside state_dir MUST be rejected before reading bytes.
     let cred_file = temp.path().join("credential.secret");
     std::fs::write(&cred_file, "pk_never_leak_to_model\n").unwrap();
     let state_dir = temp.path().join("state");
@@ -1309,7 +1299,6 @@ fn answerloop_validation_bounds_ceilings_and_diagnostic_roundtrip() {
         assert_eq!(diag.reason, "guidance_reserved_target");
     }
 
-    // AnswerLoop rubric_file pointing at credential_file.
     let bad_al = temp.path().join("bad-al-cred.toml");
     std::fs::write(
             &bad_al,
@@ -1337,13 +1326,11 @@ fn answerloop_validation_bounds_ceilings_and_diagnostic_roundtrip() {
 fn model_provider_field_and_uniform_search_and_dot_segment_guards_apply_across_harnesses() {
     let mut cfg = Config::default();
     let baseline_rev = cfg.revision().unwrap();
-    // `provider = None` preserves baseline revision parity and defaults Hermes to openai-codex.
     assert_eq!(
         cfg.capabilities.answer.model.hermes_selection(),
         ("openai-codex", cfg.capabilities.answer.model.model.as_str())
     );
 
-    // Explicit Hermes provider validates cleanly and changes revision.
     cfg.capabilities.answer.model.harness = Harness::Hermes;
     cfg.capabilities.answer.model.provider = Some("opencode-go".into());
     cfg.capabilities.answer.model.model = "glm-5.3".into();
@@ -1354,7 +1341,6 @@ fn model_provider_field_and_uniform_search_and_dot_segment_guards_apply_across_h
     );
     assert_ne!(cfg.revision().unwrap(), baseline_rev);
 
-    // Non-Hermes harnesses refuse explicit `provider`, and Hermes refuses slash/dot providers.
     for bad_provider in ["openai/sub", ".", "..", "-bad", ""] {
         let mut bad = cfg.clone();
         bad.capabilities.answer.model.provider = Some(bad_provider.into());
@@ -1365,7 +1351,6 @@ fn model_provider_field_and_uniform_search_and_dot_segment_guards_apply_across_h
     openclaw_with_provider.capabilities.answer.model.model = "openai/gpt-6.1-terra".into();
     assert!(openclaw_with_provider.validate().is_err());
 
-    // Uniform tool-enabled/search and `.`/`..` segment rejection across Hermes, OpenClaw, and OMP.
     for harness in [Harness::Hermes, Harness::Openclaw, Harness::Omp] {
         for (provider, model) in [
             (Some("openrouter"), "openai/gpt-5:online"),
@@ -1404,12 +1389,10 @@ fn identity_permit_ttl_defaults_rollback_safely_and_validates_independently() {
     let mut config = Config::default();
     assert_eq!(config.identity.permit_ttl_seconds, None);
     assert_eq!(config.identity.effective_permit_ttl_seconds(), 300);
-    // Rollback-safe: omitted when None so prior releases with deny_unknown_fields load unmodified configs.
     let serialized = toml::to_string(&config).unwrap();
     assert!(!serialized.contains("permit_ttl_seconds"));
     config.validate().unwrap();
 
-    // Explicit positive override serializes and overrides effective TTL independently of read_http_seconds.
     config.identity.read_http_seconds = 30;
     config.identity.permit_ttl_seconds = Some(180);
     assert_eq!(config.identity.effective_permit_ttl_seconds(), 180);
@@ -1420,7 +1403,6 @@ fn identity_permit_ttl_defaults_rollback_safely_and_validates_independently() {
     );
     config.validate().unwrap();
 
-    // Zero is rejected.
     config.identity.permit_ttl_seconds = Some(0);
     assert!(config.validate().is_err());
 }
@@ -1430,7 +1412,6 @@ fn coalesce_discovery_defaults_omitted_for_rollback_and_roundtrips_explicit_valu
     let mut config = Config::default();
     assert_eq!(config.runtime.coalesce_discovery, None);
     assert!(config.runtime.effective_coalesce_discovery());
-    // Rollback-safe: omitted when None so N-1 releases with deny_unknown_fields load unmodified configs.
     let serialized = toml::to_string(&config).unwrap();
     assert!(!serialized.contains("coalesce_discovery"));
     assert!(!serialized.contains("idle_extension_seconds"));
@@ -1564,7 +1545,6 @@ fn load_enforces_strictest_role_rules_across_aliased_guidance_files() {
 
 #[test]
 fn origin_fallback_companion_policy_validation_and_defaults() {
-    // Config::default() stays strictly primary-only; Config::for_onboarding() authorizes both MinePOA origins.
     assert_eq!(
         Config::default().network.trusted_origins,
         vec!["https://minepoa.com".to_owned()]
@@ -1583,7 +1563,6 @@ fn origin_fallback_companion_policy_validation_and_defaults() {
         vec!["https://minepoa.com".to_owned()]
     );
 
-    // Minimal default MinePOA companion omits default tuning knobs.
     let minimal = toml::to_string(&OriginFallbackPolicy::minepoa_default()).unwrap();
     assert!(minimal.contains("base_url = \"https://minepoa.com\""));
     assert!(minimal.contains("chain = \"poa-mainnet-1\""));
@@ -1595,7 +1574,6 @@ fn origin_fallback_companion_policy_validation_and_defaults() {
     let cfg_path = dir.path().join("config.toml");
     let companion = crate::fs_util::origins_companion_path(&cfg_path);
 
-    // Single-origin config with missing companion -> disabled, no warning.
     let single = Config::default();
     let loaded_single = single.load_origin_policy(&cfg_path).unwrap();
     assert!(!loaded_single.configured);
@@ -1603,26 +1581,21 @@ fn origin_fallback_companion_policy_validation_and_defaults() {
     assert_eq!(loaded_single.file_revision, "missing");
     assert!(!loaded_single.multi_origin_trust_without_companion);
 
-    // Multi-origin trust without companion -> disabled + drift warning (never implicit failover).
     let multi = Config::for_onboarding();
     let loaded_multi = multi.load_origin_policy(&cfg_path).unwrap();
     assert!(!loaded_multi.configured);
     assert!(!loaded_multi.plan.has_fallbacks());
     assert!(loaded_multi.multi_origin_trust_without_companion);
 
-    // Companion with untrusted fallback rejected against single-origin config.
     std::fs::write(&companion, &minimal).unwrap();
     assert!(single.load_origin_policy(&cfg_path).is_err());
 
-    // Valid companion loads cleanly against multi-origin config (including 0644 permissions)
-    // and leaves Config::revision() unchanged.
     let loaded_active = multi.load_origin_policy(&cfg_path).unwrap();
     assert!(loaded_active.configured);
     assert!(loaded_active.plan.has_fallbacks());
     assert_eq!(loaded_active.plan.origins().len(), 2);
     assert!(!loaded_active.multi_origin_trust_without_companion);
 
-    // Unknown field rejected without leaking parser internals.
     std::fs::write(
         &companion,
         format!("{minimal}secret_field = 'do-not-leak'\n"),
@@ -1631,7 +1604,6 @@ fn origin_fallback_companion_policy_validation_and_defaults() {
     let err = multi.load_origin_policy(&cfg_path).unwrap_err().to_string();
     assert!(!err.contains("do-not-leak"));
 
-    // Base URL or chain mismatch rejected.
     std::fs::write(
         &companion,
         "base_url = \"https://minepoa.org\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n",
@@ -1639,7 +1611,6 @@ fn origin_fallback_companion_policy_validation_and_defaults() {
     .unwrap();
     assert!(multi.load_origin_policy(&cfg_path).is_err());
 
-    // Companion is protected by reserved-target aliasing checks.
     assert!(crate::fs_util::is_reserved_target(
         &cfg_path,
         Path::new(""),
@@ -1668,10 +1639,8 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
     base.network.credential_file = cred.clone();
     base.capabilities.answer.model.core_guidance_file = Some(guidance.clone());
 
-    // Distinct companion path is safe.
     ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap();
 
-    // Aliasing credential_file is rejected before reading (whether present or absent).
     let mut cred_alias = base.clone();
     cred_alias.network.credential_file = companion.clone();
     let err = ensure_companion_target_safe(&cred_alias, &cfg_path, &companion).unwrap_err();
@@ -1695,14 +1664,12 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
     );
     std::fs::remove_file(&companion).unwrap();
 
-    // Aliasing config_path itself is rejected.
     let err = ensure_companion_target_safe(&base, &cfg_path, &cfg_path).unwrap_err();
     assert_eq!(
         err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
         "origin_policy_unsafe_target"
     );
 
-    // Aliasing answer/judge/answer_loop guidance files is rejected.
     for mut bad in [
         {
             let mut c = base.clone();
@@ -1739,7 +1706,6 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
             err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
             "origin_policy_unsafe_target"
         );
-        // Relative path form against config parent is also rejected.
         bad.capabilities.answer.model.guidance_file =
             Some(PathBuf::from("config.toml.origins.toml"));
         let rel_err = ensure_companion_target_safe(&bad, &cfg_path, &companion).unwrap_err();
@@ -1749,7 +1715,6 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
         );
     }
 
-    // Companion equal to or inside state_dir is rejected.
     let err = ensure_companion_target_safe(&base, &cfg_path, &state_dir).unwrap_err();
     assert_eq!(
         err.downcast_ref::<ConfigDiagnostic>().unwrap().reason(),
@@ -1765,7 +1730,6 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        // Symlinked companion is rejected immediately.
         let other = dir.path().join("other.toml");
         std::fs::write(&other, "").unwrap();
         symlink(&other, &companion).unwrap();
@@ -1776,7 +1740,6 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
         );
         std::fs::remove_file(&companion).unwrap();
 
-        // Hardlink from companion to credential_file is caught by (dev, ino) identity.
         std::fs::hard_link(&cred, &companion).unwrap();
         let err = ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap_err();
         assert_eq!(
@@ -1785,7 +1748,6 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
         );
         std::fs::remove_file(&companion).unwrap();
 
-        // Hardlink from companion to guidance_file is caught by (dev, ino) identity.
         std::fs::hard_link(&guidance, &companion).unwrap();
         let err = ensure_companion_target_safe(&base, &cfg_path, &companion).unwrap_err();
         assert_eq!(
@@ -1798,13 +1760,10 @@ fn ensure_companion_target_safe_rejects_reserved_aliases_and_links() {
 
 #[test]
 fn spool_config_validation_revision_identity_and_native_serialization_parity() {
-    // 1. Native configs serialize identically without a `spool` key so existing
-    //    lane_revision and producer_revision hashes remain byte-identical.
     let native = Config::default();
     let answer_json = serde_json::to_value(&native.capabilities.answer.model).unwrap();
     assert!(answer_json.get("spool").is_none());
 
-    // 2. Spool config validation enforces clean boundaries.
     let mut cfg = Config::default();
     cfg.capabilities.answer.model = ModelConfig {
         harness: Harness::Spool,
@@ -1831,27 +1790,22 @@ fn spool_config_validation_revision_identity_and_native_serialization_parity() {
     };
     cfg.validate().unwrap();
 
-    // Missing spool table is rejected.
     let mut bad = cfg.clone();
     bad.capabilities.answer.model.spool = None;
     assert!(bad.validate().is_err());
 
-    // Specifying executable on spool is rejected.
     let mut bad = cfg.clone();
     bad.capabilities.answer.model.executable = PathBuf::from("sh");
     assert!(bad.validate().is_err());
 
-    // Specifying spool table on native harness is rejected.
     let mut bad = Config::default();
     bad.capabilities.answer.model.spool = Some(SpoolConfig::default());
     assert!(bad.validate().is_err());
 
-    // Ephemeral /tmp spool dir is rejected.
     let mut bad = cfg.clone();
     bad.capabilities.answer.model.spool.as_mut().unwrap().dir = PathBuf::from("/tmp/bad-spool");
     assert!(bad.validate().is_err());
 
-    // Non-HTTPS webhook URL is rejected.
     let mut bad = cfg.clone();
     bad.capabilities
         .answer
@@ -1862,7 +1816,6 @@ fn spool_config_validation_revision_identity_and_native_serialization_parity() {
         .webhook_url = Some("http://example.invalid/hook".into());
     assert!(bad.validate().is_err());
 
-    // Webhook URL without secret file (or secret without URL) is rejected.
     let mut bad = cfg.clone();
     bad.capabilities
         .answer
@@ -1883,7 +1836,6 @@ fn spool_config_validation_revision_identity_and_native_serialization_parity() {
         .webhook_url = None;
     assert!(bad.validate().is_err());
 
-    // 3. Re-initializing spool.json changes producer_revision via (spool_id, profile_digest).
     #[cfg(unix)]
     {
         let base = std::env::var_os("HOME")
@@ -1905,7 +1857,6 @@ fn spool_config_validation_revision_identity_and_native_serialization_parity() {
         cfg_a.capabilities.answer.model.spool.as_mut().unwrap().dir = dir_a.clone();
         let rev_a1 = cfg_a.producer_revision(LaneId::Answer).unwrap();
 
-        // Replace spool.json with spool-b's metadata (different spool_id).
         std::fs::copy(dir_b.join("spool.json"), dir_a.join("spool.json")).unwrap();
         let rev_a2 = cfg_a.producer_revision(LaneId::Answer).unwrap();
         assert_ne!(rev_a1, rev_a2);
@@ -1914,8 +1865,6 @@ fn spool_config_validation_revision_identity_and_native_serialization_parity() {
 
 #[test]
 fn w3_05_stage_model_override_keeps_v051_required_fields_for_native_harnesses() {
-    // Disabled native override missing executable/model/reasoning must fail deserialization
-    // (preserving v0.5.1 strictness and rollback safety).
     let missing_native: serde_json::Value = serde_json::json!({
         "enabled": false,
         "pitch_model": {
@@ -1924,7 +1873,6 @@ fn w3_05_stage_model_override_keeps_v051_required_fields_for_native_harnesses() 
     });
     assert!(serde_json::from_value::<AnswerLoopConfig>(missing_native).is_err());
 
-    // Explicit empty strings remain accepted at deserialization time, matching v0.5.1.
     let empty_native: serde_json::Value = serde_json::json!({
         "enabled": false,
         "pitch_model": {
@@ -1936,7 +1884,6 @@ fn w3_05_stage_model_override_keeps_v051_required_fields_for_native_harnesses() 
     });
     assert!(serde_json::from_value::<AnswerLoopConfig>(empty_native).is_ok());
 
-    // Spool stage overrides may omit executable/model/reasoning.
     let spool_stage: serde_json::Value = serde_json::json!({
         "enabled": false,
         "pitch_model": {
@@ -1973,9 +1920,6 @@ harness = "spool"
 dir = "worker-spool"
 "#;
 
-    // Even when the relative path is validated before resolution, Config::from_bytes
-    // resolves it against the config file's parent directory (persistent -> accepted,
-    // /tmp -> rejected).
     let ok_cfg_path = persistent.path().join("config.toml");
     let parsed = Config::parse_bytes(&ok_cfg_path, toml.as_bytes(), false).unwrap();
     assert_eq!(
@@ -1986,7 +1930,6 @@ dir = "worker-spool"
     let bad_cfg_path = ephemeral.path().join("config.toml");
     assert!(Config::parse_bytes(&bad_cfg_path, toml.as_bytes(), false).is_err());
 
-    // Effective AnswerLoop stage override with relative spool dir under /tmp must also be rejected.
     let stage_toml = r#"
 [capabilities.answer.preparation]
 max_attempts_per_work = 4
@@ -2021,8 +1964,6 @@ fn wave6_idle_extension_none_vs_some_opt_out_semantics() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.toml");
 
-    // Raw omitted `idle_extension_seconds = None` allows C6 elective scheduled idle
-    // while keeping the legacy 15s effective idle extension.
     let default_cfg = Config::parse_bytes(&cfg_path, b"", false).unwrap();
     assert_eq!(
         default_cfg
@@ -2058,8 +1999,6 @@ fn wave6_idle_extension_none_vs_some_opt_out_semantics() {
         );
     }
 
-    // Explicit `idle_extension_seconds = 15` opts OUT of C6 elective scheduled idle
-    // while preserving the exact legacy 15s extension; `0` also opts out.
     let explicit_toml = r#"
 [capabilities.answer.schedule]
 idle_extension_seconds = 15

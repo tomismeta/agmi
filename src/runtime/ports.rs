@@ -117,9 +117,6 @@ impl HostContext {
         ready: &ReadyEffect,
     ) -> Result<bool> {
         self.scoped_binding(lane, &ready.op)?;
-        // Drop a contradicted offer so the lane's targeted refresh can
-        // revalidate or retire its durable preparation. A matching snapshot
-        // does not require rebuilding its already-prepared artifact.
         Ok(self.ready_current(ready)?
             && !self
                 .store
@@ -211,8 +208,6 @@ impl HostContext {
     ) -> Result<Option<ReadFlight>> {
         let ordinary_first_page = !targeted && offset.unwrap_or(0) == 0;
         if ordinary_first_page {
-            // Section 6 (C4): Reservation rechecks supplemental failure gate for ordinary
-            // first-page discovery only (never targeted inventory or page continuations).
             let backoff = self
                 .store
                 .read_backoff(&Self::discovery_key(LaneId::Judge))?;
@@ -451,8 +446,6 @@ impl HostContext {
         &self,
         assignment: &Assignment,
     ) -> Result<Option<GradeTask>> {
-        // Propagate genuine control/store errors (`request_id`), while isolating invalid
-        // task-context refusal (`GradeTask::new`) to this single assignment.
         let id = self.request_id(LaneId::Judge, &assignment.id)?;
         Ok(GradeTask::new(SolverRequest {
             id,

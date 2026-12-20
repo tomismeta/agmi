@@ -55,7 +55,6 @@ fn fits_with_presentation(
         return false;
     }
     let pres = presentation_value(truncated, omitted, resource_details_omitted);
-    // Inserting `"presentation":<pres>` into a non-empty JSON object adds `,"presentation":` (16 bytes).
     base.saturating_add(16).saturating_add(json_byte_len(&pres)) <= COMPACT_LIMIT
 }
 

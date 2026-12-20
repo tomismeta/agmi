@@ -156,8 +156,6 @@ fn start_claims(
 ) -> Vec<(i64, bool)> {
     assert!(candidates.len() <= 2);
     let mut started = Vec::new();
-    // Keep both reads in flight until the captured batch has been launched,
-    // exactly as Recovery::plan does before collecting any completion.
     for (candidate, service) in candidates {
         let op = store.operation(candidate).unwrap().unwrap();
         let key = Store::operation_read_key(&op).unwrap();
@@ -494,8 +492,6 @@ fn backlog_work(count: i64, missing: bool) -> (u64, u64) {
             )
             .unwrap();
     }
-    // Retained resource restrictions must not make every account-scope probe
-    // scan unrelated job history, even when no current row can be serviced.
     store.db.execute(
         "INSERT INTO request_restrictions
             (authority,origin,scope,target,basis,not_before,observed_at,request_id,source,read_class,effect_class)
@@ -793,7 +789,6 @@ fn reconciliation_failed_claim_preserves_cursor_and_service_until_actual_claim()
     let ordinary = seed(&store, LaneId::Judge, 2, false);
     let recent = seed(&store, LaneId::Judge, 3, false);
     let at = now();
-    // Missing is not due yet, so the second selected candidate is ordinary.
     store
         .db
         .execute(
@@ -821,7 +816,6 @@ fn reconciliation_failed_claim_preserves_cursor_and_service_until_actual_claim()
             )
             .unwrap()
     );
-    // A concurrent reservation wins after selection, before Recovery can claim.
     assert!(store.read_started(&ordinary).unwrap());
     let fair = store
         .reconciliation_schedule("reconciliation:fair:judge")
@@ -948,7 +942,6 @@ fn discovery_refresh_clamps_only_successful_cadence_and_preserves_durable_floors
             .discovery_next_at(&config, LaneId::Judge, &store.read_backoff(&key).unwrap())
             .unwrap()
     };
-    // Ordinary ceiling at defaults (120/120/30, idle_extension=15 -> E(90)=14) is 104s -> clamped to at + 105.
     assert_eq!(next(&store), at + 105);
     store.db.execute(
         "UPDATE read_state SET local_next_at=?1,server_not_before=?2,retained_conservative_floor=?3
@@ -2365,7 +2358,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
     let (_dir, _config, store, key, at) = mine_relevance_fixture();
     let since = at - 15 * 86_400;
     store.set_authority_epoch(1).unwrap();
-    // Seed 2 consecutive 404s bound 15 days ago.
     let prov = ReconciliationProvenance {
         binding_revision: 1,
         bound_since: Some(since),
@@ -2414,7 +2406,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         Some(86_400)
     );
 
-    // A transient timeout (status=None) must also preserve consecutive_404 = 2 and the decay floor.
     let mut p_to = after_502;
     p_to.active_request_sequence = Some(105);
     store.save_reconciliation_provenance(1, &p_to).unwrap();
@@ -2453,7 +2444,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
         Some(86_400)
     );
 
-    // A subsequent 404 keeps consecutive_404 = 2 and restores HTTP 404 status.
     let mut p2 = after_timeout;
     p2.active_request_sequence = Some(11);
     store.save_reconciliation_provenance(1, &p2).unwrap();
@@ -2483,7 +2473,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
     assert_eq!(after_404.consecutive_404, 2);
     assert_eq!(after_404.last_status, Some(404));
 
-    // Without a recent same-origin 2xx read, >= 14d falls back to 24h (86_400s).
     store
         .db
         .execute(
@@ -2499,8 +2488,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
     assert_eq!(decay_no_2xx.cadence(), Some(86_400));
     assert!(!decay_no_2xx.is_retired());
 
-    // With a recent same-origin strict-2xx (`last_http_success_at` within 24h, even if a later
-    // read got 503), >= 14d retires background polling to 0 polls.
     store
         .db
         .execute(
@@ -2516,7 +2503,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
     assert!(decay_with_2xx.is_retired());
     assert_eq!(decay_with_2xx.due_at(), None);
 
-    // An authoritative non-404 2xx response resets consecutive_404 to 0.
     let mut p3 = store.reconciliation_provenance(1, 1).unwrap().unwrap();
     p3.active_request_sequence = Some(12);
     store.save_reconciliation_provenance(1, &p3).unwrap();
@@ -2556,8 +2542,6 @@ fn transient_errors_preserve_consecutive_404_and_14d_rung_requires_recent_origin
 fn monotone_historical_404_stays_decayed_across_stale_discovery_and_matches_inspection() {
     let (_dir, config, store, key, at) = mine_relevance_fixture();
     aged_missing_provenance(&store, 1, at);
-    // Simulate transient MinePOA discovery outage (observation expired by 300s) plus
-    // a transient timeout (`status=None`) on the dead job read itself.
     let stale_at = at + config.schedule(LaneId::Mine).observation_max_age_seconds as i64 + 300;
     let mut p = store.reconciliation_provenance(1, 1).unwrap().unwrap();
     p.last_status = None;
@@ -2572,7 +2556,6 @@ fn monotone_historical_404_stays_decayed_across_stale_discovery_and_matches_insp
         )
         .unwrap();
 
-    // Scheduler (`reconciliation_delayed`) and inspection (`bound_next_observation`) must agree.
     let mut pass = ReconciliationPass::default();
     assert!(
         store
@@ -2638,7 +2621,6 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
     store.set_authority_epoch(1).unwrap();
     store.runtime_state(&config, false).unwrap();
     let at = now();
-    // Stamped current-authority observation at epoch 20 on answer lane.
     let generation = store.control().unwrap().generation;
     store
         .db
@@ -2649,7 +2631,6 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
         )
         .unwrap();
 
-    // Op 1: Judge job from epoch 18 (>=2 epochs behind 20).
     seed(&store, LaneId::Judge, 1, true);
     store
         .db
@@ -2660,7 +2641,6 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
         .unwrap();
     aged_missing_provenance(&store, 1, at);
 
-    // Op 2: Judge job from epoch 19 (only 1 epoch behind 20 -> still needs fresh assessment).
     seed(&store, LaneId::Judge, 2, true);
     store
         .db
@@ -2671,7 +2651,6 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
         .unwrap();
     aged_missing_provenance(&store, 2, at);
 
-    // Op 3: Judge job with no epoch (needs fresh assessment).
     seed(&store, LaneId::Judge, 3, true);
     aged_missing_provenance(&store, 3, at);
 
@@ -2729,8 +2708,6 @@ fn judge_decay_uses_monotone_two_epoch_lag_but_expires_valid_until_when_epoch_ab
         .record_lane_participation(LaneId::Judge, &stamp, &assessment)
         .unwrap();
 
-    // Past valid_until: checking a non-monotone recent Judge op (epoch 19, E-1) or
-    // epochless op FIRST must NOT invalidate the pass for older monotone ops (epoch 18, E-2).
     let expired = at + 200;
     let mut pass = ReconciliationPass::default();
     assert!(
@@ -2841,7 +2818,6 @@ fn exhaustive_next_consecutive_404_transition_proof() {
 #[test]
 fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_replay() {
     let (_dir, config, store, key, at) = mine_relevance_fixture();
-    // Helper to stamp an active job read and complete it.
     let run_job_read = |store: &Store,
                         seq: u64,
                         status: Option<u16>,
@@ -2879,7 +2855,6 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
         );
     };
 
-    // Step 1: 404 -> timeout -> 404 MUST NOT reach qualification (streak resets on pre-qual timeout).
     run_job_read(&store, 10, Some(404), Some("not_found"), true);
     assert_eq!(
         store
@@ -2914,7 +2889,6 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
             .is_none()
     );
 
-    // Step 2: Second consecutive 404 reaches qualification (2), then timeout preserves 2.
     run_job_read(&store, 13, Some(404), Some("not_found"), true);
     assert_eq!(
         store
@@ -2933,7 +2907,6 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
             .consecutive_404,
         2
     );
-    // Update read_state status to NULL to mirror live timeout completion and check stale discovery.
     store
         .db
         .execute(
@@ -2949,10 +2922,8 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
             .unwrap(),
         "qualified 404 after timeout must stay decayed across stale discovery"
     );
-    // Invariant: unknown op state is NEVER silently cleared or replayed.
     assert_eq!(store.operation(1).unwrap().unwrap().state, "unknown");
 
-    // Step 3: HTTP 408 and 429 and usable 202 each reset streak to 0.
     for (seq, code) in [(15u64, 408u16), (16, 429), (17, 202)] {
         run_job_read(&store, seq * 10, Some(404), Some("not_found"), true);
         run_job_read(&store, seq * 10 + 1, Some(404), Some("not_found"), true);
@@ -2976,14 +2947,11 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
         );
     }
 
-    // Step 4: Re-qualify, then stale authority completion is fenced without corrupting state.
     run_job_read(&store, 200, Some(404), Some("not_found"), true);
     run_job_read(&store, 201, Some(404), Some("not_found"), true);
     store.set_authority_epoch(2).unwrap();
-    // Reopen Store to simulate clean process restart: op remains unknown, zero replay.
     let reopened = Store::open(&config).unwrap();
     assert_eq!(reopened.operation(1).unwrap().unwrap().state, "unknown");
-    // Rebind (`binding_revision` 1 -> 2) begins fresh provenance with consecutive_404 == 0.
     reopened
         .db
         .execute("UPDATE operations SET binding_revision=2 WHERE id=1", [])
@@ -2999,7 +2967,6 @@ fn real_sqlite_multi_step_404_outage_rebind_and_restart_trace_preserves_no_repla
 
 #[test]
 fn decay_relevance_guards_strict_admission_receipt_tx_and_status_allowlist() {
-    // 1. status_preserves_missing_decay strictly allows only None, 404, and 5xx.
     for status in [None, Some(404), Some(500), Some(502), Some(503), Some(599)] {
         assert!(
             super::super::inspection::status_preserves_missing_decay(status),
@@ -3023,8 +2990,6 @@ fn decay_relevance_guards_strict_admission_receipt_tx_and_status_allowlist() {
         );
     }
 
-    // 2. Monotone historical 404 job MUST NOT decay when strict admission is closed
-    //    (context.admission_open() == false) OR once bound to a txid (receipt phase).
     let (_dir, config, store, _key, at) = mine_relevance_fixture();
     aged_missing_provenance(&store, 1, at);
     let accounting = accounting::AccountingReadSnapshot::load(&store.db, &config).unwrap();
@@ -3073,7 +3038,6 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
     p.last_status = Some(404);
     p.last_result_at = Some(at - 60);
     store.save_reconciliation_provenance(1, &p).unwrap();
-    // Seed job read as 404 with expired local_next_at so normal polling would fire immediately.
     store
         .db
         .execute(
@@ -3081,7 +3045,6 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
             params![at - 86_400 * 10, at - 100],
         )
         .unwrap();
-    // Recent strict 2xx on account/identity proves origin reachability.
     store
         .db
         .execute(
@@ -3091,7 +3054,6 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
         )
         .unwrap();
 
-    // 1. Recent job-level 2xx (<7d ago) prevents premature retirement (falls back to 24h decay).
     store
         .db
         .execute(
@@ -3106,7 +3068,6 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
     assert!(!recent_job_ok.is_retired());
     assert_eq!(recent_job_ok.cadence(), Some(86_400));
 
-    // 2. Clear recent job-level 2xx -> 14d+ missing job retires cleanly to 0 polls while admission open.
     store
         .db
         .execute(
@@ -3132,7 +3093,6 @@ fn missing_job_14d_retirement_stops_nonblocking_polls_without_deadlocking_blocke
         "retirement must never mutate immutable operation state"
     );
 
-    // 3. Inspection, reads projection, and recover triage all project retirement truthfully.
     let accounting = accounting::AccountingReadSnapshot::load(&store.db, &config).unwrap();
     let context = store
         .remote_work_context(&config, LaneId::Mine, at, &accounting)
@@ -4411,7 +4371,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         .max_unresolved_operations = CountLimit::Unbounded;
     store.runtime_state(&config, false).unwrap();
 
-    // Seed op #1 (Mine, historical epoch) as a 15-day-old 404 retired bound job.
     let mut p = store.binding_provenance_at(1, 1, at).unwrap();
     p.bound_since = Some(at - 15 * 86_400);
     p.first_observed_at = at - 15 * 86_400;
@@ -4436,7 +4395,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         )
         .unwrap();
 
-    // Baseline before live write: op #1 is retired.
     assert!(
         store
             .reconciliation_decay_binding_at(1, at)
@@ -4445,7 +4403,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
             .is_retired()
     );
 
-    // Live cross-lane judge operation currently dispatching (2s old).
     store
         .db
         .execute(
@@ -4455,11 +4412,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         )
         .unwrap();
 
-    // 1. Under transient effect_in_flight (unbounded participation_first):
-    //    - Real dispatch admission stays fenced (`allowed=false`, `reason=effect_in_flight`).
-    //    - 14d+ 404 retirement & retained_background MUST NOT collapse to 0.
-    //    - Live reconciliation MUST NOT schedule the retired 404 job.
-    //    - Triage MUST isolate #2098 in `live_dispatching` (not `current_unbound`) and keep `retired_bound_count=1`.
     let status = store.status_compact(&config).unwrap();
     assert_eq!(status["participation"]["lanes"]["mine"]["allowed"], false);
     assert_eq!(
@@ -4491,8 +4443,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         triage["total_unresolved"].as_u64().unwrap()
     );
 
-    // 2. Negative control (W1-03): overdue dispatching row OR stopped controller MUST NOT be reported
-    //    as live_dispatching (stays actionable in current_unbound).
     store
         .db
         .execute(
@@ -4530,8 +4480,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         )
         .unwrap();
 
-    // Helper (W1-10): refresh Mine's runtime_policy lane_revision AND stamped observation provenance
-    // so every negative control isolates the tested structural policy rather than missing provenance.
     let mut obs_seq = 2_u64;
     let mut refresh_mine_provenance = |cfg: &Config| {
         store.runtime_state(cfg, false).unwrap();
@@ -4547,7 +4495,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         );
     };
 
-    // 3. Negative control: simultaneous real structural blocker (Strict mode) MUST still close capacity.
     let mut strict_cfg = config.clone();
     strict_cfg.capabilities.mine.participation.mode = ParticipationMode::Strict;
     refresh_mine_provenance(&strict_cfg);
@@ -4561,8 +4508,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         "Strict blocker must not be hidden by transient effect_in_flight"
     );
 
-    // 4. Negative control: Mine finite capacity 2 with 1 existing Mine obligation is OPEN (retired=1),
-    //    then introducing a 2nd same-lane Mine dispatching op exhausts finite capacity (retired=0).
     let mut finite_cfg = config.clone();
     finite_cfg
         .capabilities
@@ -4570,7 +4515,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         .participation
         .max_unresolved_operations = CountLimit::Bounded(2);
     refresh_mine_provenance(&finite_cfg);
-    // Delete judge dispatch briefly so baseline has 1 Mine obligation < capacity 2 -> retired=1.
     store
         .db
         .execute("DELETE FROM operations WHERE id=2098", [])
@@ -4580,7 +4524,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         finite_open["pending_work_totals"]["historical_retired_404"], 1,
         "positive baseline with 1 obligation < capacity 2 must keep 404 job retired"
     );
-    // Now add same-lane Mine dispatching op -> active=2 == capacity 2 -> closes capacity!
     store
         .db
         .execute(
@@ -4599,7 +4542,6 @@ fn transient_effect_in_flight_preserves_404_retirement_and_background_while_real
         .execute("DELETE FROM operations WHERE id=2099", [])
         .unwrap();
 
-    // 5. Negative control: simultaneous lane pause MUST still close capacity (with fresh provenance).
     refresh_mine_provenance(&config);
     store
         .db
@@ -4618,7 +4560,6 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
     let cfg_cap = config.schedule(LaneId::Mine).backoff_max_seconds;
     assert!(cfg_cap < 3600, "test expects configured cap < 1h");
 
-    // 1. Direct helper checks across bound vs non-bound purposes.
     assert_eq!(effective_read_backoff_cap("job", 15, cfg_cap), cfg_cap);
     assert_eq!(effective_read_backoff_cap("job", 16, cfg_cap), 3600);
     assert_eq!(effective_read_backoff_cap("job", 63, cfg_cap), 3600);
@@ -4633,7 +4574,6 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
         cfg_cap
     );
 
-    // 2. Live fail_read at failures=15->16 and 63->64 matches reschedule_all_reads identically.
     let base = config.schedule(LaneId::Mine).retry_seconds;
     let jitter = config.schedule(LaneId::Mine).jitter_seconds;
     for (pre_failures, expected_cap) in [(15u32, 3600u64), (63u32, 14_400u64)] {
@@ -4664,7 +4604,6 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
             "live fail_read at failures={recorded_failures} produced {live_next_at}, expected [{expected_min}, {expected_max}]"
         );
 
-        // Reschedule must apply the same extended cap (max jitter + 1 conservative floor).
         store.reschedule_all_reads(&config).unwrap();
         let rescheduled_next_at: i64 = store
             .db
@@ -4679,7 +4618,6 @@ fn wave2_effective_read_backoff_cap_parity_across_live_failure_and_reschedule() 
         assert_eq!(rescheduled_next_at, exact_rescheduled);
     }
 
-    // 3. Discovery read with 64 failures stays bounded by configured discovery cap on reschedule.
     let disc_key = ReadKey::Discovery {
         lane: LaneId::Mine,
         source: DiscoverySource::Challenge,
@@ -4743,8 +4681,6 @@ fn wave5_historical_witness_ring_bounds_eviction_and_non_open_cleanup() {
         now_at: completed,
     };
 
-    // Insert 256 witnesses with distinct completion times + ties to verify deterministic eviction
-    // (oldest-completion then smallest operation_id).
     for id in 1..=MAX_HISTORICAL_RECEIPT_WITNESSES as i64 {
         let completed = if id <= 2 { 100 } else { 100 + id };
         assert!(ring.record_open_receipt(
@@ -4757,7 +4693,6 @@ fn wave5_historical_witness_ring_bounds_eviction_and_non_open_cleanup() {
     }
     assert_eq!(ring.len(), MAX_HISTORICAL_RECEIPT_WITNESSES);
 
-    // 257th insert must evict op_id=1 (oldest completed=100, smallest id=1 vs id=2).
     assert!(ring.record_open_receipt(LaneId::Answer, base_key(999, 1), ts(5_000), 999));
     assert_eq!(ring.len(), MAX_HISTORICAL_RECEIPT_WITNESSES);
     assert!(
@@ -4770,8 +4705,6 @@ fn wave5_historical_witness_ring_bounds_eviction_and_non_open_cleanup() {
     );
     assert!(ring.get(999).is_some());
 
-    // Begin automatic flight on op_id=2 -> active witness removed while in-flight,
-    // repeated confirmed open-receipt increments repeats 1 -> 2 -> 3.
     ring.record_in_flight_start(2, 1, 2001, true);
     assert!(ring.get(2).is_none());
     assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 1), ts(5_100), 2001));
@@ -4780,14 +4713,12 @@ fn wave5_historical_witness_ring_bounds_eviction_and_non_open_cleanup() {
     assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 1), ts(5_200), 2002));
     assert_eq!(ring.get(2).unwrap().repeats, 3);
 
-    // Non-open completion (failure/cancel/final/unresolved) drops prior and NEVER grows ring.
     let len_before = ring.len();
     ring.record_in_flight_start(2, 1, 2003, true);
     ring.finish_non_open(2, 1, 2003);
     assert_eq!(ring.len(), len_before - 1);
     assert!(ring.get(2).is_none());
 
-    // Binding revision change carries zero prior repeats.
     assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 1), ts(5_300), 2004));
     ring.record_in_flight_start(2, 2, 2005, true);
     assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 2), ts(5_400), 2005));
@@ -4829,8 +4760,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         now_at: completed,
     };
 
-    // Seed authority_epoch, runtime_policy, and genuine stamped observation at epoch 200
-    // via `observe_lane` (so epoch 195 is monotone-historical with full decay provenance).
     store.set_authority_epoch(authority_epoch).unwrap();
     store.runtime_state(&config, false).unwrap();
     let admission = AdmissionStampSnapshot {
@@ -4868,8 +4797,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
             .unwrap()
     );
 
-    // Seed an op in `confirmed` state with a historical bound epoch (195 < 200), txid,
-    // and valid committed receipt read_state at t0.
     let op_id: i64 = 1;
     store
         .db
@@ -4933,7 +4860,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         )
         .unwrap();
 
-    // 1. Repeated `confirmed` status WITHOUT a verified historical open-receipt witness must NOT be delayed.
     let empty_ring = HistoricalReceiptWitnessRing::default();
     let mut pass = ReconciliationPass::default();
     let selected = store
@@ -4953,9 +4879,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         "unwitnessed confirmed row must stay ordinary"
     );
 
-    // 2. With a valid verified witness (repeats=1 -> +301s), BOTH Decay::Ordinary exits are bypassed
-    // AFTER acquiring real admission/strict-release facts, delaying selection at t0+100 without
-    // mutating op.next_at / read_state floors / retired.
     let mut ring = HistoricalReceiptWitnessRing::default();
     assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(t0), 11));
     assert_eq!(ring.get(op.id).unwrap().repeats, 1);
@@ -4980,7 +4903,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
     assert_eq!(meta.delayed_historical, vec![(op.id, t0 + 301)]);
     assert!(meta.promoted_ops.is_empty());
 
-    // Confirm op.next_at and read_state floors/retired were NOT mutated to encode the tier.
     let op_next_at: i64 = store
         .db
         .query_row("SELECT next_at FROM operations WHERE id=?1", [op.id], |r| {
@@ -4998,7 +4920,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         .unwrap();
     assert_eq!((rs_next, rs_ret), (0, 0));
 
-    // Exact boundary: t0+300 still delayed; t0+301 eligible!
     let mut pass = ReconciliationPass::default();
     assert!(
         store
@@ -5035,9 +4956,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         "repeats=1 must become due at exact t0+301"
     );
 
-    // 3. Explicit `automatic: bool` (N-L1):
-    //    - automatic=true denies claim before t0+301,
-    //    - manual/once (`automatic=false`) bypasses elective delay and claims immediately!
     let mut pass = ReconciliationPass::default();
     let mut promoted_flag = false;
     let auto_claim = store
@@ -5058,7 +4976,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
     );
     assert!(!promoted_flag);
 
-    // Manual recovery (`automatic=false`) bypasses the elective tier immediately.
     let manual_claim = store
         .manual_recovery_read_started(&config, lane, &key, (authority_epoch, 13))
         .unwrap();
@@ -5066,8 +4983,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         manual_claim,
         "manual recovery (automatic=false) must bypass elective tier"
     );
-    // Properly finish the manual flight so provenance `active_request_sequence` clears,
-    // then restore committed timestamps for Tier 2/3 boundary testing.
     assert!(
         store
             .cancel_reconciliation_read(&key, authority_epoch, 13)
@@ -5083,7 +4998,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         )
         .unwrap();
 
-    // 4. Tier 2 (+901s) and Tier 3 (+1801s) exact boundaries + uncongested 3600s launch count <= 2.
     ring.record_in_flight_start(op.id, 1, 14, true);
     assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(t0), 14));
     assert_eq!(ring.get(op.id).unwrap().repeats, 2);
@@ -5157,7 +5071,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
             .len(),
         1
     );
-    // Simulate a 3600s half-open interval at tier 3 (1800s): at most 2 launches in [t0, t0+3600).
     let mut sim_now = t0;
     let mut launches = 0u32;
     let mut sim_seq = 100u64;
@@ -5198,10 +5111,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         "uncongested 1800s tier over 3600s half-open interval must launch <=2 reads, got {launches}"
     );
 
-    // 5a. Failure-revealing counterexample for Exit #2: keep provenance & witness 100% valid
-    // (same config/generation/revision) but close lane admission (`control.paused=1`) -> MUST
-    // NOT stay delayed (proves Exit #2 bypassed default-open and computed real admission facts)
-    // and MUST immediately promote back to ordinary service (`promoted_ops == [op.id]`)!
     store.db.execute("UPDATE control SET paused=1", []).unwrap();
     let mut pass = ReconciliationPass::default();
     let mut promo_meta = ReconciliationSelectionMeta::default();
@@ -5226,7 +5135,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
     assert!(promo_meta.delayed_historical.is_empty());
     store.db.execute("UPDATE control SET paused=0", []).unwrap();
 
-    // 5b. Provenance loss (config lane_revision mismatch) must ALSO promote and report `promoted_ops`.
     let mut strict_cfg = config.clone();
     strict_cfg
         .capabilities
@@ -5251,7 +5159,6 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
     assert_eq!(promo_meta2.promoted_ops, vec![op.id]);
     assert!(promo_meta2.delayed_historical.is_empty());
 
-    // 6. Verify lane_summary counts only active witnesses on the matching lane.
     assert_eq!(
         ring.lane_summary(LaneId::Answer, sim_now + 10),
         (1, Some(sim_now + 1801))

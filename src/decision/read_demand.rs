@@ -2,7 +2,6 @@
 
 use crate::decision::fairness::Bid;
 
-/// Monotonic milliseconds since planner creation, saturating.
 pub(crate) type Tick = u64;
 
 pub(crate) const MAX_GROUPS: u8 = 3;
@@ -12,7 +11,6 @@ pub(crate) const HISTORY_TIER1_SECONDS: i64 = 300;
 pub(crate) const HISTORY_TIER2_SECONDS: i64 = 900;
 pub(crate) const HISTORY_TIER3_SECONDS: i64 = 1_800;
 
-/// Pure inputs for runtime-only elective scheduled idle evaluation (`D.idle`, C6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IdlePollInput {
     pub now: Tick,
@@ -24,10 +22,6 @@ pub(crate) struct IdlePollInput {
     pub invalidated: bool,
 }
 
-/// Pure outcome of scheduled idle evaluation (`D.idle`, C6).
-///
-/// `expired` is strictly `now >= evidence_until` and NEVER depends on `grant_until`
-/// or `scheduled` (Section 8.2 / `grant_never_renews_evidence`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IdlePollView {
     pub due: Tick,
@@ -35,11 +29,6 @@ pub(crate) struct IdlePollView {
     pub expired: bool,
 }
 
-/// Evaluate an optional runtime-only scheduled idle overlay (`D.idle`, Section 8.2).
-///
-/// A grant is active (`scheduled == true`) iff `current && eligible && !invalidated
-/// && grant_until > now && grant_until > base`. Equality `now == grant_until`
-/// immediately restores `base` (`scheduled == false`).
 pub(crate) const fn eval_idle_poll(input: IdlePollInput) -> IdlePollView {
     let scheduled = input.current
         && input.eligible
@@ -59,51 +48,26 @@ pub(crate) const fn eval_idle_poll(input: IdlePollInput) -> IdlePollView {
     }
 }
 
-/// Apply a causal wake signal to an ordinary discretionary schedule (`D.wake`, Section 8.1).
-///
-/// Returns `max(floor, min(due, wake))`: never lowers any mandatory floor, and never
-/// delays an already earlier pre-wake effective due `max(floor, due)`.
 pub(crate) const fn apply_causal_wake(floor: Tick, due: Tick, wake: Tick) -> Tick {
     let shortened = if wake < due { wake } else { due };
     if floor > shortened { floor } else { shortened }
 }
 
-/// Pure inputs for reversible historical open-receipt elective service (`D.history`, C5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryInput {
-    /// Validated usable included-but-unsettled open-receipt observation witness.
     pub observed_open: bool,
-    /// Existing durable settlement closure predicate is false.
     pub settlement_open: bool,
-    /// Positive historical proof holds (without positive current conflict).
     pub historical: bool,
-    /// Operation is nonblocking for fresh work.
     pub nonblocking: bool,
-    /// Lane admission / strict release capacity is open.
     pub capacity: bool,
-    /// Authority, stamp, and clock provenance are trusted.
     pub trusted: bool,
-    /// Stored binding and committed read timestamps match the live row.
     pub binding_current: bool,
-    /// Explicit continuous-controller automatic flag (`false` for manual and `once`).
     pub automatic: bool,
-    /// Actual committed `last_success_at` / `PageReadState.usable_at` Unix seconds.
     pub last_success_s: i64,
-    /// Current evaluation Unix timestamp seconds.
     pub now_s: i64,
-    /// Saturating count of qualifying consecutive open-receipt completions (`0..=255`).
     pub repeats: u8,
 }
 
-/// Reversible historical open-receipt elective deadline (`D.history`).
-///
-/// Returns `Some(last_success_s.saturating_add(tier).saturating_add(1))` iff all
-/// eight positive guards hold, `0 <= last_success_s <= now_s`, and `repeats > 0`:
-/// - `repeats == 1` => `300s`
-/// - `repeats == 2` => `900s`
-/// - `repeats >= 3` => `1800s`
-///
-/// Returns `None` (no elective wait; immediate ordinary service) on any missing guard.
 pub(crate) const fn history_elective_deadline(input: HistoryInput) -> Option<i64> {
     if !input.observed_open
         || !input.settlement_open
@@ -143,18 +107,12 @@ pub(crate) enum Urgency {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadDemand {
-    /// Maximum of all mandatory/legal gates.
     pub floor: Tick,
-    /// Revocable local due time, NOT a durable restriction.
     pub service_at: Tick,
-    /// Scheduling target, NOT authorization.
     pub latest_start: Tick,
-    /// Exclusive launch cutoff for a bound demand.
     pub valid_before: Option<Tick>,
     pub urgency: Urgency,
-    /// Adapter maps to 3-way fairness group `0..2`.
     pub group: u8,
-    /// Dense endpoint class `0..5`, checked by adapter.
     pub class: u8,
 }
 
@@ -166,7 +124,6 @@ pub(crate) struct Admission {
     pub pressure_until: Tick,
     pub probe_required: bool,
     pub probe_free: bool,
-    /// Next event/watchdog wake tick for invalid or busy resources.
     pub reconsider_at: Tick,
 }
 
@@ -178,7 +135,6 @@ pub(crate) enum Plan {
     Probe,
 }
 
-/// Deterministic read-demand admission kernel (exact Section 4.2 precedence).
 pub(crate) fn admit_read(now: Tick, demand: ReadDemand, admission: Admission) -> Plan {
     if !admission.current
         || demand.group >= MAX_GROUPS
@@ -216,8 +172,6 @@ pub(crate) fn admit_read(now: Tick, demand: ReadDemand, admission: Admission) ->
     }
 }
 
-/// Commit a 3-group fairness mask update only after a successful physical claim.
-/// Denied, stale, or out-of-range winners leave `mask` untouched.
 pub(crate) fn fair_commit_mask(
     mask: u8,
     winner: Option<u8>,
@@ -233,7 +187,6 @@ pub(crate) fn fair_commit_mask(
     }
 }
 
-/// Pure monotonic `Tick` -> `fairness::Bid` conversion (Section 4.2 / 10.3).
 pub(crate) fn tick_to_bid(
     mask: u8,
     group: u8,
@@ -338,7 +291,6 @@ mod kani_proofs {
             assert!(admission.pressure_until <= now);
         }
 
-        // Required covers: dispatch, expired cutoff, future hard floor, service-only delay, stale stamp.
         kani::cover!(plan == Plan::Dispatch);
         kani::cover!(
             admission.current
@@ -393,7 +345,6 @@ mod kani_proofs {
                 && admission.probe_free
         );
 
-        // Required covers: eligible join with occupied slot, denied join by floor, probe grant, occupied probe deferral.
         kani::cover!(plan == Plan::Join && !admission.slot_free);
         kani::cover!(
             valid && admission.joinable && demand.floor > now && plan == Plan::DeferUntil(due)
@@ -429,10 +380,8 @@ mod kani_proofs {
             if w < MAX_GROUPS {
                 let wbit = 1u8 << w;
                 assert_ne!(next & wbit, 0);
-                // Bits outside reset_mask and winner remain unchanged.
                 let kept = 0x07 & !reset_mask & !wbit;
                 assert_eq!(next & kept, mask & kept);
-                // Bits in reset_mask other than winner are cleared.
                 let cleared = reset_mask & !wbit;
                 assert_eq!(next & cleared, 0);
             } else {
@@ -442,7 +391,6 @@ mod kani_proofs {
             assert_eq!(next, mask);
         }
 
-        // Required covers: no choice, stale winner preserves bits, partial reset, reset all, slot 2 winner.
         kani::cover!(committed && winner.is_none() && next == mask);
         kani::cover!(!committed && winner.is_some() && next == mask && mask != 0);
         kani::cover!(
@@ -504,8 +452,6 @@ mod kani_proofs {
             assert_eq!(out, None);
         }
 
-        // Required covers: 1/2/3+ repeats, saturated signed deadline, future time,
-        // historical-but-blocking denial, missing binding denial.
         kani::cover!(out.is_some() && input.repeats == 1);
         kani::cover!(out.is_some() && input.repeats == 2);
         kani::cover!(out.is_some() && input.repeats >= 3);
@@ -581,8 +527,6 @@ mod kani_proofs {
         assert!(woken <= pre_wake);
         assert_eq!(woken, floor.max(due.min(wake)));
 
-        // Required covers: granted fresh, granted expired, equality at wake,
-        // invalidation, floor dominates acceleration.
         kani::cover!(view.scheduled && !view.expired);
         kani::cover!(view.scheduled && view.expired);
         kani::cover!(
@@ -630,7 +574,6 @@ mod tests {
         assert_eq!(b3.subsec_ns, 999_000_000);
         assert_eq!(b3.due_at, 2_500);
 
-        // Out-of-range group never panics and reports unserved.
         let b4 = tick_to_bid(0b111, 3, 0, 10, 10);
         assert!(!b4.served);
     }
@@ -638,8 +581,6 @@ mod tests {
     #[test]
     fn fairness_round_trip_and_five_commit_bound_with_tick_to_bid() {
         let mut mask = 0u8;
-        // Group 0 continuously eligible with large slack; groups 1 & 2 continuously urgent.
-        // Group 0 must win within 5 committed choices (Section 4.2).
         let mut group0_wins = 0;
         for step in 0..5u64 {
             let now = step * 1_000;
@@ -652,7 +593,6 @@ mod tests {
             if choice.winner == 0 {
                 group0_wins += 1;
             }
-            // Denied claim leaves mask untouched.
             assert_eq!(
                 fair_commit_mask(mask, Some(choice.winner), choice.reset_mask, false),
                 mask
@@ -683,30 +623,25 @@ mod tests {
             reconsider_at: 999,
         };
 
-        // (a) Invalid / cutoff takes precedence even over future floor and joinable.
         let mut d = base_demand;
         d.floor = 1_000;
         let mut a = base_adm;
         a.joinable = true;
         assert_eq!(admit_read(500, d, a), Plan::DeferUntil(999));
 
-        // (b) Floor/service due takes precedence over joinable and pressure.
         assert_eq!(admit_read(150, base_demand, a), Plan::DeferUntil(200));
 
-        // (c) Joinable bypasses busy slot and pressure once due & valid.
         let mut a_join = base_adm;
         a_join.joinable = true;
         a_join.slot_free = false;
         a_join.pressure_until = 400;
         assert_eq!(admit_read(200, base_demand, a_join), Plan::Join);
 
-        // (d) Pressure takes precedence over busy slot when not joinable.
         let mut a_press = base_adm;
         a_press.slot_free = false;
         a_press.pressure_until = 350;
         assert_eq!(admit_read(200, base_demand, a_press), Plan::DeferUntil(350));
 
-        // (e)-(f) Probe exclusivity and dispatch.
         let mut a_probe = base_adm;
         a_probe.probe_required = true;
         a_probe.probe_free = false;
@@ -751,7 +686,6 @@ mod tests {
             }),
             Some(1_901)
         );
-        // Saturation at i64::MAX
         assert_eq!(
             history_elective_deadline(HistoryInput {
                 last_success_s: i64::MAX - 1,
@@ -761,7 +695,6 @@ mod tests {
             }),
             Some(i64::MAX)
         );
-        // Negative and future timestamps denied
         assert_eq!(
             history_elective_deadline(HistoryInput {
                 last_success_s: -1,
@@ -777,7 +710,6 @@ mod tests {
             }),
             None
         );
-        // Every individual guard is mandatory
         for denied in [
             HistoryInput {
                 observed_open: false,

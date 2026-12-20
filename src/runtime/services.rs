@@ -3,8 +3,6 @@ use super::*;
 use crate::config::{AnswerConfig, JudgeConfig};
 use crate::solver::contract::{AnswerTask, GradeTask};
 
-// Possession of HostContext is required to construct a service. Its constructor and
-// backing authority live in the sibling host module, never in a controller.
 pub(super) struct AnswerServices<'a> {
     host: &'a mut HostContext,
 }

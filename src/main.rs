@@ -29,14 +29,15 @@ const SCHEMA: &str = "agmi.cli.v1";
     after_help = "EVERYDAY WORKFLOW\n  agmi health                 Check core and individual lane health\n  agmi status                 Inspect local participation evidence\n  agmi doctor                 Distinguish automatic waits from intervention\n  agmi doctor --repair        Explicitly authorize eligible guarded repairs\n  agmi logs --follow          Follow sanitized local events\n  agmi update --check         Refresh passive latest-release evidence\n  agmi update                 Update, convert if needed, restore prior intent\n  agmi update --repair        Update and authorize guarded repairs\n  agmi update --migrate       Explicit stopped migration maintenance\n\nUpdates preserve identity, configuration, guidance, credentials and participation intent.\nNecessary conversion may advance generation/revisions and invalidate stale grants/captures.\nUnknown submissions are never replayed or erased by maintenance.\nUse agmi <command> --help for examples and agmi --json commands for effect metadata."
 )]
 struct Cli {
-    /// Local TOML configuration. Credentials are referenced, never embedded.
+    #[arg(help = "Local TOML configuration. Credentials are referenced, never embedded")]
     #[arg(long, global = true, conflicts_with = "root")]
     config: Option<PathBuf>,
-    /// Portable single-directory root (<DIR>/config.toml, <DIR>/state, <DIR>/spool).
-    /// Mutually exclusive with --config; account locks remain pinned to OS passwd home.
+    #[arg(
+        help = "Portable single-directory root (<DIR>/config.toml, <DIR>/state, <DIR>/spool). Mutually exclusive with --config; account locks remain pinned to OS passwd home"
+    )]
     #[arg(long, global = true, conflicts_with = "config", value_name = "DIR")]
     root: Option<PathBuf>,
-    /// Emit a versioned JSON envelope.
+    #[arg(help = "Emit a versioned JSON envelope")]
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -64,191 +65,241 @@ fn network_options(
 
 #[derive(Subcommand)]
 enum Command {
-    /// Inspect the compiled release identity without loading configuration.
+    #[command(about = "Inspect the compiled release identity without loading configuration")]
     BuildInfo {
-        /// Emit the raw installer manifest even with --json (explicit envelope exception).
+        #[arg(
+            help = "Emit the raw installer manifest even with --json (explicit envelope exception)"
+        )]
         #[arg(long)]
         manifest: bool,
-        /// Emit the raw installer capability probe without loading configuration.
+        #[arg(help = "Emit the raw installer capability probe without loading configuration")]
         #[arg(long, conflicts_with = "manifest")]
         installer_capabilities: bool,
     },
-    /// Explicitly create a hosted identity, or inspect local registration evidence.
+    #[command(
+        about = "Explicitly create a hosted identity, or inspect local registration evidence"
+    )]
     Identity {
         #[command(subcommand)]
         command: IdentityCommand,
     },
-    /// Verify an existing hosted credential and create read-only, paused configuration.
+    #[command(
+        about = "Verify an existing hosted credential and create read-only, paused configuration"
+    )]
     Init {
-        /// Expected public address. Required for noninteractive input; otherwise discovered from MinePOA.
+        #[arg(
+            help = "Expected public address. Required for noninteractive input; otherwise discovered from MinePOA"
+        )]
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
         chain: Option<String>,
         #[arg(long)]
         base_url: Option<String>,
-        /// Network defaults, trust and API route templates; contains no credential value.
+        #[arg(
+            help = "Network defaults, trust and API route templates; contains no credential value"
+        )]
         #[arg(long)]
         network_config: Option<PathBuf>,
-        /// Reference an existing private credential; never copy or replace it.
+        #[arg(help = "Reference an existing private credential; never copy or replace it")]
         #[arg(long, conflicts_with_all = ["key_stdin", "key_prompt"], requires = "account")]
         api_key_file: Option<PathBuf>,
-        /// Read a key from stdin, never from a command argument.
+        #[arg(help = "Read a key from stdin, never from a command argument")]
         #[arg(long, requires = "account")]
         key_stdin: bool,
-        /// Prompt on the controlling terminal with echo disabled (the default).
+        #[arg(help = "Prompt on the controlling terminal with echo disabled (the default)")]
         #[arg(long, conflicts_with = "key_stdin")]
         key_prompt: bool,
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Configure primary-only MinePOA trust without the official mirror companion.
+        #[arg(help = "Configure primary-only MinePOA trust without the official mirror companion")]
         #[arg(long)]
         no_mirror: bool,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Replace a local credential only after paused/stopped and same-identity checks.
+    #[command(
+        about = "Replace a local credential only after paused/stopped and same-identity checks"
+    )]
     Credentials {
         #[command(subcommand)]
         command: CredentialCommand,
     },
-    /// Install a fresh stopped release, or only publish a verified release with --stage-only.
+    #[command(
+        about = "Install a fresh stopped release, or only publish a verified release with --stage-only"
+    )]
     Install {
         #[arg(long)]
         binary: PathBuf,
-        /// Expected digest obtained through an operator-trusted channel.
+        #[arg(help = "Expected digest obtained through an operator-trusted channel")]
         #[arg(long)]
         sha256: String,
-        /// Publish a verified release only; never select, enable, stop or start units.
+        #[arg(help = "Publish a verified release only; never select, enable, stop or start units")]
         #[arg(long)]
         stage_only: bool,
-        /// Select the current journal format over supported older formats; stays stopped.
+        #[arg(
+            help = "Select the current journal format over supported older formats; stays stopped"
+        )]
         #[arg(long, conflicts_with = "stage_only")]
         migration_only: bool,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Update to latest, convert when needed, and restore prior operating intent.
+    #[command(about = "Update to latest, convert when needed, and restore prior operating intent")]
     #[command(
         after_help = "EXAMPLES\n  agmi update --check\n  agmi update\n  agmi update --drain-seconds 300\n  agmi update --repair\n  agmi update --dry-run\n  agmi update --binary /path/to/agmi --sha256 <trusted-digest>\n  agmi update --proposal proposal.json\n  agmi update --release r-<selected-sha256> --proposal request.json --expected-token <token>\n\nDefault source: published stable releases from tomismeta/agmi, never main.\nChecks/dry runs never execute incoming code or assess operational compatibility.\n--check works without configuration or a journal and writes only passive release\nmetadata to the private user cache. It never activates, repairs or converts.\nPlain update stops cleanly when needed, performs supported policy-preserving\nconversion, verifies local structure and restores prior service/timer/boot/pause\nintent. Previously stopped or paused participation is never turned on by default.\nIncomplete work stays pinned to its verified target; rerun update to reconcile it.\nMissing policy choices, changed/unproven risk or initial authority adoption need\nexplicit private proposal/token approval, never invented defaults. --proposal\nFILE|- reads private JSON (64 KiB maximum); only explicit '-' reads stdin.\nUse --json and private output files when a decision returns a private preview.\n--migrate explicitly requests conservative stopped, boot-disabled maintenance;\nit is not needed for ordinary upgrades and does not resume participation.\nChanged revisions may invalidate stale grants/captures, never reset accounting.\nEarlier frozen clients lacking latest discovery or newer journal format support\nneed a one-time trusted new executable invoked directly.\n--repair authorizes only guarded refusal recovery, not abandonment or replay.\nManaged updates use the default configuration. Remote outages are separate from\ninstallation success. --force bypasses only the active AnswerLoop drain wait;\nthere is no automatic risk approval or older-journal rollback."
     )]
     Update {
-        /// Select a retained compatible release instead of downloading.
+        #[arg(help = "Select a retained compatible release instead of downloading")]
         #[arg(long, group = "update_source", conflicts_with_all = ["binary", "sha256"])]
         release: Option<String>,
-        /// Select a local binary instead of downloading; requires its trusted digest.
+        #[arg(help = "Select a local binary instead of downloading; requires its trusted digest")]
         #[arg(long, group = "update_source", requires = "sha256")]
         binary: Option<PathBuf>,
         #[arg(long, requires = "binary")]
         sha256: Option<String>,
-        /// Internal compare-and-swap fence for incoming verified installer handoff.
+        #[arg(help = "Internal compare-and-swap fence for incoming verified installer handoff")]
         #[arg(long, hide = true, requires = "update_source", conflicts_with_all = ["check", "repair", "dry_run"])]
         expected_release: Option<String>,
-        /// Query latest stable without installing or repairing.
+        #[arg(help = "Query latest stable without installing or repairing")]
         #[arg(long, conflicts_with_all = ["release", "binary", "sha256", "stopped", "dry_run", "repair"])]
         check: bool,
-        /// Authorize guarded refusal repairs and legacy identity normalization after update/no-op.
+        #[arg(
+            help = "Authorize guarded refusal repairs and legacy identity normalization after update/no-op"
+        )]
         #[arg(long)]
         repair: bool,
-        /// Leave the service stopped after activation; never changes pause intent.
+        #[arg(help = "Leave the service stopped after activation; never changes pause intent")]
         #[arg(long)]
         stopped: bool,
-        /// Verified supported-old-format bootstrap; disables boot activation, never starts or repairs.
+        #[arg(
+            help = "Verified supported-old-format bootstrap; disables boot activation, never starts or repairs"
+        )]
         #[arg(long, requires = "stopped", conflicts_with_all = ["check", "repair"])]
         migration_only: bool,
-        /// Stopped, boot-disabled migration maintenance; may pause and invalidate grants/captures.
+        #[arg(
+            help = "Stopped, boot-disabled migration maintenance; may pause and invalidate grants/captures"
+        )]
         #[arg(long, conflicts_with_all = ["repair", "migration_only"])]
         migrate: bool,
-        /// Private JSON proposal, at most 64 KiB; only an explicit '-' reads stdin.
+        #[arg(help = "Private JSON proposal, at most 64 KiB; only an explicit '-' reads stdin")]
         #[arg(long, conflicts_with = "check", value_name = "FILE|-")]
         proposal: Option<PathBuf>,
-        /// Apply the exact prepared token; requires an explicit selected-release pin.
+        #[arg(help = "Apply the exact prepared token; requires an explicit selected-release pin")]
         #[arg(long, requires = "release", conflicts_with_all = ["binary", "sha256"])]
         expected_token: Option<String>,
-        /// Explicit risk approval; must equal --expected-token.
+        #[arg(help = "Explicit risk approval; must equal --expected-token")]
         #[arg(long, requires = "expected_token")]
         accept_risk_change: Option<String>,
-        /// Show the update/repair plan without applying changes.
+        #[arg(help = "Show the update/repair plan without applying changes")]
         #[arg(long)]
         dry_run: bool,
-        /// Wait up to this many seconds for an active AnswerLoop run to finish before stopping.
+        #[arg(
+            help = "Wait up to this many seconds for an active AnswerLoop run to finish before stopping"
+        )]
         #[arg(long, conflicts_with_all = ["check", "migration_only"], value_parser = clap::value_parser!(u64).range(0..=3600))]
         drain_seconds: Option<u64>,
-        /// Interrupt any active AnswerLoop run immediately instead of deferring the update.
+        #[arg(
+            help = "Interrupt any active AnswerLoop run immediately instead of deferring the update"
+        )]
         #[arg(long, conflicts_with_all = ["check", "migration_only"])]
         force: bool,
     },
-    /// Explicit user-systemd controls; never change participation pause.
+    #[command(about = "Explicit user-systemd controls; never change participation pause")]
     Service {
         #[arg(value_parser = ["status", "start", "stop", "restart", "enable", "disable"])]
         action: String,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Inspect or safely prune retained managed releases under ~/.local/share/agmi/releases.
+    #[command(
+        about = "Inspect or safely prune retained managed releases under ~/.local/share/agmi/releases"
+    )]
     Releases {
         #[command(subcommand)]
         command: ReleasesCommand,
     },
-    /// Inspect private recovery evidence or reconcile an already-bound request.
+    #[command(about = "Inspect private recovery evidence or reconcile an already-bound request")]
     Recover {
         #[command(subcommand)]
         command: RecoveryCommand,
     },
-    /// Run the supervised participation loop using the configured modes.
+    #[command(about = "Run the supervised participation loop using the configured modes")]
     Run {
-        /// Perform one bounded cycle (may call models and submit eligible work) and exit.
+        #[arg(
+            help = "Perform one bounded cycle (may call models and submit eligible work) and exit"
+        )]
         #[arg(long)]
         once: bool,
     },
-    /// Inspect local durable state without contacting MinePOA or a model.
+    #[command(about = "Inspect local durable state without contacting MinePOA or a model")]
     #[command(
         after_help = "Local snapshot only; no network or model calls. Exit zero means the snapshot was\nread successfully, not that participation is healthy; use health for that check.\nOperational health and retained risk are separate. Historical unknowns do not fail\nan open fresh-work path; actual blockers and unavailable current evidence still do.\nCurrent actions precede background reconciliation. --verbose shows retained detail.\n--watch refreshes the read-only local snapshot periodically until Ctrl-C.\nWith --json, --watch emits one compact agmi.cli.v1 status JSON object per line\non startup and whenever durable status changes (no ANSI escapes)."
     )]
     Status {
-        /// Include bounded retained diagnostic evidence (use --json --verbose for complete arrays).
+        #[arg(
+            help = "Include bounded retained diagnostic evidence (use --json --verbose for complete arrays)"
+        )]
         #[arg(long, conflicts_with = "brief")]
         verbose: bool,
-        /// Show a compact multi-line summary (one headline plus one line per lane; no private txids).
+        #[arg(
+            help = "Show a compact multi-line summary (one headline plus one line per lane; no private txids)"
+        )]
         #[arg(long, conflicts_with_all = ["verbose", "watch"])]
         brief: bool,
-        /// Refresh local status periodically (read-only SQLite, no network/model calls).
+        #[arg(
+            help = "Refresh local status periodically (read-only SQLite, no network/model calls)"
+        )]
         #[arg(long, conflicts_with = "brief")]
         watch: bool,
-        /// Refresh interval in seconds for --watch (1..=300).
+        #[arg(help = "Refresh interval in seconds for --watch (1..=300)")]
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=300))]
         interval: u64,
     },
-    /// Diagnose unattended progress; optionally apply guarded local evidence repairs.
+    #[command(
+        about = "Diagnose unattended progress; optionally apply guarded local evidence repairs"
+    )]
     #[command(
         after_help = "EXAMPLES\n  agmi doctor\n  agmi --json doctor\n  agmi doctor --repair\n\nEXIT CODES\n  0  Unattended path exists and repair (if requested) did not fail\n  1  Operator action required, undetermined path, or repair failed\n  2  Invalid CLI arguments\n\nRead-only by default. Exit zero means an unattended path exists and repair did not\nfail; it is not a healthy or settled outcome. Inspect operational health separately.\n--repair authorizes only evidence-proven refusal recovery and eligible legacy\nidentity normalization. It never clears blanket unknowns, replays uncertain work,\nverifies identity, replaces credentials, raises budgets or changes retry deadlines.\nCurrent blockers take precedence over background reconciliation. Automatic recovery\nis a retained path, not a promise that old outcomes will ever resolve."
     )]
     Doctor {
-        /// Apply eligible local repairs, briefly stopping/restoring a matching managed runtime if needed.
+        #[arg(
+            help = "Apply eligible local repairs, briefly stopping/restoring a matching managed runtime if needed"
+        )]
         #[arg(long)]
         repair: bool,
-        /// Include bounded retained diagnostic evidence (use --json --verbose for complete arrays).
+        #[arg(
+            help = "Include bounded retained diagnostic evidence (use --json --verbose for complete arrays)"
+        )]
         #[arg(long)]
         verbose: bool,
     },
-    /// Inspect sanitized read progress, failures and retry deadlines without network access.
+    #[command(
+        about = "Inspect sanitized read progress, failures and retry deadlines without network access"
+    )]
     Reads {
-        /// Show every background historical job/receipt read instead of grouping them.
+        #[arg(help = "Show every background historical job/receipt read instead of grouping them")]
         #[arg(long)]
         all: bool,
     },
-    /// Inspect sanitized durable operations without exposing bearer IDs or payloads.
+    #[command(
+        about = "Inspect sanitized durable operations without exposing bearer IDs or payloads"
+    )]
     Operations {
         #[command(subcommand)]
         command: OperationsCommand,
     },
-    /// Inspect local epoch evidence (defaults to latest local work epoch); fetch public reports only with --refresh.
+    #[command(
+        about = "Inspect local epoch evidence (defaults to latest local work epoch); fetch public reports only with --refresh"
+    )]
     Epoch {
         #[arg(long, alias = "epoch", conflicts_with = "recent")]
         work_epoch: Option<u64>,
         #[arg(long, conflicts_with = "recent")]
         close_epoch: Option<u64>,
-        /// Show bounded local overviews for the N most recent distinct local work epochs (1..=20; no network calls).
+        #[arg(
+            help = "Show bounded local overviews for the N most recent distinct local work epochs (1..=20; no network calls)"
+        )]
         #[arg(
             long,
             value_name = "N",
@@ -256,13 +307,15 @@ enum Command {
             conflicts_with_all = ["work_epoch", "close_epoch", "refresh", "raw", "before"]
         )]
         recent: Option<u16>,
-        /// Refresh bounded public close-report evidence without credentials (if --close-epoch is omitted, probes up to 4 candidate closes for a positive binding match).
+        #[arg(
+            help = "Refresh bounded public close-report evidence without credentials (if --close-epoch is omitted, probes up to 4 candidate closes for a positive binding match)"
+        )]
         #[arg(long)]
         refresh: bool,
-        /// Also verify and filter the larger raw close record.
+        #[arg(help = "Also verify and filter the larger raw close record")]
         #[arg(long, requires = "refresh")]
         raw: bool,
-        /// Include private answer text, captured history and remote bindings.
+        #[arg(help = "Include private answer text, captured history and remote bindings")]
         #[arg(long)]
         private: bool,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
@@ -270,47 +323,59 @@ enum Command {
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: u16,
     },
-    /// Check sanitized local liveness and participation evidence without side effects.
+    #[command(
+        about = "Check sanitized local liveness and participation evidence without side effects"
+    )]
     #[command(
         after_help = "EXIT CODES\n  0  Operationally clear under the selected checks\n  1  Unhealthy, blocked, degraded, or local evidence unavailable\n  2  Invalid CLI arguments\n  3  Proven timed admission wait (only with --managed-exit)\n\nLocal checks for controller, answer, judge and mine; no network or model calls.\nExit zero means operationally clear under the selected checks, not remote finality.\nRetained unknowns and accepted work awaiting finality can require risk attention\nwhile healthy remains true, under finite or unbounded policy. Actual capacity or\nsame-work blockers, overdue local execution and unavailable current evidence still\nfail the check. Fresh complete empty judging inventory is healthy idle; stale or\npartial inventory is not proof of no work. Unknown outcomes never authorize replay.\n--verbose shows full evidence; model failures describe native completion, not receipt errors."
     )]
     Health {
-        /// Include complete retained diagnostic evidence.
+        #[arg(help = "Include complete retained diagnostic evidence")]
         #[arg(long, conflicts_with = "summary")]
         verbose: bool,
-        /// Emit a compact 3-axis summary (controller, participation, historical reconciliation).
+        #[arg(
+            help = "Emit a compact 3-axis summary (controller, participation, historical reconciliation)"
+        )]
         #[arg(long, conflicts_with = "verbose")]
         summary: bool,
-        /// Exit 3 for a proven timed admission wait; intended for the managed health unit.
+        #[arg(
+            help = "Exit 3 for a proven timed admission wait; intended for the managed health unit"
+        )]
         #[arg(long)]
         managed_exit: bool,
-        /// Stale heartbeat/observation limit; raised to the configured cycle timing floor.
+        #[arg(
+            help = "Stale heartbeat/observation limit; raised to the configured cycle timing floor"
+        )]
         #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..))]
         stale_seconds: u64,
-        /// Maximum age of current queued/pending work; excludes background recovery.
+        #[arg(help = "Maximum age of current queued/pending work; excludes background recovery")]
         #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
         work_seconds: u64,
-        /// Grace from first observation of the current epoch before requiring an answer.
+        #[arg(
+            help = "Grace from first observation of the current epoch before requiring an answer"
+        )]
         #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..))]
         answer_grace_seconds: u64,
-        /// Require resumed active capabilities; false still requires a live controller.
+        #[arg(
+            help = "Require resumed active capabilities; false still requires a live controller"
+        )]
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         expect_participation: bool,
-        /// Minimum free MiB on the state filesystem; zero disables this guard.
+        #[arg(help = "Minimum free MiB on the state filesystem; zero disables this guard")]
         #[arg(long, default_value_t = 128)]
         min_free_mib: u64,
     },
-    /// Discover, inspect, validate or atomically update configuration.
+    #[command(about = "Discover, inspect, validate or atomically update configuration")]
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Privately inspect or update model guidance through stdin.
+    #[command(about = "Privately inspect or update model guidance through stdin")]
     Guidance {
         #[command(subcommand)]
         command: GuidanceCommand,
     },
-    /// Inspect or fence one lane independently of its configured mode.
+    #[command(about = "Inspect or fence one lane independently of its configured mode")]
     #[command(
         after_help = "EXAMPLES\n  agmi lane show answer\n  agmi --json lane pause answer --expected-control <control-token>\n  agmi lane resume answer --expected-control <current-control-token> --wait-seconds 30\n\nRead desired.control_token from lane show before each change. This token is not a\nconfig file revision. A current-token no-op does not advance control revision.\nPause acknowledges a local admission fence, not remote cancellation or settlement.\nAlready-started native work and remote jobs may continue; dispatch uncertainty is\nreported separately. Resume removes only this lane override, grants no retry right,\nand does not prove admission open. Desired configuration, journal closure and runtime\nobservations are distinct. --wait-seconds bounds lock/write acquisition (1..=300,\ndefault 30), not stalled OS I/O or a remote completion deadline. No model or guidance\nfiles are loaded by lane commands."
     )]
@@ -318,31 +383,37 @@ enum Command {
         #[command(subcommand)]
         command: LaneCommand,
     },
-    /// Durably prevent new submissions and model work; optionally drain active work first.
+    #[command(
+        about = "Durably prevent new submissions and model work; optionally drain active work first"
+    )]
     Pause {
-        /// Wait up to this many seconds for active work to settle before pausing (1..=3600). New AnswerLoop launches are held during the wait; single-shot Answer/Judge admission continues until the pause commits and is included in residual verification.
+        #[arg(
+            help = "Wait up to this many seconds for active work to settle before pausing (1..=3600). New AnswerLoop launches are held during the wait; single-shot Answer/Judge admission continues until the pause commits and is included in residual verification"
+        )]
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
         drain_seconds: Option<u64>,
     },
-    /// Explicitly resume configured capabilities (does not change their modes).
+    #[command(about = "Explicitly resume configured capabilities (does not change their modes)")]
     Resume,
-    /// Abandon interrupted model-only work while stopped; never refunds execution exposure or resets sent requests.
+    #[command(
+        about = "Abandon interrupted model-only work while stopped; never refunds execution exposure or resets sent requests"
+    )]
     RecoverModel,
-    /// Read sanitized local runtime events.
+    #[command(about = "Read sanitized local runtime events")]
     #[command(
         after_help = "EXAMPLES\n  agmi logs --limit 50\n  agmi logs --reverse --limit 20\n  agmi logs --follow\n  agmi --json logs --follow\n\nDefault human output prints the retained tail oldest-first to match --follow.\nPass --reverse for newest-first. JSON output preserves newest-first array order.\nJSON following emits one agmi.cli.v1 log_event envelope per line. No credentials,\nguidance or private event detail is read. Ctrl-C or SIGTERM stops following.\nRetention gaps or journal replacement stop the stream rather than silently skipping."
     )]
     Logs {
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=1000))]
         limit: u16,
-        /// Follow newly recorded sanitized events without network requests.
+        #[arg(help = "Follow newly recorded sanitized events without network requests")]
         #[arg(long, short, conflicts_with = "reverse")]
         follow: bool,
-        /// Print newest events first in human output (cannot combine with --follow).
+        #[arg(help = "Print newest events first in human output (cannot combine with --follow)")]
         #[arg(long, conflicts_with = "follow")]
         reverse: bool,
     },
-    /// Print shell completions; does not install or modify shell files.
+    #[command(about = "Print shell completions; does not install or modify shell files")]
     #[command(
         after_help = "EXAMPLES\n  agmi completions bash\n  agmi completions zsh\n  agmi completions fish\n\nPrints a script to stdout; choose where to install it in your shell configuration.\nWith --json, returns the script in the normal envelope. No configuration is loaded."
     )]
@@ -350,30 +421,38 @@ enum Command {
         #[arg(value_parser = ["bash", "zsh", "fish"])]
         shell: String,
     },
-    /// Show configured model routes without starting a harness.
+    #[command(about = "Show configured model routes without starting a harness")]
     Agents,
-    /// Privately replay a historical answer operation locally without submitting to MinePOA.
+    #[command(
+        about = "Privately replay a historical answer operation locally without submitting to MinePOA"
+    )]
     Simulate {
         #[command(subcommand)]
         command: SimulateCommand,
     },
-    /// Manage a local POSIX spool for external async agents (zero SQLite, network, or key access).
+    #[command(
+        about = "Manage a local POSIX spool for external async agents (zero SQLite, network, or key access)"
+    )]
     Spool {
         #[command(subcommand)]
         command: spool_cli::SpoolCommand,
     },
-    /// Discover commands and their effects.
+    #[command(about = "Discover commands and their effects")]
     Commands,
 }
 
 #[derive(Subcommand)]
 enum SimulateCommand {
-    /// Simulate AnswerLoop against a recorded historical answer operation or epoch range (read-only journal, zero submissions).
+    #[command(
+        about = "Simulate AnswerLoop against a recorded historical answer operation or epoch range (read-only journal, zero submissions)"
+    )]
     Answer {
-        /// Historical answer operation ID to reconstruct from the local journal.
+        #[arg(help = "Historical answer operation ID to reconstruct from the local journal")]
         #[arg(long, conflicts_with = "epochs", required_unless_present = "epochs")]
         operation: Option<i64>,
-        /// Inclusive historical epoch range START-END (max 20 epochs) to batch-simulate sequentially.
+        #[arg(
+            help = "Inclusive historical epoch range START-END (max 20 epochs) to batch-simulate sequentially"
+        )]
         #[arg(
             long,
             conflicts_with = "operation",
@@ -382,46 +461,58 @@ enum SimulateCommand {
             value_parser = parse_cli_epoch_range
         )]
         epochs: Option<(u64, u64)>,
-        /// Override number of independent pitches (1..=8; forbidden with --start-from submitted).
+        #[arg(
+            help = "Override number of independent pitches (1..=8; forbidden with --start-from submitted)"
+        )]
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
         pitch_count: Option<u32>,
-        /// Override maximum Sharpen+Select rounds (0..=6).
+        #[arg(help = "Override maximum Sharpen+Select rounds (0..=6)")]
         #[arg(long, value_parser = clap::value_parser!(u32).range(0..=6))]
         max_sharpen_rounds: Option<u32>,
-        /// Shorthand override for all stage model routes (e.g. model or harness:model@reasoning).
+        #[arg(
+            help = "Shorthand override for all stage model routes (e.g. model or harness:model@reasoning)"
+        )]
         #[arg(long)]
         model: Option<String>,
-        /// Override Pitch model route (e.g. model or harness:model@reasoning).
+        #[arg(help = "Override Pitch model route (e.g. model or harness:model@reasoning)")]
         #[arg(long)]
         pitch_model: Option<String>,
-        /// Override Sharpen model route.
+        #[arg(help = "Override Sharpen model route")]
         #[arg(long)]
         sharpen_model: Option<String>,
-        /// Override Select model route.
+        #[arg(help = "Override Select model route")]
         #[arg(long)]
         select_model: Option<String>,
-        /// Override rubric file (bounded regular UTF-8 file <= 16 KiB).
+        #[arg(help = "Override rubric file (bounded regular UTF-8 file <= 16 KiB)")]
         #[arg(long)]
         rubric_file: Option<PathBuf>,
-        /// Override user guidance file (bounded regular UTF-8 file <= 64 KiB).
+        #[arg(help = "Override user guidance file (bounded regular UTF-8 file <= 64 KiB)")]
         #[arg(long)]
         user_guidance_file: Option<PathBuf>,
-        /// Override Sharpen guidance file (bounded regular UTF-8 file <= 16 KiB).
+        #[arg(help = "Override Sharpen guidance file (bounded regular UTF-8 file <= 16 KiB)")]
         #[arg(long)]
         sharpen_guidance_file: Option<PathBuf>,
-        /// Override Select guidance file (bounded regular UTF-8 file <= 16 KiB).
+        #[arg(help = "Override Select guidance file (bounded regular UTF-8 file <= 16 KiB)")]
         #[arg(long)]
         select_guidance_file: Option<PathBuf>,
-        /// Start fresh (blind to submitted answer) or refine the historically submitted answer.
+        #[arg(
+            help = "Start fresh (blind to submitted answer) or refine the historically submitted answer"
+        )]
         #[arg(long, default_value = "fresh", value_parser = ["fresh", "submitted"])]
         start_from: String,
-        /// Cap planned model calls upfront across the run or batch; refuses before launch if exceeded.
+        #[arg(
+            help = "Cap planned model calls upfront across the run or batch; refuses before launch if exceeded"
+        )]
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_total_calls: Option<u64>,
-        /// Private (0600) report destination path; refuses to overwrite existing files or reserved paths.
+        #[arg(
+            help = "Private (0600) report destination path; refuses to overwrite existing files or reserved paths"
+        )]
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Execute real local model calls instead of returning a dry-run preview (never submits to MinePOA).
+        #[arg(
+            help = "Execute real local model calls instead of returning a dry-run preview (never submits to MinePOA)"
+        )]
         #[arg(long)]
         confirm: bool,
     },
@@ -456,39 +547,46 @@ fn model_lane_parser() -> clap::builder::PossibleValuesParser {
 
 #[derive(Subcommand)]
 enum LaneCommand {
-    /// Read desired control, authoritative closure and sourced runtime observation.
-    ///
-    /// Control/admission evidence only; use status or health for per-lane operational health.
+    #[command(
+        about = "Read desired control, authoritative closure and sourced runtime observation",
+        long_about = "Read desired control, authoritative closure and sourced runtime observation.\n\nControl/admission evidence only; use status or health for per-lane operational health."
+    )]
     Show {
         #[arg(value_parser = lane_parser())]
         lane: String,
     },
-    /// Commit a local fence against new preflight, inference and effect admission.
+    #[command(about = "Commit a local fence against new preflight, inference and effect admission")]
     Pause {
         #[arg(value_parser = lane_parser())]
         lane: String,
-        /// Opaque desired.control_token returned by lane show; not file_revision.
+        #[arg(help = "Opaque desired.control_token returned by lane show; not file_revision")]
         #[arg(long)]
         expected_control: String,
-        /// Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound.
+        #[arg(help = "Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound")]
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
         wait_seconds: u64,
     },
-    /// Remove only this override; neither grants retries nor proves admission open.
+    #[command(
+        about = "Remove only this override; neither grants retries nor proves admission open"
+    )]
     Resume {
         #[arg(value_parser = lane_parser())]
         lane: String,
         #[arg(long)]
         expected_control: String,
-        /// Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound.
+        #[arg(help = "Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound")]
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
         wait_seconds: u64,
     },
-    /// Preview or send one signed HTTPS ping to a spool lane's configured webhook endpoint.
+    #[command(
+        about = "Preview or send one signed HTTPS ping to a spool lane's configured webhook endpoint"
+    )]
     WebhookTest {
         #[arg(value_parser = model_lane_parser())]
         lane: String,
-        /// Authorize sending one bounded signed HTTPS ping attempt (preview only without --confirm).
+        #[arg(
+            help = "Authorize sending one bounded signed HTTPS ping attempt (preview only without --confirm)"
+        )]
         #[arg(long)]
         confirm: bool,
     },
@@ -496,51 +594,56 @@ enum LaneCommand {
 
 #[derive(Subcommand)]
 enum IdentityCommand {
-    /// Plan without effects; --confirm authorizes bounded proof of work and registration.
-    ///
-    /// The API key is returned only once. A crash after remote creation but before
-    /// durable private response capture can permanently lose it. An uncertain
-    /// attempt is never automatically submitted again.
+    #[command(
+        about = "Plan without effects; --confirm authorizes bounded proof of work and registration",
+        long_about = "Plan without effects; --confirm authorizes bounded proof of work and registration.\n\nThe API key is returned only once. A crash after remote creation but before durable private response capture can permanently lose it. An uncertain attempt is never automatically submitted again."
+    )]
     Create {
         #[arg(long)]
         label: String,
         #[arg(long)]
         chain: Option<String>,
-        /// Explicitly trusted HTTPS origin, or an isolated loopback fixture.
+        #[arg(help = "Explicitly trusted HTTPS origin, or an isolated loopback fixture")]
         #[arg(long)]
         base_url: Option<String>,
         #[arg(long)]
         network_config: Option<PathBuf>,
         #[arg(long)]
         invited_by: Option<String>,
-        /// Maximum accepted challenge difficulty; never lowers server difficulty.
+        #[arg(help = "Maximum accepted challenge difficulty; never lowers server difficulty")]
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(0..=256))]
         max_pow_bits: u32,
-        /// Maximum number of nonce hashes for one attempt.
+        #[arg(help = "Maximum number of nonce hashes for one attempt")]
         #[arg(long, default_value_t = 67_108_864, value_parser = clap::value_parser!(u64).range(1..))]
         max_pow_hashes: u64,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         pow_seconds: u64,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         http_seconds: u64,
-        /// Explicitly accept this exact server algorithm identifier.
+        #[arg(help = "Explicitly accept this exact server algorithm identifier")]
         #[arg(long)]
         expected_pow_algo: Option<String>,
-        /// Authorize remote creation and acknowledge the irreversible lost-key crash window.
+        #[arg(
+            help = "Authorize remote creation and acknowledge the irreversible lost-key crash window"
+        )]
         #[arg(long)]
         confirm: bool,
-        /// Explicit new attempt only after a definitive rejection and its retry floor.
+        #[arg(help = "Explicit new attempt only after a definitive rejection and its retry floor")]
         #[arg(long, requires = "confirm")]
         retry_rejected: bool,
-        /// Configure primary-only MinePOA trust without official mirror failover.
+        #[arg(help = "Configure primary-only MinePOA trust without official mirror failover")]
         #[arg(long)]
         no_mirror: bool,
     },
-    /// Inspect sanitized local registration evidence without network or file writes.
+    #[command(
+        about = "Inspect sanitized local registration evidence without network or file writes"
+    )]
     Status,
-    /// Recover retained registration files locally; never contacts the network.
+    #[command(about = "Recover retained registration files locally; never contacts the network")]
     Resume {
-        /// Authorize local credential/configuration publication from the captured response.
+        #[arg(
+            help = "Authorize local credential/configuration publication from the captured response"
+        )]
         #[arg(long)]
         confirm: bool,
     },
@@ -548,7 +651,9 @@ enum IdentityCommand {
 
 #[derive(Subcommand)]
 enum CredentialCommand {
-    /// Never issues or revokes a remote key; stdin/file must already hold a replacement.
+    #[command(
+        about = "Never issues or revokes a remote key; stdin/file must already hold a replacement"
+    )]
     Rotate {
         #[arg(long, conflicts_with_all = ["key_stdin", "key_prompt"], required_unless_present_any = ["key_stdin", "key_prompt"])]
         api_key_file: Option<PathBuf>,
@@ -563,42 +668,46 @@ enum CredentialCommand {
 
 #[derive(Subcommand)]
 enum RecoveryCommand {
-    /// Private output includes captured payload/model text and opaque identifiers.
+    #[command(about = "Private output includes captured payload/model text and opaque identifiers")]
     Inspect {
         #[arg(long)]
         operation: i64,
     },
-    /// Adopt an intact journal while its writer is stopped.
+    #[command(about = "Adopt an intact journal while its writer is stopped")]
     Adopt,
-    /// Grant one risk-admitted dispatch while stopped, in explicit manual mode.
+    #[command(about = "Grant one risk-admitted dispatch while stopped, in explicit manual mode")]
     Authorize {
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
         epoch: u64,
         #[arg(long, value_parser = lane_parser())]
         kind: String,
     },
-    /// List manual grant history without network or journal writes.
+    #[command(about = "List manual grant history without network or journal writes")]
     Grants {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
         limit: u16,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         before: Option<i64>,
     },
-    /// Revoke one unconsumed grant while the writer is stopped; preserves history.
+    #[command(about = "Revoke one unconsumed grant while the writer is stopped; preserves history")]
     Revoke {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         grant: i64,
     },
-    /// Record an audited operator acknowledgement on immutable 'unknown' operation(s) while stopped (never mutates state or permits replay; bulk --bucket supports --dry-run while running; use recover inspect for single operations).
+    #[command(
+        about = "Record an audited operator acknowledgement on immutable 'unknown' operation(s) while stopped (never mutates state or permits replay; bulk --bucket supports --dry-run while running; use recover inspect for single operations)"
+    )]
     Ack {
-        /// Acknowledge a single specific operation ID.
+        #[arg(help = "Acknowledge a single specific operation ID")]
         #[arg(
             long,
             conflicts_with_all = ["bucket", "lane", "older_than", "dry_run"],
             required_unless_present = "bucket"
         )]
         operation: Option<i64>,
-        /// Bulk-acknowledge either strictly historical unbound unknowns or dynamically retired 14d-404 bindings (capped at 500 per run).
+        #[arg(
+            help = "Bulk-acknowledge either strictly historical unbound unknowns or dynamically retired 14d-404 bindings (capped at 500 per run)"
+        )]
         #[arg(
             long,
             value_parser = ["historical_unbound_unacknowledged", "retired_404"],
@@ -606,32 +715,42 @@ enum RecoveryCommand {
             required_unless_present = "operation"
         )]
         bucket: Option<String>,
-        /// Optional lane filter when bulk-acknowledging a bucket.
+        #[arg(help = "Optional lane filter when bulk-acknowledging a bucket")]
         #[arg(long, value_parser = lane_parser(), requires = "bucket")]
         lane: Option<String>,
-        /// Only include operations older than this duration (e.g. 30m, 6h, 7d) when bulk-acknowledging.
+        #[arg(
+            help = "Only include operations older than this duration (e.g. 30m, 6h, 7d) when bulk-acknowledging"
+        )]
         #[arg(long, requires = "bucket", value_name = "DURATION", value_parser = parse_cli_duration)]
         older_than: Option<u64>,
-        /// Read-only preview of matching operations without acquiring a writer lock or mutating metadata.
+        #[arg(
+            help = "Read-only preview of matching operations without acquiring a writer lock or mutating metadata"
+        )]
         #[arg(long, requires = "bucket")]
         dry_run: bool,
     },
-    /// Group unresolved operations by current vs. historical, bound vs. unbound, age, and safe recovery path (read-only).
+    #[command(
+        about = "Group unresolved operations by current vs. historical, bound vs. unbound, age, and safe recovery path (read-only)"
+    )]
     Triage {
-        /// Restrict triage to a single lane.
+        #[arg(help = "Restrict triage to a single lane")]
         #[arg(long, value_parser = lane_parser())]
         lane: Option<String>,
-        /// Restrict triage to operations matching a specific solver work epoch.
+        #[arg(help = "Restrict triage to operations matching a specific solver work epoch")]
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
         epoch: Option<u64>,
-        /// Exclude operations that already have an operator acknowledgement note.
+        #[arg(help = "Exclude operations that already have an operator acknowledgement note")]
         #[arg(long)]
         unacknowledged: bool,
-        /// Hide dynamically retired 14d-404 bound operations from sample display (preserves all totals and replay fences).
+        #[arg(
+            help = "Hide dynamically retired 14d-404 bound operations from sample display (preserves all totals and replay fences)"
+        )]
         #[arg(long)]
         hide_retired: bool,
     },
-    /// Verify bound terminal evidence, or preview/retire a retained pre-enqueue refusal locally.
+    #[command(
+        about = "Verify bound terminal evidence, or preview/retire a retained pre-enqueue refusal locally"
+    )]
     Resolve {
         #[arg(long)]
         operation: i64,
@@ -639,25 +758,35 @@ enum RecoveryCommand {
         job_id: Option<String>,
         #[arg(long)]
         txid: Option<String>,
-        /// Local retained-evidence recovery; no network. Defaults to preview, never resubmits.
+        #[arg(
+            help = "Local retained-evidence recovery; no network. Defaults to preview, never resubmits"
+        )]
         #[arg(long, conflicts_with_all = ["job_id", "txid"])]
         refusal: bool,
-        /// Explicit nonmutating refusal preview; returns an eligible record's approval token.
+        #[arg(
+            help = "Explicit nonmutating refusal preview; returns an eligible record's approval token"
+        )]
         #[arg(long, requires = "refusal", conflicts_with = "apply")]
         dry_run: bool,
-        /// Apply exactly the reviewed refusal preview while the controller is stopped.
+        #[arg(help = "Apply exactly the reviewed refusal preview while the controller is stopped")]
         #[arg(long, requires = "refusal", value_name = "PREVIEW_TOKEN")]
         apply: Option<String>,
     },
-    /// Preview or apply stopped authority rebinding after host/VM replacement, lock loss, or journal relocation.
+    #[command(
+        about = "Preview or apply stopped authority rebinding after host/VM replacement, lock loss, or journal relocation"
+    )]
     Rebind {
-        /// Explicit read-only preview (default when --apply is omitted); returns an approval token if eligible.
+        #[arg(
+            help = "Explicit read-only preview (default when --apply is omitted); returns an approval token if eligible"
+        )]
         #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
-        /// Apply exactly the reviewed preview token while all controllers are stopped.
+        #[arg(help = "Apply exactly the reviewed preview token while all controllers are stopped")]
         #[arg(long, value_name = "PREVIEW_TOKEN", conflicts_with = "dry_run")]
         apply: Option<String>,
-        /// Explicitly acknowledge lost independent dispatch-witness risk (required when .binding is absent).
+        #[arg(
+            help = "Explicitly acknowledge lost independent dispatch-witness risk (required when .binding is absent)"
+        )]
         #[arg(long, requires = "apply")]
         acknowledge_lost_witness: bool,
     },
@@ -665,14 +794,18 @@ enum RecoveryCommand {
 
 #[derive(Subcommand)]
 enum ReleasesCommand {
-    /// List retained managed releases, active references, and orphaned staging artifacts.
+    #[command(
+        about = "List retained managed releases, active references, and orphaned staging artifacts"
+    )]
     List,
-    /// Prune unprotected older releases while always retaining current + rollback targets (--keep >= 2).
+    #[command(
+        about = "Prune unprotected older releases while always retaining current + rollback targets (--keep >= 2)"
+    )]
     Prune {
-        /// Minimum number of newest releases to retain (must be >= 2).
+        #[arg(help = "Minimum number of newest releases to retain (must be >= 2)")]
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(2..=100))]
         keep: u16,
-        /// Preview what would be pruned without deleting any files.
+        #[arg(help = "Preview what would be pruned without deleting any files")]
         #[arg(long)]
         dry_run: bool,
     },
@@ -680,22 +813,26 @@ enum ReleasesCommand {
 
 #[derive(Subcommand)]
 enum OperationsCommand {
-    /// Newest-first stable pagination; next_before continues the filtered list.
+    #[command(about = "Newest-first stable pagination; next_before continues the filtered list")]
     List {
         #[arg(long, value_parser = lane_parser())]
         kind: Option<String>,
         #[arg(long, conflicts_with = "outstanding")]
         state: Option<String>,
-        /// Filter to non-terminal operations (`!OperationState::is_terminal()`) prior to cursor pagination.
+        #[arg(
+            help = "Filter to non-terminal operations (`!OperationState::is_terminal()`) prior to cursor pagination"
+        )]
         #[arg(long, conflicts_with = "state")]
         outstanding: bool,
-        /// Filter to operations matching a specific solver work epoch.
+        #[arg(help = "Filter to operations matching a specific solver work epoch")]
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
         epoch: Option<u64>,
-        /// Filter operations created at or after a Unix timestamp (seconds) or lookback duration (e.g. 30m, 6h, 7d).
+        #[arg(
+            help = "Filter operations created at or after a Unix timestamp (seconds) or lookback duration (e.g. 30m, 6h, 7d)"
+        )]
         #[arg(long, value_name = "UNIX_OR_DURATION", value_parser = parse_cli_since)]
         since: Option<String>,
-        /// Exclude operations that already have an operator acknowledgement note.
+        #[arg(help = "Exclude operations that already have an operator acknowledgement note")]
         #[arg(long)]
         unacknowledged: bool,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
@@ -714,42 +851,56 @@ fn work_kind(kind: &str) -> LaneId {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// Discover configurable fields without loading a configuration or journal.
+    #[command(about = "Discover configurable fields without loading a configuration or journal")]
     Schema,
-    /// Validate and atomically apply a nested JSON merge patch from stdin, or manage origin fallback.
+    #[command(
+        about = "Validate and atomically apply a nested JSON merge patch from stdin, or manage origin fallback"
+    )]
     Apply {
-        /// Expected config file revision: use `data.file_revision` from `config check` or `config show` (not `revision` or `effective_revision`).
+        #[arg(
+            help = "Expected config file revision: use `data.file_revision` from `config check` or `config show` (not `revision` or `effective_revision`)"
+        )]
         #[arg(long)]
         expected_revision: String,
-        /// Target the optional `<config>.origins.toml` companion policy instead of `config.toml`.
+        #[arg(
+            help = "Target the optional `<config>.origins.toml` companion policy instead of `config.toml`"
+        )]
         #[arg(
             long,
             conflicts_with = "minepoa_mirror",
             requires = "expected_origins_revision"
         )]
         origins: bool,
-        /// Expected SHA-256 of `<config>.origins.toml` (or "missing") from `config show` / `config check`.
+        #[arg(
+            help = "Expected SHA-256 of `<config>.origins.toml` (or \"missing\") from `config show` / `config check`"
+        )]
         #[arg(long)]
         expected_origins_revision: Option<String>,
-        /// Explicitly enable or disable official MinePOA mirror failover (requires `--expected-origins-revision`).
+        #[arg(
+            help = "Explicitly enable or disable official MinePOA mirror failover (requires `--expected-origins-revision`)"
+        )]
         #[arg(long, value_parser = ["enable", "disable"], conflicts_with = "origins")]
         minepoa_mirror: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print the absolute configured state location only; never open its journal.
+    #[command(about = "Print the absolute configured state location only; never open its journal")]
     StatePath,
-    /// Create a read-only example configuration; refuses to overwrite a file.
+    #[command(about = "Create a read-only example configuration; refuses to overwrite a file")]
     Init {
-        /// Configure primary-only MinePOA trust without the official mirror companion.
+        #[arg(help = "Configure primary-only MinePOA trust without the official mirror companion")]
         #[arg(long)]
         no_mirror: bool,
     },
-    /// Show nonsecret configuration without reading guidance files.
+    #[command(about = "Show nonsecret configuration without reading guidance files")]
     Show,
-    /// Validate configuration and guidance without network requests or model calls.
+    #[command(
+        about = "Validate configuration and guidance without network requests or model calls"
+    )]
     Check,
-    /// Explicit local configuration/journal conversion; never submits network work.
+    #[command(
+        about = "Explicit local configuration/journal conversion; never submits network work"
+    )]
     Migrate {
         #[command(subcommand)]
         command: MigrationCommand,
@@ -758,7 +909,7 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum MigrationCommand {
-    /// Preview a JSON proposal from stdin; retain its request and token for apply.
+    #[command(about = "Preview a JSON proposal from stdin; retain its request and token for apply")]
     #[command(after_help = r#"INPUT
   {"caps":{"answer":2,"judge":1,"mine":1}}
   {"candidate_toml":"[capabilities.answer]\nmode = \"active\"\n..."}
@@ -777,15 +928,17 @@ Keep the returned request and token together. Apply reads that request from stdi
 changed or unproven exposure additionally requires --accept-risk-change TOKEN.
 Preview and apply make no network or model calls; migration never resumes participation."#)]
     Preview,
-    /// Apply the preview's request JSON from stdin; conversion remains paused.
+    #[command(about = "Apply the preview's request JSON from stdin; conversion remains paused")]
     Apply {
         #[arg(long)]
         expected_token: String,
-        /// Required only for changed/unproven exposure; must equal the preview token.
+        #[arg(help = "Required only for changed/unproven exposure; must equal the preview token")]
         #[arg(long)]
         accept_risk_change: Option<String>,
     },
-    /// Finish the exact sealed target; historical target 3/4 still needs a separate current-format migration.
+    #[command(
+        about = "Finish the exact sealed target; historical target 3/4 still needs a separate current-format migration"
+    )]
     #[command(
         after_help = "Resume never resumes participation or retargets a seal. A recognized historical target-3 or target-4 seal finishes its original conversion unchanged, remains paused, and reports further_migration_required=true. Then explicitly preview and apply a separate current-format conversion before running. Inspect config migrate status for recovery_supported, recovery_prerequisite and preserved history. Unsupported recovery refuses without rewriting evidence."
     )]
@@ -795,12 +948,14 @@ Preview and apply make no network or model calls; migration never resumes partic
         #[arg(long)]
         expected_token: String,
     },
-    /// Inspect recovery support, prerequisites and preserved migration history without loading configuration.
+    #[command(
+        about = "Inspect recovery support, prerequisites and preserved migration history without loading configuration"
+    )]
     Status {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Print private sealed inputs to stdout for explicit conflict recovery.
+    #[command(about = "Print private sealed inputs to stdout for explicit conflict recovery")]
     Export {
         #[arg(long)]
         state_dir: PathBuf,
@@ -811,14 +966,16 @@ Preview and apply make no network or model calls; migration never resumes partic
 
 #[derive(Subcommand)]
 enum GuidanceCommand {
-    /// Private output includes guidance text and revision tokens.
+    #[command(about = "Private output includes guidance text and revision tokens")]
     Show {
         #[arg(long, value_parser = model_lane_parser())]
         kind: String,
         #[arg(long, default_value = "user", value_parser = ["core", "user"])]
         layer: String,
     },
-    /// Atomically set private UTF-8 guidance from stdin; missing means create-only.
+    #[command(
+        about = "Atomically set private UTF-8 guidance from stdin; missing means create-only"
+    )]
     Set {
         #[arg(long, value_parser = model_lane_parser())]
         kind: String,
@@ -884,8 +1041,6 @@ fn update_decision_guidance(data: &Value) -> Option<&'static str> {
 
 fn update_actions(data: &mut Value, config: Option<&Path>) {
     if data["repair"]["receipt_status"] == "unavailable" {
-        // Keep the child's structured observations, but do not turn them back
-        // into mutation or wait guidance while the repair outcome is unknown.
         data["next_actions"] = json!([
             {"kind":"instruction","disposition":"inspect","authorization_required":false,
                 "message":"Repair receipt unavailable. Inspect local state before relying on this diagnosis. If repair may have run, do not infer rollback, no effect, or that it is safe to repeat."},
@@ -897,7 +1052,6 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
     if data["readiness"]["intervention"].is_object() {
         cli_error::diagnostics(&mut data["readiness"], config);
     }
-    // Keep a specific continuation if an earlier layer already supplied one.
     if data["next_actions"].is_array() {
         return;
     }
@@ -1255,9 +1409,6 @@ fn initialize(
     if portable_root {
         config.state_dir = PathBuf::from("state");
     }
-    // D1: Apply the exact companion target guard in both mirror and `--no-mirror` modes
-    // BEFORE creating directories or publishing `config.toml`, preventing configs inside
-    // `state_dir` or aliasing reserved artifacts that `config check`/`config show` would reject.
     let mut resolved = config.clone();
     if let Some(root) = abs_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if resolved.state_dir.is_relative() {
@@ -1500,8 +1651,6 @@ fn managed_control_mutation(command: &Command) -> bool {
                 | RecoveryCommand::Authorize { .. }
                 | RecoveryCommand::Revoke { .. },
         } => true,
-        // Installer/service/repair and detached hosted recovery take their own leases.
-        // An outer lease would also block installer handoff.
         _ => false,
     }
 }
@@ -2029,8 +2178,6 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         }
         _ => {}
     }
-    // Use the same lock order as config apply: source directory, then admission.
-    // Keep the source snapshot stable until a control command establishes binding.
     let lane_deadline = match &cli.command {
         Command::Lane { command } => match command {
             LaneCommand::Show { .. } => {
@@ -2553,28 +2700,15 @@ fn render_status_watch_frame(
     frame
 }
 
-/// Apply watch-stream disclosure projection (redacting CAS `control_token` fields and
-/// replacing `--expected-control` mutation argv with `lane show`) BEFORE both transition
-/// deduplication and NDJSON serialization so fleet watch streams never publish control tokens.
 fn sanitize_status_watch_json(data: &Value) -> Value {
     cli_error::sanitize_for_human(data)
 }
 
-/// Strip strictly wall-clock-advancing fields (`checked_at`, `inspected_at`, `*_age_seconds`,
-/// `blocked_seconds`, `wait` elapsed renderings, already-due `work.<lane>.next_at` and its
-/// derived `intervention`/`continuation` deadline copies, and per-lane closed active-mode
-/// `authoritative_closure` clocks) by exact producer provenance while preserving durable lane,
-/// read, inventory, runtime, and identity observation timestamps and real future deadlines so
-/// `status --watch --json` emits a new NDJSON line whenever durable evidence or status changes.
 #[cfg(test)]
 fn status_watch_transition_key(value: &Value) -> Value {
     status_watch_transition_key_with_context(value, value)
 }
 
-/// Compute a transition-detection key for `status --watch --json` using `provenance_source`
-/// (the pre-compaction sanitized payload) to identify volatile synthetic clocks, already-due
-/// lane/retry deadlines, and closed active-mode `authoritative_closure` findings even when
-/// `value` was compacted by `health::compact_diagnostics`.
 fn status_watch_transition_key_with_context(value: &Value, provenance_source: &Value) -> Value {
     let checked_at = provenance_source
         .get("checked_at")
@@ -2586,12 +2720,6 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
         })
         .or_else(|| value.get("checked_at").and_then(Value::as_i64))
         .or_else(|| value.pointer("/health/checked_at").and_then(Value::as_i64));
-    // Collect ONLY lanes where `authoritative_closure.state == "closed"`, `components.<lane>.mode`
-    // is EXPLICITLY `"active"` (missing mode fails closed), `components.<lane>.reasons[0]` matches
-    // that lane's primary closure reason, AND `components.<lane>.observed_at == closure_ts`.
-    // In that exact producer case (`src/health.rs:1796-1815` + `src/health/assessment.rs:379-389`),
-    // health copies that single synthetic closure clock onto `components.<lane>` AND onto every
-    // `target == "lane"` finding emitted from `components.<lane>.reasons`.
     let mut closed_component_clocks: std::collections::HashMap<
         String,
         (i64, std::collections::HashSet<String>),
@@ -2657,11 +2785,6 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
         }
     }
 
-    // Collect already-due per-lane deadlines (`work.<lane>.next_at` AND `work.<lane>.retry.next_at`
-    // where `<= checked_at`) and synthetic `qualify_operational` lane intervention clocks
-    // (`work.<lane>.intervention.observed_at == checked_at` for synthetic operational reasons)
-    // from the pre-compaction source so BOTH full and compacted frames normalize exact derived
-    // copies without touching future deadlines or durable observation timestamps.
     let mut due_lane_deadlines: std::collections::HashMap<String, std::collections::HashSet<i64>> =
         std::collections::HashMap::new();
     let mut synthetic_intervention_clocks: std::collections::HashMap<String, i64> =
@@ -2761,9 +2884,6 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
                     && matches!(grandparent, Some("answer" | "judge" | "mine"));
                 let is_root_intervention_obj =
                     parent == Some("intervention") && matches!(grandparent, None | Some("health"));
-                // Only `work.<lane>.intervention.observed_at` can inherit synthetic `checked_at`
-                // from `qualify_operational`; root `intervention.observed_at` stays owned by
-                // `effective_runtime.observed_at` (heartbeat) and must never be stripped.
                 let is_synthetic_lane_intervention_clock = is_lane_intervention_obj
                     && current_lane.is_some_and(|lane| {
                         synthetic_intervention_clocks.get(lane).is_some_and(|ts| {
@@ -2816,10 +2936,6 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
                             .get(lane)
                             .is_some_and(|set| set.contains(&ts))
                     };
-                    // Normalize already-due `work.<lane>.next_at`, `work.<lane>.retry.next_at`,
-                    // and exact derived copies (`work.<lane>.intervention.next_at`,
-                    // `work.<lane>.continuation.not_before`, and root `intervention.next_at` when
-                    // owned by that lane) to `"due_now"`, while preserving future deadlines.
                     if is_work_lane_obj
                         && k == "next_at"
                         && let (Some(lane), Some(ts)) = (parent, v.as_i64())
@@ -3435,15 +3551,12 @@ mod config_init_tests {
                 .unwrap()
                 .into_bytes();
 
-        // Simulate interrupted default `config init`: companion published, config.toml absent.
         std::fs::write(&companion, &default_bytes).unwrap();
 
-        // Retrying with `--no-mirror` MUST refuse cleanly without touching the companion or creating config.toml.
         assert!(initialize(&cfg_path, true, false, None).is_err());
         assert_eq!(std::fs::read(&companion).unwrap(), default_bytes);
         assert!(!cfg_path.exists());
 
-        // Retrying with matching mirror mode resumes cleanly without overwriting the existing companion.
         #[cfg(unix)]
         let before_id = {
             use std::os::unix::fs::MetadataExt;
@@ -3462,7 +3575,6 @@ mod config_init_tests {
             assert_eq!((meta.dev(), meta.ino()), before_id);
         }
 
-        // Non-matching companion is refused without overwriting it.
         let dir2 = tempfile::tempdir().unwrap();
         let cfg_path2 = dir2.path().join("config.toml");
         let companion2 = agmi::fs_util::origins_companion_path(&cfg_path2);
@@ -3472,7 +3584,6 @@ mod config_init_tests {
         assert_eq!(std::fs::read(&companion2).unwrap(), custom);
         assert!(!cfg_path2.exists());
 
-        // Symlinked companion is refused in both mirror and `--no-mirror` modes.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

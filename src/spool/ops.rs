@@ -118,15 +118,11 @@ pub struct HealthReport {
     pub last_webhook_status: Option<Value>,
 }
 
-/// Held from preflight continuously across Pending and SQLite launch commit
-/// until `requests/<id>.json` is durably published and `fsync`'d (or drop/abort).
 #[derive(Debug)]
 pub struct PreflightSlotGuard {
     _file: File,
 }
 
-/// Held by the waiting `agmi` process from `publish_request` until completion or exit.
-/// Released immediately by the kernel on `SIGKILL`, OOM, crash, or reboot.
 #[derive(Debug)]
 pub struct WaiterGuard {
     request_id: String,
@@ -276,9 +272,6 @@ pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult
     Ok(())
 }
 
-/// Passive, lock-free lookup of `(spool_id, profile_digest)` from an initialized
-/// `spool.json`, used to bind spool identity into `producer_revision` without
-/// failing when a spool directory has not yet been initialized.
 #[cfg(unix)]
 pub fn read_spool_identity_if_present(path: &Path) -> Option<(String, String)> {
     let abs = expand_spool_dir(path).ok()?;
@@ -395,7 +388,6 @@ fn init_spool_inner(
 
     let expected_digest = SpoolMeta::compute_profile_digest(&settings);
 
-    // Check if spool.json already exists (idempotent on exact match; refuse mismatch).
     match read_bounded_in_dir(&root, "spool.json", 64 * 1024) {
         Ok(bytes) => {
             let existing: SpoolMeta = decode_unique_json(&bytes).map_err(|e| {
@@ -424,7 +416,6 @@ fn init_spool_inner(
         }
     }
 
-    // Ensure no preexisting entries exist before writing fresh spool.json.
     for sub in ["requests", "claims", "responses", "tombstones"] {
         let entries = list_dir_names(&abs.join(sub))?;
         if !entries.is_empty() {
@@ -635,7 +626,6 @@ impl SpoolDir {
         }
         crate::os::files::lock_exclusive_blocking(&file)
             .map_err(|e| SpoolError::internal("spool_lock_failed", format!("flock .lock: {e}")))?;
-        // Re-check inode after acquiring flock to guarantee lock stability.
         let path_id = crate::os::files::fstatat_identity_nofollow(&self.root, OsStr::new(".lock"))
             .map_err(|e| {
                 SpoolError::internal("spool_lock_failed", format!("fstatat .lock: {e}"))
@@ -649,8 +639,6 @@ impl SpoolDir {
         Ok(MetaLockGuard { _file: file })
     }
 
-    /// Probes whether the waiter `flock(LOCK_EX)` on `waiters/<id>.lock` is currently held.
-    /// Returns `Ok(true)` if the waiter is alive, `Ok(false)` if the waiter is dead or absent.
     pub fn is_waiter_alive(&self, id: &str) -> SpoolResult<bool> {
         validate_uuid_v4(id)?;
         let fname = format!("{id}.lock");
@@ -721,12 +709,6 @@ impl SpoolDir {
         Ok(ids)
     }
 
-    /// Normative startup / preflight / repair sweep under `.lock`.
-    /// Under BOTH `free` and `hold` policies:
-    /// 1. Orphan responses and `Void`s with dead waiters ALWAYS terminalize.
-    /// 2. Unclaimed requests with dead waiters or past expiry ALWAYS void and terminalize.
-    /// 3. Expired claims with dead waiters terminalize (`abandoned`) under `free`, and stay
-    ///    held (surfaced as `stuck_claims`) under `hold`.
     fn sweep_locked(&self, _lock: &MetaLockGuard, now_ms: u64) -> SpoolResult<SweepReport> {
         let mut report = SweepReport::default();
         let ids = self.list_live_request_ids()?;
@@ -742,7 +724,6 @@ impl SpoolDir {
                 .unwrap_or_default();
             let created_at_ms = idx.as_ref().map_or(now_ms, |i| i.created_at_ms);
 
-            // 1. Existing tombstone already written before a crash? Sync tombstone dir before unlinking request/index.
             if self.entry_exists(&self.tombstones, &id)? {
                 self.tombstones.sync_all().map_err(|e| {
                     SpoolError::internal("spool_sync_failed", format!("fsync tombstones: {e}"))
@@ -751,7 +732,6 @@ impl SpoolDir {
                 continue;
             }
 
-            // 2. Orphan response exists with dead waiter -> ALWAYS terminalize as Late (both policies).
             if let Some(resp_bytes) = self.read_optional_in_dir(
                 &self.responses,
                 &format!("{id}.json"),
@@ -775,7 +755,6 @@ impl SpoolDir {
                 continue;
             }
 
-            // 3. Inspect claims/<id>.
             match self.read_arbiter(&id)? {
                 ArbiterState::Void => {
                     let _ = self.terminalize_locked(
@@ -849,17 +828,12 @@ impl SpoolDir {
                         report.expired_abandoned += 1;
                     }
                 }
-                ArbiterState::Corrupt => {
-                    // Treated conservatively as occupied until operator `abandon --confirm`.
-                }
+                ArbiterState::Corrupt => {}
             }
         }
         Ok(report)
     }
 
-    /// Preflight slot reservation: runs normative sweep under `.lock`, checks
-    /// `active_requests + held_other_slots < slots` (excluding self), and acquires
-    /// a kernel `flock(LOCK_EX|LOCK_NB)` on one free `slots/<i>` file.
     pub fn preflight_reserve(&self) -> SpoolResult<PreflightSlotGuard> {
         let lock = self.lock_meta()?;
         let _ = self.sweep_locked(&lock, now_unix_ms())?;
@@ -897,10 +871,6 @@ impl SpoolDir {
         ))
     }
 
-    /// Publishes an immutable request strictly AFTER SQLite launch commitment.
-    /// Acquires and inode-pins `waiters/<id>.lock`, stages payload & index outside `.lock`,
-    /// publishes atomically under `.lock`, and drops `slot_guard` ONLY AFTER `requests/`
-    /// and `index/` are durably `fsync`'d.
     pub fn publish_request(
         &self,
         slot_guard: PreflightSlotGuard,
@@ -935,12 +905,9 @@ impl SpoolDir {
         let index_bytes = serde_json::to_vec(&index_entry)
             .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
 
-        // Stage both files in .tmp/ OUTSIDE .lock so large payloads never stall workers.
         let staged_req = stage_tmp_file(&self.tmp, "req", &payload_bytes)?;
         let staged_idx = stage_tmp_file(&self.tmp, "idx", &index_bytes)?;
 
-        // Acquire waiter lock BEFORE making the request visible so any immediate claim sees
-        // a live waiter lock.
         let waiter_name = format!("{}.lock", payload.request_id);
         let waiter_file = crate::os::files::openat_rdwr_nofollow(
             &self.waiters,
@@ -979,7 +946,6 @@ impl SpoolDir {
             ));
         }
 
-        // Publish index first, then requests/<id>.json (which is the active-visibility point).
         if let Err(err) = publish_staged_noreplace(&self.tmp, &staged_idx, &self.index, &json_name)
         {
             cleanup_tmp(&self.tmp, &staged_req);
@@ -1013,7 +979,6 @@ impl SpoolDir {
                 ));
             }
             Err(PublishError::DirSyncFailed(e)) => {
-                // Request file is already visible on disk -> conservative post-visibility fault.
                 drop(slot_guard);
                 drop(lock);
                 return Err(SpoolError::internal(
@@ -1023,7 +988,6 @@ impl SpoolDir {
             }
         }
 
-        // Only release the preflight slot lock AFTER requests/<id>.json is durably fsync'd!
         drop(slot_guard);
         drop(lock);
 
@@ -1036,8 +1000,6 @@ impl SpoolDir {
         ))
     }
 
-    /// Waiter-side poll for an incoming response while `WaiterGuard` is held.
-    /// If a response exists, terminalizes `done` (preserving `response_sha256`) under `.lock`.
     pub fn waiter_try_collect_response(
         &self,
         waiter: &WaiterGuard,
@@ -1081,15 +1043,11 @@ impl SpoolDir {
         Ok(Some(record))
     }
 
-    /// Waiter-side check: returns true if a worker has won `claims/<id>`.
     pub fn is_claimed(&self, id: &str) -> SpoolResult<bool> {
         validate_uuid_v4(id)?;
         Ok(matches!(self.read_arbiter(id)?, ArbiterState::Claim(_)))
     }
 
-    /// Waiter-side atomic `Void` attempt on `claims/<id>`.
-    /// Returns `Ok(true)` iff `Void` won (proving zero workers claimed this request);
-    /// returns `Ok(false)` if a worker already won `claims/<id>` (`EEXIST`).
     pub fn waiter_try_void(
         &self,
         waiter: &WaiterGuard,
@@ -1154,11 +1112,6 @@ impl SpoolDir {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Worker & operator CLI operations (zero SQLite / Protocol / MinePOA keys)
-    // -------------------------------------------------------------------------
-
-    /// Body-free listing from `index/` only — never opens `requests/<id>.json`.
     pub fn list(&self) -> SpoolResult<ListReport> {
         let now_ms = now_unix_ms();
         let ids = self.list_live_request_ids()?;
@@ -1212,8 +1165,6 @@ impl SpoolDir {
         })
     }
 
-    /// Single non-looping poll check. Returns `(SpoolExit::Ok, Wake|WakeStuck)` when
-    /// work is claimable (or stuck with `wake_on_stuck`), else `(SpoolExit::Idle, Silent)`.
     pub fn poll(&self, wake_on_stuck: bool) -> SpoolResult<(SpoolExit, PollReport)> {
         let now_ms = now_unix_ms();
         let ids = self.list_live_request_ids()?;
@@ -1314,9 +1265,6 @@ impl SpoolDir {
         ))
     }
 
-    /// Atomically claim a request, staging and `fsync`ing the private `0600`
-    /// `--claim-file` BEFORE publishing `claims/<id>` so a crash/`ENOSPC` can never
-    /// strand a committed claim without its proof file.
     pub fn claim(
         &self,
         selector: ClaimSelector,
@@ -1349,7 +1297,6 @@ impl SpoolDir {
                 id
             }
             ClaimSelector::Next { task } => {
-                // Enforce max slots across active claims first.
                 let ids = self.list_live_request_ids()?;
                 let mut active_claimed = 0usize;
                 let mut candidates: Vec<IndexEntry> = Vec::new();
@@ -1405,7 +1352,6 @@ impl SpoolDir {
             }
         };
 
-        // Check tombstone / existing arbiter first for exact exit code semantics.
         if self.entry_exists(&self.tombstones, &target_id)? {
             return Err(SpoolError::new(
                 SpoolExit::Void,
@@ -1415,9 +1361,6 @@ impl SpoolDir {
         }
         match self.read_arbiter(&target_id)? {
             ArbiterState::Claim(info) => {
-                // Idempotent claim retry: if the caller already holds `--claim-file`
-                // proving `info.claim_hash` (for example after a crash between publishing
-                // `claims/<id>` and syncing/printing stdout), succeed cleanly.
                 if let Ok(existing) = read_private_claim_file(&claim_path) {
                     let existing_hash = sha256_hex(existing.trim().as_bytes());
                     if ct_eq(existing_hash.as_bytes(), info.claim_hash.as_bytes())
@@ -1468,7 +1411,6 @@ impl SpoolDir {
             )
         })?;
 
-        // Probe waiter liveness BEFORE claiming; dead waiter -> Void{CallerGone} + exit 13.
         if !self.is_waiter_alive(&target_id)? {
             let _ = self.void_dead_waiter_locked(&target_id, &idx, now_ms);
             return Err(SpoolError::new(
@@ -1478,7 +1420,6 @@ impl SpoolDir {
             ));
         }
 
-        // Enforce BOTH stored claim cutoff AND profile min_claim_seconds under .lock.
         let remaining_ms = idx.expires_unix_ms.saturating_sub(now_ms);
         if now_ms >= idx.claim_deadline_unix_ms || remaining_ms < min_claim_ms {
             return Err(SpoolError::new(
@@ -1488,7 +1429,6 @@ impl SpoolDir {
             ));
         }
 
-        // Verify live request payload digest BEFORE committing claim (never trap a worker on a corrupt request).
         let req_bytes = read_bounded_in_dir(
             &self.requests,
             &format!("{target_id}.json"),
@@ -1508,9 +1448,6 @@ impl SpoolDir {
             ));
         }
 
-        // Never overwrite an existing non-claim file or a `--claim-file` proving another active claim.
-        // Only a brand-new path (published create-only via `rename_noreplace_in_dir`) or a verified
-        // stale 64-hex `0600` prior claim file (checked by inode identity before replace) may be used.
         let replace_stale_identity = match fs::symlink_metadata(&claim_path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -1563,8 +1500,6 @@ impl SpoolDir {
             }
         };
 
-        // Generate 32-byte random secret and durably write + fsync `--claim-file` BEFORE
-        // publishing `claims/<id>` so a crash or ENOSPC never strands an un-provable claim.
         let mut raw_secret = Zeroizing::new([0u8; 32]);
         crate::os::account::fill_entropy(&mut *raw_secret)
             .map_err(|e| SpoolError::internal("entropy_failed", format!("entropy failed: {e}")))?;
@@ -1617,7 +1552,6 @@ impl SpoolDir {
                 ));
             }
             Err(PublishError::DirSyncFailed(e)) => {
-                // Keep claim file intact since claims/<id> is already visible!
                 return Err(SpoolError::internal(
                     "spool_sync_failed",
                     format!("claim dir fsync failed: {e}"),
@@ -1635,7 +1569,6 @@ impl SpoolDir {
         })
     }
 
-    /// Discloses `requests/<id>.json` ONLY after validating `--claim-file` against `claims/<id>`.
     pub fn show(&self, id: &str, claim_file: &Path) -> SpoolResult<Vec<u8>> {
         validate_uuid_v4(id)?;
         let claim = self.verify_claim_ownership(id, claim_file)?;
@@ -1659,8 +1592,6 @@ impl SpoolDir {
         Ok(req_bytes)
     }
 
-    /// Fast pre-step liveness check: exits 0 iff unvoided, untombstoned, unexpired,
-    /// and `waiters/<id>.lock` is still held.
     pub fn needed(&self, id: &str) -> SpoolResult<()> {
         validate_uuid_v4(id)?;
         if self.entry_exists(&self.tombstones, id)? {
@@ -1701,7 +1632,6 @@ impl SpoolDir {
         Ok(())
     }
 
-    /// Validate UUID + `--claim-file` ownership before reading caller-supplied response data.
     pub fn verify_claim(&self, id: &str, claim_file: &Path) -> SpoolResult<()> {
         validate_uuid_v4(id)?;
         let _ = self.verify_claim_ownership(id, claim_file)?;
@@ -1815,7 +1745,6 @@ impl SpoolDir {
 
         let lock = self.lock_meta()?;
 
-        // Check tombstones/<id> FIRST for true post-terminalization idempotency.
         if let Some(tomb_bytes) = self.read_optional_in_dir(&self.tombstones, id, 64 * 1024)? {
             cleanup_tmp(&self.tmp, &staged);
             let tomb: TombstoneRecord = decode_unique_json(&tomb_bytes).map_err(|e| {
@@ -1836,7 +1765,6 @@ impl SpoolDir {
             };
         }
 
-        // Check existing responses/<id>.json for idempotent replay before publish.
         let json_name = format!("{id}.json");
         if let Some(existing_bytes) =
             self.read_optional_in_dir(&self.responses, &json_name, MAX_RESPONSE_FILE_BYTES)?
@@ -1846,11 +1774,9 @@ impl SpoolDir {
                 SpoolError::internal("spool_response_corrupt", format!("corrupt response: {e}"))
             })?;
             return if existing.response_sha256 == response_sha256 {
-                // Ensure the existing response directory entry is durable before acknowledging replay.
                 self.responses.sync_all().map_err(|e| {
                     SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
                 })?;
-                // If waiter died before terminalizing, complete Late terminalization now.
                 if !self.is_waiter_alive(id)? {
                     let idx = self.read_index_entry(id).ok();
                     let _ = self.terminalize_locked(
@@ -1911,8 +1837,6 @@ impl SpoolDir {
             }
         }
 
-        // Waiter liveness check: if waiter is dead (or already past deadline), respond owns Late
-        // terminalization immediately so capacity never leaks!
         let idx = self.read_index_entry(id).ok();
         let waiter_alive = self.is_waiter_alive(id)?;
         let expired = idx.as_ref().is_some_and(|i| now_ms >= i.expires_unix_ms);
@@ -1933,7 +1857,6 @@ impl SpoolDir {
         Ok(record)
     }
 
-    /// Operator abandonment of a stuck or corrupt claim. Requires explicit `confirm == true`.
     pub fn abandon(&self, id: &str, confirm: bool) -> SpoolResult<TombstoneRecord> {
         validate_uuid_v4(id)?;
         if !confirm {
@@ -1978,13 +1901,6 @@ impl SpoolDir {
         self.sweep_locked(&lock, now_unix_ms())
     }
 
-    /// Reverse-order GC under `.lock`:
-    /// 1. Removes stray `.tmp/*` older than `tmp_min_age_seconds` (1h in prod).
-    /// 2. Retains tombstones while `age < retention_days OR rank <= max_retained`.
-    /// 3. Never prunes any ID that still has a live `requests/<id>.json`.
-    /// 4. Deletes per pruned ID in strict order: `responses/<id>.json` -> `claims/<id>`
-    ///    -> `waiters/<id>.lock` -> `fsync(responses/, claims/, waiters/)` -> `tombstones/<id>`
-    ///    -> `fsync(tombstones/)`.
     pub fn gc(
         &self,
         retention_days: u64,
@@ -1995,7 +1911,6 @@ impl SpoolDir {
         let now_ms = now_unix_ms();
         let mut report = GcReport::default();
 
-        // 1. Clean stray .tmp/* older than age threshold.
         let tmp_dir_path = self.path.join(".tmp");
         let tmp_cutoff = std::time::SystemTime::now()
             .checked_sub(std::time::Duration::from_secs(tmp_min_age_seconds));
@@ -2013,7 +1928,6 @@ impl SpoolDir {
             let _ = self.tmp.sync_all();
         }
 
-        // 2. Collect all tombstones sorted newest-first.
         let mut entries: Vec<(u64, String)> = Vec::new();
         for name in list_dir_names(&self.path.join("tombstones"))? {
             if !is_strict_uuid_v4(&name) {
@@ -2037,7 +1951,6 @@ impl SpoolDir {
                 report.retained_tombstones += 1;
                 continue;
             }
-            // Never prune an ID whose request file is still live or waiter is alive.
             if self.entry_exists(&self.requests, &format!("{id}.json"))?
                 || self.is_waiter_alive(id)?
             {
@@ -2048,7 +1961,6 @@ impl SpoolDir {
         }
 
         if !to_prune.is_empty() {
-            // Phase 1: unlink responses, claims, waiters FIRST.
             for id in &to_prune {
                 let _ = crate::os::files::unlink_in_dir(
                     &self.responses,
@@ -2062,7 +1974,6 @@ impl SpoolDir {
                     false,
                 );
             }
-            // Phase 2: fsync prior deletion directories BEFORE deleting tombstones!
             self.responses.sync_all().map_err(|e| {
                 SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
             })?;
@@ -2073,7 +1984,6 @@ impl SpoolDir {
                 SpoolError::internal("spool_sync_failed", format!("fsync waiters: {e}"))
             })?;
 
-            // Phase 3: unlink tombstones LAST + fsync(tombstones/).
             for id in &to_prune {
                 if crate::os::files::unlink_in_dir(&self.tombstones, OsStr::new(id), false).is_ok()
                 {
@@ -2088,7 +1998,6 @@ impl SpoolDir {
         Ok(report)
     }
 
-    /// Passive read-only health inspection (never mutates spool state).
     pub fn health(&self) -> SpoolResult<HealthReport> {
         let now_ms = now_unix_ms();
         let ids = self.list_live_request_ids()?;
@@ -2158,9 +2067,6 @@ impl SpoolDir {
         })
     }
 
-    /// Strictly read-only drain probe (never sweeps, repairs, creates, or abandons files).
-    /// Counts live requests without double-counting claims, flags corrupt arbiters, and
-    /// checks whether any `slots/<i>` preflight reservation lock is currently held.
     pub fn drain_probe(&self) -> SpoolResult<SpoolDrainProbe> {
         let ids = self.list_live_request_ids()?;
         let mut corrupt_entries = 0usize;
@@ -2190,10 +2096,6 @@ impl SpoolDir {
             corrupt_entries,
         })
     }
-
-    // -------------------------------------------------------------------------
-    // Internal helpers
-    // -------------------------------------------------------------------------
 
     fn void_dead_waiter_locked(&self, id: &str, idx: &IndexEntry, now_ms: u64) -> SpoolResult<()> {
         let void_rec = ArbiterRecord::Void {
@@ -2229,9 +2131,6 @@ impl SpoolDir {
         }
     }
 
-    /// Single ordered terminalization under `.lock`:
-    /// 1. Publish `tombstones/<id>` + `fsync(tombstones/)`
-    /// 2. Unlink `requests/<id>.json` & `index/<id>.json` + `fsync(requests/, index/)`
     fn terminalize_locked(
         &self,
         id: &str,

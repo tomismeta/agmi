@@ -208,8 +208,6 @@ async fn once_inventory_continuation_survives_runtime_and_journal_reopen() {
     config.capabilities.judge.mode = Mode::ReadOnly;
     config.capabilities.mine.mode = Mode::Off;
     let (_temp, mut runtime, _stop) = fixture_with(config);
-    // Cross the former protocol offset ceiling using real page progress,
-    // then require the reopened runtime to fetch the persisted tail.
     runtime.ctx.store.set_judge_inventory_offset(9_700).unwrap();
     let config = runtime.ctx.config.clone();
     let path = runtime.ctx.config_path.clone();
@@ -307,8 +305,6 @@ async fn observation_age_uses_original_completion_and_not_transport_timeout() {
     );
     assert_eq!(observation.admit_before_unix, flight.completed_at + 40);
     runtime.discovered(LaneId::Answer).unwrap();
-    // With observation_max_age_seconds=40, ordinary cadence is [20, 30] (+1s rounding -> <= 31s)
-    // while keeping >= 9s nominal freshness headroom below 40s.
     let scheduled = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     assert!(scheduled >= now() + 20 && scheduled <= now() + 31);
     let mut expired = observation;
@@ -322,8 +318,6 @@ async fn observation_age_uses_original_completion_and_not_transport_timeout() {
 
 #[tokio::test]
 async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_rebasing_targeted() {
-    // Verify distinct accounts actually spread across [60, 90] at defaults (120/120/30)
-    // instead of collapsing to 60s.
     let (_spread_temp, mut spread_runtime, _spread_stop) = fixture_with(Config::default());
     spread_runtime.ctx.config.network.chain = "minepoa-mainnet".into();
     spread_runtime
@@ -345,9 +339,6 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
         "accounts must spread deterministically across [60, 90], saw {observed_delays:?}"
     );
 
-    // Verify slow ordinary application re-anchors past an overdue launch base deadline,
-    // while healthy on-time application keeps the launch-anchored deadline and offline
-    // projection/wake/OncePlan agree on the exact durable deadline.
     let mut config = Config::default();
     config.capabilities.answer.schedule.jitter_seconds = 0;
     let (_temp, mut runtime, _stop) = fixture_with(config);
@@ -358,7 +349,6 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
     let launch_base = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     assert_eq!(launch_base, t0 + 61);
 
-    // On-time application keeps launch-anchored base.
     runtime
         .record_ordinary_discovery_applied_with_phase(LaneId::Answer, t0 + 5, "answer:poll")
         .unwrap();
@@ -367,7 +357,6 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
         launch_base
     );
 
-    // Simulate a launch 70s in the past whose completion applies at now() (overrun).
     let applied_at = now();
     runtime
         .persist_ordinary_discovery_base(LaneId::Answer, applied_at - 70, "answer:poll")
@@ -382,7 +371,6 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
     let reanchored = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
     assert_eq!(reanchored, applied_at + 61);
 
-    // Offline projection and discovery_next_at agree on the durable deadline after reset_read.
     let key = HostContext::discovery_key(LaneId::Answer);
     runtime.ctx.store.reset_read(&key).unwrap();
     let backoff = runtime.ctx.store.read_backoff(&key).unwrap();
@@ -397,7 +385,6 @@ async fn ordinary_spread_differs_across_accounts_and_overrun_reanchors_without_r
         durable
     );
 
-    // Reloading an unrelated lane (Judge) preserves Answer's in-flight overrun anchor.
     let before_reload = now();
     runtime
         .persist_ordinary_discovery_base(LaneId::Answer, before_reload - 70, "answer:poll")
@@ -452,7 +439,6 @@ async fn ordinary_challenge_coalesces_answer_and_mine_into_one_get_and_respects_
     config.capabilities.judge.mode = Mode::Off;
     let (_temp, mut runtime, _stop) = fixture_with(config);
 
-    // fixture_with zeroes jitter; restore the matched 120/120/30 + 30s HTTP deadline contract.
     let mut tuned = runtime.ctx.config.clone();
     tuned.capabilities.answer.timeouts.read_http_seconds = 30;
     tuned.capabilities.mine.timeouts.read_http_seconds = 30;
@@ -549,8 +535,6 @@ async fn ordinary_challenge_coalesces_answer_and_mine_into_one_get_and_respects_
     assert_eq!(answer_next, mine_next);
     assert!(answer_next > now());
 
-    // W2-09: Ordinary Mine assessment must omit Answer-only fields (`observed_opportunities`,
-    // `locally_eligible`, `exclusion_reason`) to preserve N-1 & targeted JSON parity.
     let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
     let mine_assessment = status["lane_participation"]["mine"]["assessment"]
         .as_object()
@@ -566,7 +550,6 @@ async fn ordinary_challenge_coalesces_answer_and_mine_into_one_get_and_respects_
         );
     }
 
-    // Asymmetric read_http_seconds must NOT coalesce into one physical GET.
     let mut asymmetric = runtime.ctx.config.clone();
     asymmetric.capabilities.answer.timeouts.read_http_seconds = 30;
     asymmetric.capabilities.mine.timeouts.read_http_seconds = 120;
@@ -600,7 +583,6 @@ async fn ordinary_challenge_coalesces_answer_and_mine_into_one_get_and_respects_
     assert_eq!(hits.load(Ordering::SeqCst) - before, 2);
     runtime.collect().await.unwrap();
 
-    // Hot-reload disabling coalescing fires two immediate separate GETs without restart.
     let mut disabled = runtime.ctx.config.clone();
     disabled.capabilities.mine.timeouts.read_http_seconds = 30;
     disabled
@@ -693,7 +675,6 @@ async fn coalesced_challenge_non_last_cancel_preserves_sibling_and_last_cancel_d
     .await
     .expect("header restriction was not recorded");
 
-    // Cancel Answer while Mine remains subscribed: only Answer's logical reservation closes.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     {
         let mut answer_services = AnswerServices::new(&mut runtime.ctx);
@@ -725,7 +706,6 @@ async fn coalesced_challenge_non_last_cancel_preserves_sibling_and_last_cancel_d
     );
     assert!(!runtime.ctx.physical_challenges[0].restrictions_settled);
 
-    // Cancelling the last subscriber aborts the flight and persists Retry-After durably.
     let mine_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     {
         let mut mine_services = MineServices::new(&mut runtime.ctx);
@@ -754,7 +734,6 @@ async fn coalesced_challenge_non_last_cancel_preserves_sibling_and_last_cancel_d
         )
         .unwrap();
     assert!(!mine_in_flight);
-    // W2-05: Intentional last-subscriber cancellation must NOT charge transport failure backoff.
     assert_eq!(mine_failures, 0);
     assert_eq!(mine_local_next, 0);
     assert!(mine_cat.is_none());
@@ -849,7 +828,6 @@ async fn challenge_401_supersedes_racing_identity_and_credential_rotation_clears
     assert!(!runtime.permit_current().unwrap());
     assert!(!runtime.lanes.answer.has_read());
 
-    // Whitespace-only credential churn preserves parsed credential identity and denial.
     let credential_file = runtime.ctx.config.network.credential_file.clone();
     let original = std::fs::read_to_string(&credential_file).unwrap();
     std::fs::write(&credential_file, format!("{original}\n")).unwrap();
@@ -859,7 +837,6 @@ async fn challenge_401_supersedes_racing_identity_and_credential_rotation_clears
     assert!(runtime.ctx.challenge_auth_denied);
     assert!(runtime.ctx.permit.is_none());
 
-    // Replacing the actual key bytes clears denial while still requiring /identity verification.
     std::fs::write(&credential_file, "pk_test_rotated_key").unwrap();
     runtime.reload().unwrap();
     assert_ne!(runtime.ctx.authority_epoch, epoch);
@@ -955,9 +932,6 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
         }
     });
 
-    // First coalesced ordinary discovery: Answer is positively idle (answered=true and no
-    // non-terminal ops), but Mine has no completed operation for epoch 12 yet. The earlier
-    // safe-deadline rule keeps BOTH lanes at the unextended launch-anchored base deadline.
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
     let launch = now();
@@ -977,7 +951,6 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
         launch + 61
     );
 
-    // Seed one completed Mine operation for epoch 12 so latest-Mine completion is positive.
     let revision = runtime.ctx.config.lane_revision(LaneId::Mine).unwrap();
     let control = runtime.ctx.store.control().unwrap();
     let mine_op = runtime
@@ -1002,8 +975,6 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
         .unwrap();
     }
 
-    // Second coalesced ordinary discovery: both Answer and Mine are positively idle, so both
-    // receive the +15s extension over their unextended base deadline.
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
     let launch = now();
@@ -1023,9 +994,6 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
     let base = answer_extended - 15;
     assert!(base >= launch + 60 && base <= launch + 62, "{base}");
 
-    // Hot-reload Answer idle extension to 0: Answer's persisted deadline is withdrawn
-    // immediately to its recorded unextended base (never rebased from now), while Mine
-    // retains its relaxed deadline because its schedule did not change.
     let mut tuned = runtime.ctx.config.clone();
     tuned.capabilities.answer.schedule.idle_extension_seconds = Some(0);
     std::fs::write(&runtime.ctx.config_path, toml::to_string(&tuned).unwrap()).unwrap();
@@ -1046,8 +1014,6 @@ async fn idle_extension_requires_positive_completion_and_hot_reload_zero_withdra
         mine_extended
     );
 
-    // W3-04: Hot-reloading Mine `each_epoch` (true -> false) must withdraw Mine's
-    // existing idle extension back to its unextended base without touching Answer.
     let mut mine_toggled = runtime.ctx.config.clone();
     mine_toggled.capabilities.mine.schedule.each_epoch = false;
     std::fs::write(
@@ -1069,8 +1035,6 @@ async fn idle_extension_bounds_for_invalidated_sibling_failed_discovery_and_mine
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // If Mine's control revision changes while a phase-locked shared flight is in flight,
-    // Mine's settled stale claim must force shared arbitration to 0 so Answer does NOT extend.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = Config::default();
     config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1102,7 +1066,6 @@ async fn idle_extension_bounds_for_invalidated_sibling_failed_discovery_and_mine
     runtime.plan().unwrap();
     wait_challenge_flight_tasks(&runtime).await;
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
-    // Invalidate Mine's lane control revision before collection.
     {
         let db =
             rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -1119,7 +1082,6 @@ async fn idle_extension_bounds_for_invalidated_sibling_failed_discovery_and_mine
         "invalidated shared Mine sibling must keep Answer at unextended base, got {ans_next}"
     );
 
-    // Failed discovery read withdraws any active idle extension on Answer.
     runtime
         .ctx
         .store
@@ -1133,7 +1095,6 @@ async fn idle_extension_bounds_for_invalidated_sibling_failed_discovery_and_mine
         "failed discovery read must withdraw persisted idle extension back to base"
     );
 
-    // Interval Mine extension must never exceed participation_next_at - actual_base_deadline.
     runtime.ctx.config.capabilities.mine.schedule.each_epoch = false;
     let t_now = now();
     runtime.ctx.ordinary_base_deadline[crate::runtime::registry::lane_index(LaneId::Mine)] =
@@ -1220,7 +1181,6 @@ async fn judge_idle_extension_grants_only_on_atomic_empty_offset_zero_and_reject
         config
     };
 
-    // Subcase A: non-empty offset-0 page must NOT grant an idle extension.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = judge_config(format!("http://{}", listener.local_addr().unwrap()));
@@ -1265,7 +1225,6 @@ async fn judge_idle_extension_grants_only_on_atomic_empty_offset_zero_and_reject
         runtime.shutdown().await.unwrap();
     }
 
-    // Subcase B: atomic raw-empty offset-0 inventory DOES extend by +15s.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = judge_config(format!("http://{}", listener.local_addr().unwrap()));
@@ -1299,7 +1258,6 @@ async fn judge_idle_extension_grants_only_on_atomic_empty_offset_zero_and_reject
         runtime.shutdown().await.unwrap();
     }
 
-    // Subcase C: resumed cursor > 0 with empty page must NOT grant an extension.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = judge_config(format!("http://{}", listener.local_addr().unwrap()));
@@ -1385,7 +1343,6 @@ async fn targeted_read_withdraws_active_idle_extension_without_granting_one() {
         }
     });
 
-    // Ordinary answered=true poll grants the +15s idle extension.
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     let launch = now();
     runtime.plan().unwrap();
@@ -1399,7 +1356,6 @@ async fn targeted_read_withdraws_active_idle_extension_without_granting_one() {
     );
     let base = extended - 15;
 
-    // A prepared draft triggers a real targeted /challenge read for epoch 13.
     let epoch13 = parse_challenge(&challenge_response(13, false)).unwrap();
     let input =
         serde_json::to_value(runtime.challenge_input(LaneId::Answer, &epoch13).unwrap()).unwrap();
@@ -1485,8 +1441,6 @@ async fn cancel_ordinary_challenge_ingest_failure_keeps_fence_poisoned_and_retai
     .await
     .expect("header restriction recorded");
 
-    // Inject a SQLite write failure on restriction ingestion so collect_physical_challenge_flights
-    // takes the evidence, fails ingestion, and poisons the fence during last-subscriber cancel.
     let db =
         rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute_batch(
@@ -1509,7 +1463,6 @@ async fn cancel_ordinary_challenge_ingest_failure_keeps_fence_poisoned_and_retai
         cancel_err.is_err(),
         "cancel must surface restriction ingest failure"
     );
-    // Fallback empty drain after failed ingestion must NOT acknowledge the fence or drop the flight.
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
     assert!(!runtime.ctx.physical_challenges[0].restrictions_settled);
     assert!(
@@ -1549,7 +1502,6 @@ async fn cancel_ordinary_challenge_assembled_429_ingest_failure_retains_flight_a
     runtime.plan().unwrap();
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
 
-    // Deliver a complete assembled HTTP 429 response so the task finishes before cancel runs.
     let (stream, _request) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
         .await
         .expect("challenge request");
@@ -1625,14 +1577,12 @@ async fn drain_and_settle_unstopped_producer_never_acknowledges_fence_or_discard
         .await
         .expect("challenge request");
 
-    // First drain while producer is still running and has not sent headers: no ack, no poison.
     runtime
         .ctx
         .drain_and_settle_header_restrictions(&slot, false)
         .unwrap();
     assert!(!slot.ingest_failed());
 
-    // Producer now emits 429 Retry-After headers and stalls mid-body.
     let before = now();
     stream
         .write_all(
@@ -1649,7 +1599,6 @@ async fn drain_and_settle_unstopped_producer_never_acknowledges_fence_or_discard
         "recorded restriction must fence secondary attempts"
     );
 
-    // Draining while producer is still unstopped persists the floor AND keeps the fence fail-closed.
     runtime
         .ctx
         .drain_and_settle_header_restrictions(&slot, false)
@@ -1681,14 +1630,11 @@ async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift
     config.capabilities.answer.mode = Mode::ReadOnly;
     config.capabilities.mine.mode = Mode::ReadOnly;
     config.capabilities.judge.mode = Mode::Off;
-    // Match Answer and Mine schedules/timeouts so `answer_mine_phase_locked() == true`.
     config.capabilities.answer.timeouts.read_http_seconds = 90;
     config.capabilities.mine.timeouts.read_http_seconds = 90;
     let (_temp, mut runtime, _stop) = fixture_with(config);
     assert!(runtime.ctx.answer_mine_phase_locked());
 
-    // Simulate post-outage phase drift: Mine already succeeded cleanly (`last_success_at` set)
-    // and is scheduled 25s ahead; Answer was independently backed off and now becomes due first.
     let mine_key = HostContext::discovery_key(LaneId::Mine);
     runtime
         .ctx
@@ -1704,7 +1650,6 @@ async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift
         .unwrap();
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
 
-    // Answer launches its solo ordinary `/challenge` read and receives HTTP 200.
     runtime.plan().unwrap();
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
     assert_eq!(
@@ -1724,7 +1669,6 @@ async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Answer must snap its ordinary deadline down to Mine's exact upcoming tick (not +60..90s away).
     let answer_next = runtime
         .ctx
         .store
@@ -1750,7 +1694,6 @@ async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift
     assert_eq!(answer_next, mine_next);
     assert_eq!(answer_next, mine_target);
 
-    // Negative check: when sibling is in failure backoff, convergence never snaps to sibling's clock.
     runtime.ctx.store.fail_read(&mine_key, 15, 60, 0).unwrap();
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.plan().unwrap();
@@ -1808,8 +1751,6 @@ async fn wave4_ordinary_failure_overlay_keeps_targeted_at_configured_and_ordinar
     let (_temp, mut runtime, _stop) = fixture_with(config);
     let key = HostContext::discovery_key(LaneId::Answer);
 
-    // Trigger one discovery failure: shared local_next_at uses configured 30s (+31s),
-    // while ordinary overlay raises base to min(120, 120/2) = 60s (+61s).
     runtime.ctx.store.fail_read(&key, 30, 120, 0).unwrap();
     let db =
         rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -1844,7 +1785,6 @@ async fn wave4_ordinary_failure_overlay_keeps_targeted_at_configured_and_ordinar
     let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
     assert_eq!(status["work"]["answer"]["next_at"], ordinary_next);
 
-    // Missing/negative/future last_failure_at never manufactures an anchor.
     for bad_anchor in [None, Some(-5), Some(now() + 300)] {
         db.execute(
             "UPDATE read_state SET last_failure_at=?1 WHERE owner='answer' AND purpose='discovery'",
@@ -1893,7 +1833,6 @@ async fn wave4_shared_retry_phase_converges_dual_ordinary_failure_and_excludes_a
     let (_temp, mut runtime, _stop) = fixture_with(config);
     assert!(runtime.ctx.answer_mine_phase_locked());
 
-    // Symmetric dual ordinary failure gets `shared_retry_phase = true` and identical deadlines.
     runtime.plan().unwrap();
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
     assert_eq!(
@@ -1949,8 +1888,6 @@ async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_
     config.capabilities.mine.schedule.poll_seconds = 120;
     let (_temp, mut runtime, _stop) = fixture_with(config);
 
-    // Push Answer's ordinary schedule far into the future so Answer is ONLY eligible via
-    // a targeted Prepared preflight refresh, while Mine is due for ordinary discovery now.
     let ans_future = now() + 500;
     runtime
         .ctx
@@ -1959,7 +1896,6 @@ async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_
         .unwrap();
     runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
 
-    // Seed a prepared Answer operation requiring a fresh `/challenge` preflight.
     let rev = runtime.ctx.config.lane_revision(LaneId::Answer).unwrap();
     let control = runtime.ctx.store.control().unwrap();
     let payload = json!({
@@ -1980,7 +1916,6 @@ async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_
         )
         .unwrap();
 
-    // Plan once: Answer stages Targeted(Prepared) and Mine stages Ordinary -> ONE physical GET!
     runtime.plan().unwrap();
     assert_eq!(
         runtime.ctx.physical_challenges.len(),
@@ -2017,8 +1952,6 @@ async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Answer's targeted claim MUST NOT advance or overwrite Answer's ordinary schedule,
-    // while Mine's ordinary claim DID advance Mine's ordinary schedule.
     assert_eq!(
         runtime.ctx.store.next_at(LaneId::Answer).unwrap(),
         ans_future,
@@ -2029,7 +1962,6 @@ async fn wave4_mixed_targeted_and_ordinary_challenge_join_into_one_physical_get_
         "ordinary Mine subscriber must advance Mine's ordinary schedule"
     );
 
-    // Verify RequestActivity counters: 1 physical dispatch, 1 joined, both logical kinds accounted.
     let snap = runtime
         .ctx
         .request_activity_snapshot()
@@ -2076,7 +2008,6 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
     db.execute("UPDATE control SET paused=0", []).unwrap();
     db.execute("UPDATE lane_control SET paused=0", []).unwrap();
 
-    // Serve paired ordinary /challenge response with epoch=223, answered=true.
     let body = json!({
         "epoch": 223,
         "answered": true,
@@ -2094,7 +2025,6 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
     .fingerprint;
     let wk_223 = format!("223:{fp_223}");
     let mine_tx = format!("{:064x}", 801);
-    // Seed completed Mine op for epoch 223 with exact matching work_key and txid so paired Answer+Mine are both settled/quiet.
     let t0 = now();
     let ctrl_gen = runtime.ctx.store.control().unwrap().generation;
     db.execute(
@@ -2127,7 +2057,6 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
     }
     server.await.unwrap();
 
-    // Paired scheduled-idle grant must be installed for BOTH Answer and Mine with wake_at > ordinary_at.
     let ans_idx = crate::runtime::registry::lane_index(LaneId::Answer);
     let min_idx = crate::runtime::registry::lane_index(LaneId::Mine);
     let ans_grant = runtime.ctx.scheduled_idle[ans_idx]
@@ -2139,14 +2068,11 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
     assert!(ans_grant.paired && min_grant.paired);
     assert_eq!(ans_grant.wake_at, min_grant.wake_at);
     assert!(ans_grant.wake_at > ans_grant.ordinary_at);
-    // Initial startup baseline challenge acceptance must NOT fire a Judge causal wake.
     assert!(
         runtime.ctx.pending_wakes.is_empty(),
         "initial startup challenge baseline must not fire a causal wake"
     );
 
-    // Signal 2 (Causal Wake): validated selected assignment with answer_epoch > 223 enqueues
-    // a Challenge wake, revokes Answer+Mine scheduled_idle, and shortens ordinary schedule.next_at.
     let judge_stamp = crate::store::AdmissionStampSnapshot {
         account_generation: ctrl_gen,
         lane_control_revision: runtime
@@ -2183,7 +2109,6 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
         runtime.ctx.store.next_at(LaneId::Answer).unwrap() <= now() + 1,
         "causal wake must pull ordinary schedule earlier without hard floors"
     );
-    // Rate limit: a second assignment wake within 30s must NOT trigger another extra launch.
     runtime
         .ctx
         .store
@@ -2211,14 +2136,6 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
 
 #[tokio::test]
 async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
-    // Regression test for Epoch 223 live anomaly:
-    // After an Answer is confirmed for epoch 223 and /challenge initially returns `answered: true`
-    // (installing a paired scheduled-idle grant), a subsequent poll on the SAME epoch returning
-    // `answered: false` MUST:
-    //  1. Never replay or create a duplicate Answer operation,
-    //  2. Revoke the scheduled-idle grant (and paired sibling Mine) with no new idle grant,
-    //  3. Preserve all existing floors and operation history untouched,
-    //  4. Record truthful freshness (`answered = false`, updated `observed_at`) in `lane_observations`.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = Config::default();
     cfg.network.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -2264,7 +2181,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
     let wk_223 = format!("223:{fp_223}");
     let ans_tx = format!("{:064x}", 901);
     let mine_tx = format!("{:064x}", 902);
-    // Seed exact confirmed Answer AND confirmed Mine for epoch 223 plus a server floor on a separate read row.
     db.execute(
         "INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
          VALUES (901, 'answer', ?3, ?4, 'confirmed', '{}', ?1, ?1, ?2, 1),
@@ -2272,7 +2188,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
         rusqlite::params![t0 - 20, ctrl_gen, wk_223, ans_tx, mine_tx],
     )
     .unwrap();
-    // Arbitrary/mismatched confirmed fingerprint MUST be rejected by Section 8.2 clear check!
     assert!(
         !runtime
             .ctx
@@ -2292,19 +2207,16 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
     )
     .unwrap();
     let server = tokio::spawn(async move {
-        // Flight 1: paired ordinary discovery -> answered: true
         let (s1, _r1) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
             .await
             .unwrap();
         reply(s1, 200, None, body_true).await;
-        // Flight 2: paired ordinary discovery on same epoch -> answered: false
         let (s2, _r2) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
             .await
             .unwrap();
         reply(s2, 200, None, body_false).await;
     });
 
-    // Flight 1: installs paired scheduled-idle grant.
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
     runtime.ctx.stage_ordinary_challenge(LaneId::Answer);
@@ -2328,7 +2240,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
         .unwrap();
     assert!(obs1_answered);
 
-    // Flight 2: paired scheduled-idle grant reaches its wake time and same epoch 223 flips `answered: true -> false`.
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
     if let Some(g) = runtime.ctx.scheduled_idle[ans_idx].as_mut() {
@@ -2347,7 +2258,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
     }
     server.await.unwrap();
 
-    // 1. Both Answer and paired Mine scheduled-idle grants must be revoked with NO new idle grant.
     assert!(
         runtime.ctx.scheduled_idle[ans_idx].is_none(),
         "same-epoch answered=false must revoke Answer scheduled_idle and issue no new grant"
@@ -2357,7 +2267,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
         "same-epoch answered=false must revoke paired Mine scheduled_idle"
     );
 
-    // 2. Plan pass must NOT replay or create a duplicate Answer operation.
     runtime.plan().unwrap();
     let answer_ops: i64 = db
         .query_row(
@@ -2371,7 +2280,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
         "must NOT replay or duplicate already-confirmed epoch 223 answer"
     );
 
-    // 3. Existing floors and confirmed operation history must be preserved intact.
     let (snb, rcf): (i64, i64) = db
         .query_row(
             "SELECT server_not_before, retained_conservative_floor FROM read_state
@@ -2383,7 +2291,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
     assert_eq!(snb, t0 + 500);
     assert_eq!(rcf, t0 + 400);
 
-    // 4. Truthful freshness recorded (`answered = false`, strictly newer `request_sequence`).
     let (obs2_answered, obs2_seq): (bool, u64) = db
         .query_row(
             "SELECT answered, request_sequence FROM lane_observations WHERE lane='answer'",
@@ -2400,9 +2307,6 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
         "freshness request_sequence must advance on accepted flight 2"
     );
 
-    // 5. Targeted-path Epoch-223 check: if a paired scheduled-idle grant is active and a
-    // targeted challenge read withdraws idle on `answered=false`, BOTH Answer and paired Mine
-    // grants must be revoked cleanly without disturbing existing floors or history.
     runtime.ctx.scheduled_idle[ans_idx] = Some(crate::runtime::host::ScheduledIdleGrant {
         wake_at: now() + 180,
         ordinary_at: now() + 60,
@@ -2459,13 +2363,12 @@ async fn wave6_epoch_223_same_epoch_answered_true_to_false_regression() {
 async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // R1-05: sticky clock drift across intermediate sample_clock() calls.
     let mut planner = crate::runtime::read_planner::ReadPlanner::new();
     let s0 = planner.sample_clock_raw(1_000, 1_700_000_000_000);
     assert!(!s0.drift_detected && !planner.take_clock_drift());
-    let s1 = planner.sample_clock_raw(2_000, 1_700_010_000_000); // +10s jump (>2s)
+    let s1 = planner.sample_clock_raw(2_000, 1_700_010_000_000);
     assert!(s1.drift_detected);
-    let s2 = planner.sample_clock_raw(3_000, 1_700_010_001_000); // clean follow-up sample
+    let s2 = planner.sample_clock_raw(3_000, 1_700_010_001_000);
     assert!(!s2.drift_detected);
     assert!(
         planner.take_clock_drift(),
@@ -2473,7 +2376,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     );
     assert!(!planner.take_clock_drift());
 
-    // R1-01, R1-08, R1-09, R1-12 on a live production Runtime.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listener_addr = listener.local_addr().unwrap();
     let job_hits = Arc::new(AtomicUsize::new(0));
@@ -2520,8 +2422,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     cfg.capabilities.mine.mode = Mode::Off;
     let (_td, mut runtime, _stop) = fixture_with(cfg);
 
-    // R1-08: transition-based Deferred counting — repeated deferred calls on the same
-    // ActivityKind count ONCE until cleared/launched.
     let k = crate::protocol::ActivityKind::ChallengeDiscovery;
     runtime.ctx.record_deferred_transition(k);
     runtime.ctx.record_deferred_transition(k);
@@ -2542,8 +2442,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     );
     runtime.ctx.clear_deferred_transition(k);
 
-    // R1-09: monotonic causal_order comparator distinguishes flights started in the same second,
-    // and rate-limited wakes are retained rather than dropped.
     let o1 = runtime.ctx.next_causal_seq();
     let o2 = runtime.ctx.next_causal_seq();
     assert!(o2 > o1, "R1-09: causal_seq must strictly increase");
@@ -2558,7 +2456,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
         dest_lane_revision: runtime.ctx.config.lane_revision(LaneId::Answer).unwrap(),
     };
     runtime.ctx.enqueue_pending_wake(wake);
-    // Simulate a recent acceleration (1s ago) -> rate limit retains the wake in pending_wakes!
     runtime.ctx.last_causal_accel_at[1] = Some(now());
     runtime.apply_pending_causal_wakes().unwrap();
     assert_eq!(
@@ -2567,8 +2464,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
         "R1-09: rate-limited causal wake must be retained rather than dropped"
     );
 
-    // R1-01: outside-cap proven blocking recovery launches even when AIMD limit == 1
-    // and foreground is already occupying 1 slot (effective aimd_limit=1, active_recovery=0).
     let db =
         rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let ctrl_gen: i64 = db
@@ -2586,7 +2481,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
     )
     .unwrap();
     drop(db);
-    // Directly exercise the production recovery head selector (R1-06) + outside-cap reserve (R1-01).
     let mut offer_pass = crate::store::ReconciliationPass::default();
     let offer = runtime
         .ctx
@@ -2616,7 +2510,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
         "R1-06: real due timestamp must reflect overdue operation, not now_tick"
     );
 
-    // R1-12: `--once` manual mode bypasses non-aggregate background cooldown deferral.
     runtime.ctx.once = Some(crate::runtime::host::OncePlan::capture(&mut runtime.ctx).unwrap());
     let once_claimed = runtime
         .ctx
@@ -2641,11 +2534,6 @@ async fn r1_01_03_05_06_08_09_12_production_controller_invariants() {
 
 #[tokio::test]
 async fn v070_comparative_api_reduction_active_vs_opt_out() {
-    // End-to-end production proof of C5 + C6 read reduction:
-    // 1. C6 scheduled_idle wake intervals (production `compute_lane_scheduled_idle_candidate`
-    //    + `eval_idle_poll`) vs explicit opt-out (`idle_extension_seconds = Some(15)`).
-    // 2. C5 historical open-receipt tiered decay through the production `HistoricalReceiptWitnessRing`
-    //    + `store.reconciliation_plan_filtered_with_history` over a simulated 1-hour timeline.
     let td = tempfile::tempdir().unwrap();
     let mut cfg = Config {
         state_dir: td.path().join("state"),
@@ -2655,7 +2543,7 @@ async fn v070_comparative_api_reduction_active_vs_opt_out() {
     cfg.capabilities.answer.schedule.poll_seconds = 240;
     cfg.capabilities.answer.schedule.observation_max_age_seconds = 120;
     cfg.capabilities.answer.schedule.jitter_seconds = 0;
-    cfg.capabilities.answer.schedule.idle_extension_seconds = None; // C6 active
+    cfg.capabilities.answer.schedule.idle_extension_seconds = None;
     cfg.capabilities.judge.mode = crate::config::Mode::Active;
     cfg.capabilities.judge.schedule.poll_seconds = 240;
     cfg.capabilities.judge.schedule.observation_max_age_seconds = 120;
@@ -2679,9 +2567,6 @@ async fn v070_comparative_api_reduction_active_vs_opt_out() {
 
     let (_td2, mut rt, _stop2) = fixture_with(cfg);
 
-    // Production C6 candidate bounds (`target_gap = min(poll_seconds, objective)`).
-    // Seed fresh `read_state.last_success_at = base_now` so ordinary cadence is `60s`
-    // (`min(poll_seconds=240, max_age=120 / 2)`) while C6 scheduled_idle stretches to `210s`/`105s`.
     let base_now = now();
     {
         let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -2735,10 +2620,6 @@ async fn v070_comparative_api_reduction_active_vs_opt_out() {
         "C6 scheduled_idle stretches Judge from 60s to 105s (-42.9% polls)"
     );
 
-    // Production C5 historical open-receipt witness tiering over 3600s:
-    // Seed a confirmed historical op with a valid open receipt and simulate repeated automatic
-    // reconciliation passes every 60s for 1 hour (60 ticks), counting how many times production
-    // `reconciliation_plan_filtered_with_history` actually dispatches it WITH C5 vs WITHOUT C5.
     let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let ctrl_gen: i64 = db
         .query_row(
@@ -2965,7 +2846,7 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
     cfg.capabilities.answer.schedule.poll_seconds = 60;
     cfg.capabilities.answer.schedule.observation_max_age_seconds = 120;
     cfg.capabilities.answer.schedule.jitter_seconds = 0;
-    cfg.capabilities.answer.timeouts.read_http_seconds = 2; // heartbeat_refresh = 1s
+    cfg.capabilities.answer.timeouts.read_http_seconds = 2;
     cfg.capabilities.judge.mode = Mode::Active;
     cfg.capabilities.judge.schedule.poll_seconds = 60;
     cfg.capabilities.judge.schedule.observation_max_age_seconds = 120;
@@ -2975,7 +2856,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
     let (_td2, mut rt, _stop) = fixture_with(cfg);
     let t0 = now();
 
-    // Seed verified identity & lane observation so continuous mode is operational.
     let db = rusqlite::Connection::open(rt.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     let ctrl_gen: i64 = db
         .query_row(
@@ -2994,7 +2874,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
     let ans_rev = rt.ctx.config.lane_revision(LaneId::Answer).unwrap();
     let ans_lc = rt.ctx.store.lane_control(LaneId::Answer).unwrap();
 
-    // --- P2-01: Heartbeat refreshes `read_schedule.sampled_at` while schedule stays non-empty ---
     let ans_idx = crate::runtime::registry::lane_index(LaneId::Answer);
     rt.ctx.scheduled_idle[ans_idx] = Some(crate::runtime::host::ScheduledIdleGrant {
         wake_at: t0 + 210,
@@ -3023,7 +2902,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
     )
     .unwrap();
     let sampled1 = pol1["read_schedule"]["sampled_at"].as_i64().unwrap();
-    // Force heartbeat_due after >=1s so sampled_at advances without changing schedule semantics.
     tokio::time::sleep(Duration::from_millis(1150)).await;
     rt.refresh_runtime_state(false).unwrap();
     let pol2: serde_json::Value = serde_json::from_str(
@@ -3042,8 +2920,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
     );
     rt.ctx.scheduled_idle[ans_idx] = None;
 
-    // --- P2-02 + R1-01 + R1-06: Bounded head offer + proven blocking-current in continuous mode ---
-    // Seed (1) a `confirmed` receipt (non-blocking) and (2) a `queued` job that is currently `in_flight=1`.
     let tx_hist = "bb".repeat(32);
     db.execute(
         "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
@@ -3078,8 +2954,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         !offer.normal.1 && offer.blocking.is_none(),
         "P2-02/R1-01: confirmed receipt must NOT be classified as blocking-current while in-flight job is skipped"
     );
-    // Saturate AIMD to 1 + occupy foreground slot so continuous Pass 2 enters `blocking_only = true`:
-    // confirmed receipt MUST NOT steal the outside-cap reserve slot.
     let plan_cap = rt.ctx.protocol.origin_router().effective_aimd_limit();
     assert!(plan_cap >= 1);
     let _ = rt.ctx.poll_reconciliation(LaneId::Judge, 1, true).unwrap();
@@ -3090,7 +2964,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         0,
         "R1-01/P2-02: blocking_only=true must NOT dispatch non-blocking confirmed receipt"
     );
-    // Now add an eligible current-epoch blocking queued job and verify continuous `blocking_only=true` DOES dispatch it!
     db.execute(
         "INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
          VALUES (9303, 'judge', '500:block', 'job-p2-block', NULL, 'queued', '{\"solver\":{\"epoch\":500,\"kind\":\"judge\"}}', ?1, ?1, ?1, ?2, 1, 1)",
@@ -3124,7 +2997,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         "R1-01 continuous: proven blocking-current job MUST claim outside-cap reserve slot"
     );
 
-    // --- P2-03: Foreground probe source alignment (`has_launchable_target` respects `op.next_at`) ---
     db.execute(
         "INSERT INTO operations (id, kind, work_key, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
          VALUES (9304, 'answer', '500:prep-future', 'prepared', '{}', ?1, ?2, ?2, ?3, 1, 1)",
@@ -3138,7 +3010,6 @@ async fn p2_01_02_03_04_heartbeat_refresh_proven_blocking_probe_sources_and_once
         "P2-03: prepared op with future next_at must NOT offer SOURCE_TARGET"
     );
 
-    // --- P2-04: `--once` bypasses supplemental ordinary failure overlay consistently ---
     db.execute(
         "INSERT OR REPLACE INTO read_state (owner, purpose, resource, retired, failures, in_flight, started_at, finished_at, last_failure_at, local_next_at, server_not_before, retained_conservative_floor)
          VALUES ('answer', 'discovery', 'challenge', 0, 1, 0, ?1, ?1, ?1, ?2, 0, 0)",

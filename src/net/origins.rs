@@ -1,8 +1,3 @@
-//! Bounded, explicitly authorized origin fallback routing and retry-admission fencing.
-//!
-//! Delivery mirrors remain purely a transport concern: canonical backend identity,
-//! credential authorization, SQLite restrictions, and operation bindings never change
-//! when a request is delivered to an authorized alternate origin.
 use crate::decision::circuit_breaker::{AIMD_MAX_LIMIT, ObservationKind, SCOPE_CLASS};
 use crate::decision::origin_routing as kernel;
 use crate::net::circuit_breaker::{CircuitBreakerSet, ReserveDecision};
@@ -214,7 +209,6 @@ impl OriginPlan {
         })
     }
 
-    /// Intersect an authorized origin plan with the shipped official MinePOA public-report origins.
     pub fn intersect_official_reports(&self) -> Option<Self> {
         let primary = self.origins.first()?;
         let primary_str = primary.origin().ascii_serialization();
@@ -350,9 +344,6 @@ struct FenceState {
     pending_restrictions: u64,
 }
 
-/// Account-scoped fence spanning router replacements. Any newly observed HTTP restriction
-/// or authority/policy revocation immediately invalidates in-flight secondary origin attempts
-/// across concurrent lanes before the coordinator even finishes draining/persisting state.
 #[derive(Default)]
 pub struct RetryAdmissionFence {
     state: Mutex<FenceState>,
@@ -380,8 +371,6 @@ impl RetryAdmissionFence {
         }
     }
 
-    /// Call immediately upon receiving restriction headers or body-only restriction floors
-    /// to veto secondary attempts on sibling lanes until durable persistence drains.
     pub fn note_restriction_received(&self) {
         if let Ok(mut guard) = self.state.lock() {
             let (next_gen, next_pending) =
@@ -391,8 +380,6 @@ impl RetryAdmissionFence {
         }
     }
 
-    /// Call on authority changes, mirror revocations, or fail-closed policy downgrades to
-    /// immediately invalidate every outstanding secondary-attempt token across in-flight tasks.
     pub fn revoke_authority(&self) {
         if let Ok(mut guard) = self.state.lock() {
             let (next_gen, next_pending) =
@@ -402,7 +389,6 @@ impl RetryAdmissionFence {
         }
     }
 
-    /// Call once the coordinator has persisted or finalized a previously noted restriction.
     pub fn acknowledge_restriction_drained(&self) {
         if let Ok(mut guard) = self.state.lock() {
             let (next_gen, next_pending) =
@@ -540,9 +526,6 @@ pub struct OriginWindowSummary {
     pub origins: Vec<OriginWindowEndpoint>,
 }
 
-/// Separate sibling snapshot for rolling 15m/1h origin telemetry stored OUTSIDE
-/// `origin_delivery` so prior-release strict `OriginDeliverySnapshot` round-trip validation
-/// remains 100% intact across bidirectional N-1 rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginDeliveryWindowsSnapshot {
     pub policy_revision: String,
@@ -823,8 +806,6 @@ impl AttemptPlan {
         usize::from(kernel::unvisited_distinct(self.budget))
     }
 
-    /// True iff a single stale-pooled-socket recovery attempt is permitted on the
-    /// current origin without consuming budget reserved for remaining distinct origins.
     pub fn try_claim_stale_socket_retry(&mut self) -> bool {
         let Some(next) = kernel::claim_stale_socket_retry(self.budget) else {
             return false;
@@ -833,9 +814,6 @@ impl AttemptPlan {
         true
     }
 
-    /// Compute the per-attempt header budget for an eligible read:
-    /// - When alternate distinct origins remain (`k > 1`), bound to `min(remaining / k, read_attempt_timeout)`.
-    /// - For the final candidate origin (`k <= 1`), grant the full `remaining` logical deadline.
     pub fn read_header_budget(
         &self,
         remaining: Duration,
@@ -854,8 +832,6 @@ impl AttemptPlan {
         }
     }
 
-    /// Disarm the RAII probe claim without reacquiring the router mutex.
-    /// Must only be called while the caller already holds `RouterState`'s mutex lock.
     fn disarm_probe(&mut self) {
         if let Some(mut claim) = self.probe_claim.take() {
             claim.disarm();
@@ -869,8 +845,6 @@ impl AttemptPlan {
     }
 }
 
-/// RAII handle for acquired circuit-breaker probe/flight ownership (Section 5).
-/// Released exactly once on transport settlement or drop (sent-aware).
 pub(crate) struct BreakerLease {
     state: Arc<Mutex<RouterState>>,
     router_token: u64,
@@ -923,10 +897,6 @@ impl Drop for BreakerLease {
     }
 }
 
-/// RAII token attached to an unrestricted 2xx `HostedResponse` so semantic validation
-/// in the runtime settles the endpoint-class circuit breaker (Section 5, C3).
-/// Dropping without calling `mark_valid()` releases any held `SCOPE_CLASS` probe
-/// with `sent = true` and grants no class success credit.
 pub(crate) struct ClassSettlement {
     state: Arc<Mutex<RouterState>>,
     router_token: u64,
@@ -985,9 +955,6 @@ impl Drop for ClassSettlement {
     }
 }
 
-/// Synchronous, non-cloneable RAII route/probe lease obtained BEFORE SQLite read
-/// reservation and transferred into async protocol execution (Section 4.2 H4).
-/// Dropping the lease releases all acquired probe/pressure scopes cleanly.
 pub struct RouteLease {
     attempt_plan: AttemptPlan,
     breaker_lease: Option<BreakerLease>,
@@ -1049,7 +1016,6 @@ impl OriginRouter {
         self.router_token
     }
 
-    /// Compute sticky candidate ordering under an already-held `RouterState` lock (A7).
     fn compute_sticky_candidates(
         &self,
         guard: &RouterState,
@@ -1103,9 +1069,6 @@ impl OriginRouter {
         (candidates, begun)
     }
 
-    /// Synchronously obtain a generation-bound read route & circuit-breaker lease
-    /// BEFORE SQLite claim. Single lock acquisition; works identically for single-origin
-    /// and multi-origin plans; fails open on poisoned mutex (Section 5).
     pub fn reserve_read_lease(&self, endpoint_class_id: u8) -> Option<RouteLease> {
         self.reserve_read_lease_at(Instant::now(), endpoint_class_id)
     }
@@ -1118,7 +1081,6 @@ impl OriginRouter {
             *index = slot;
         }
         let Ok(mut guard) = self.state.lock() else {
-            // Poisoned mutex fails open for breaker gating (Section 5).
             let fresh_budget = kernel::AttemptBudget {
                 origin_count,
                 max_attempts: self.plan.max_attempts,
@@ -1147,7 +1109,6 @@ impl OriginRouter {
             return None;
         }
 
-        // Compute sticky candidate ordering without committing sticky probe yet.
         let (wanted_primary_probe, sticky_gen) = if len > 1 {
             let (ordered, begun) = self.compute_sticky_candidates(&guard, now, len, true);
             base_candidates = ordered;
@@ -1214,7 +1175,6 @@ impl OriginRouter {
             ),
         };
 
-        // Section 5: Disarm/skip sticky failback probe if redirected away from primary.
         let commit_sticky_probe = wanted_primary_probe && active_count > 0 && candidates[0] == 0;
         let probe_claim = if commit_sticky_probe {
             guard.probe_in_flight = true;
@@ -1263,8 +1223,6 @@ impl OriginRouter {
         })
     }
 
-    /// Record an intermediate transport outage on one candidate origin before advancing
-    /// to an alternate origin. Runs unconditionally for single- and multi-origin plans.
     pub(crate) fn record_breaker_intermediate_outage(
         &self,
         lease: &mut BreakerLease,
@@ -1287,9 +1245,6 @@ impl OriginRouter {
         }
     }
 
-    /// Settle the circuit-breaker lease at transport completion.
-    /// Returns a `ClassSettlement` RAII token when an unrestricted 2xx response defers
-    /// endpoint-class validation to the runtime semantic validator.
     pub(crate) fn settle_breaker_transport(
         &self,
         lease: Option<&mut BreakerLease>,
@@ -1340,7 +1295,6 @@ impl OriginRouter {
         }
     }
 
-    /// Verify that a pre-reserved `RouteLease` still belongs to the live router generation.
     pub fn lease_is_current(&self, lease: &RouteLease) -> bool {
         let token = lease.router_token();
         if token == 0 || token != self.router_token() {
@@ -1348,12 +1302,10 @@ impl OriginRouter {
         }
         match self.state.lock() {
             Ok(guard) => guard.router_token == token,
-            // Poisoned mutex fails open for breaker/lease gating (Section 5).
             Err(_) => true,
         }
     }
 
-    /// True when the aggregate breaker is Open and ready for a single scarce recovery probe.
     pub fn aggregate_probe_needed(&self) -> bool {
         match self.state.lock() {
             Ok(guard) if guard.router_token == self.router_token => {
@@ -1374,8 +1326,6 @@ impl OriginRouter {
         }
     }
 
-    /// Read-only mask of currently blocked (non-probe-eligible open) endpoint classes.
-    /// Fails open (`0`) on poisoned mutex.
     pub fn blocked_classes_mask(&self) -> u8 {
         match self.state.lock() {
             Ok(guard) if guard.router_token == self.router_token => {
@@ -1385,7 +1335,6 @@ impl OriginRouter {
         }
     }
 
-    /// Monotonic pressure generation token used to reset ephemeral partial-class cursors.
     pub fn pressure_generation(&self) -> u64 {
         match self.state.lock() {
             Ok(guard) if guard.router_token == self.router_token => {
@@ -1395,7 +1344,6 @@ impl OriginRouter {
         }
     }
 
-    /// Current AIMD background concurrency limit (`1..=6`); fails open to max on poison.
     pub fn effective_aimd_limit(&self) -> u8 {
         match self.state.lock() {
             Ok(guard) if guard.router_token == self.router_token => {
@@ -1405,7 +1353,6 @@ impl OriginRouter {
         }
     }
 
-    /// Planner-facing pressure state for one dense endpoint class (`0..=5`).
     pub(crate) fn class_pressure_state(
         &self,
         endpoint_class_id: u8,
@@ -1419,7 +1366,6 @@ impl OriginRouter {
         }
     }
 
-    /// Bounded pressure telemetry view for `request_activity` snapshots (Section 3).
     pub fn pressure_view(
         &self,
         wall_now: i64,
@@ -1437,11 +1383,6 @@ impl OriginRouter {
         }
     }
 
-    /// Reconfigure the router across a hot reload while ALWAYS retaining the account's
-    /// shared `RetryAdmissionFence`. Preserves sticky preference only when membership
-    /// and order are unchanged and `reset_preference` is false. Authority/membership
-    /// changes revoke outstanding secondary-attempt tokens immediately; same-membership
-    /// tuning changes advance routing generation so obsolete plans cannot reapply old TTLs.
     pub fn reconfigure(&self, new_plan: OriginPlan, reset_preference: bool) -> Self {
         let same_membership =
             self.plan.membership_fingerprint() == new_plan.membership_fingerprint();
@@ -1669,7 +1610,6 @@ impl OriginRouter {
             plan.disarm_probe();
             return;
         };
-        // Disarm the RAII probe claim atomically under the same mutex lock used to commit.
         plan.disarm_probe();
         if self.router_epoch != guard.router_epoch {
             return;
@@ -2150,9 +2090,6 @@ impl OriginRouter {
     }
 }
 
-/// Conservative pre-send connector failure check for effectful mutations
-/// (`Answer` POST, `Grade` POST, `Mine` GET). Intentionally excludes timeouts,
-/// body/decode/redirect/builder errors so any potentially transmitted request stays terminal.
 pub(crate) fn is_effect_preconnect_failure(error: &reqwest::Error) -> bool {
     error.is_connect()
         && !error.is_timeout()
@@ -2162,7 +2099,6 @@ pub(crate) fn is_effect_preconnect_failure(error: &reqwest::Error) -> bool {
         && !error.is_decode()
 }
 
-/// Read-only transport failure classifier prior to receiving HTTP response headers.
 pub(crate) fn classify_read_transport_failure(error: &reqwest::Error) -> Option<OriginFailure> {
     if error.is_builder() || error.is_redirect() || error.is_body() || error.is_decode() {
         return None;

@@ -1,6 +1,3 @@
-//! Read-only, local health evidence with a bounded component contract.
-//! Component readiness is separate from retained effect risk and never authorizes
-//! replay. Effective modes and fresh local evidence are not live remote probes.
 use crate::store::{JudgeInventory, OperationState, judge_inventory};
 use crate::{capability::LaneId, config::Config, runtime, store::now};
 use anyhow::{Result, anyhow};
@@ -16,8 +13,6 @@ pub use compact::compact_diagnostics;
 pub(crate) use compact::minimal_hosted_identity;
 pub use intervention::lane_intervention_uses_synthetic_checked_at;
 
-/// A bounded view of canonical evidence, not an upstream-response classifier.
-/// Only structured evidence establishes identity state.
 pub(crate) struct HostedIdentity<'a> {
     evidence: &'a Value,
     status: &'a str,
@@ -134,8 +129,6 @@ fn sanitize_origin_endpoint_class(code: &str) -> Option<&'static str> {
     }
 }
 
-/// Strictly allowlist sanitized origin-delivery fields (bounded indices, counts,
-/// timestamps, and static failure codes — never raw URLs, credentials, or HTTP text).
 pub(crate) fn sanitize_origin_delivery(value: &Value) -> Option<Value> {
     let obj = value.as_object()?;
     let enabled = obj.get("enabled")?.as_bool()?;
@@ -283,8 +276,6 @@ pub(crate) fn sanitize_origin_delivery(value: &Value) -> Option<Value> {
     Some(Value::Object(sanitized))
 }
 
-/// Sanitize `origin_delivery`, optionally omitting the per-origin array when
-/// compacting under tight diagnostic byte budgets.
 pub(crate) fn compact_origin_delivery(value: &Value, include_origins: bool) -> Option<Value> {
     let mut delivery = sanitize_origin_delivery(value)?;
     if !include_origins && let Some(obj) = delivery.as_object_mut() {
@@ -293,10 +284,6 @@ pub(crate) fn compact_origin_delivery(value: &Value, include_origins: bool) -> O
     Some(delivery)
 }
 
-/// Extract the store-validated top-level `origin_delivery` snapshot.
-/// Never falls back to raw `effective_runtime.policy.origin_delivery`, because
-/// store projection deliberately omits the top-level field whenever authority,
-/// account generation, runtime instance, or schema validation rejects it.
 pub(crate) fn extract_origin_delivery(status: &Value) -> Option<Value> {
     if status["controller_stopped"] == true
         || matches!(
@@ -349,8 +336,6 @@ pub(crate) fn extract_origin_delivery_windows(status: &Value) -> Option<Value> {
     Some(sanitized)
 }
 
-/// Strip internal disposable root telemetry siblings (`request_activity`, `read_schedule`)
-/// from public `effective_runtime.policy` projections while preserving legacy policy fields.
 pub(crate) fn strip_internal_runtime_policy_fields(value: &mut Value) {
     if let Some(policy) = value
         .get_mut("effective_runtime")
@@ -405,10 +390,6 @@ pub(crate) fn sanitize_request_activity_compact(
         .flatten()
 }
 
-/// Return `Some(wake_at)` when `status["work"][lane]["observation_schedule"]` is a
-/// validated, unexpired C6 `scheduled_idle` advisory (`at < wake_at`) and no controller/lane
-/// pause, reload block, future clock, or failed/in-flight discovery invalidates it.
-/// At `at == wake_at`, returns `None` so original health/intervention behavior restores.
 pub(super) fn scheduled_idle_wake(status: &Value, lane: &str, at: i64) -> Option<i64> {
     if status["paused"] == true
         || status["controller_stopped"] == true
@@ -455,8 +436,6 @@ pub(super) fn scheduled_idle_wake(status: &Value, lane: &str, at: i64) -> Option
     Some(wake_at)
 }
 
-/// Extract the store-validated top-level `request_activity` snapshot.
-/// Never falls back to `effective_runtime.policy.request_activity`.
 pub(crate) fn extract_request_activity(status: &Value) -> Option<Value> {
     if status["controller_stopped"] == true
         || matches!(
@@ -478,8 +457,6 @@ pub(crate) fn extract_request_activity(status: &Value) -> Option<Value> {
         .and_then(|raw| sanitize_request_activity(raw, reference_at))
 }
 
-/// Extract aggregate-only compact `request_activity` summary (no per-kind `rows`).
-/// Never falls back to `effective_runtime.policy.request_activity`.
 pub(crate) fn extract_request_activity_compact(status: &Value) -> Option<Value> {
     if status["controller_stopped"] == true
         || matches!(
@@ -501,8 +478,6 @@ pub(crate) fn extract_request_activity_compact(status: &Value) -> Option<Value> 
         .and_then(|raw| sanitize_request_activity_compact(raw, reference_at))
 }
 
-/// Project the same local readiness/risk evaluation as health and doctor.
-/// Status does not probe filesystem capacity; health qualifies that separately.
 pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
     strip_internal_runtime_policy_fields(status);
     let mut report = evaluate_evidence(options, status, at);
@@ -550,14 +525,11 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
     } else if let Some(obj) = status.as_object_mut() {
         obj.remove("request_activity");
     }
-    // `status` / `health` expose per-lane `work.<lane>.observation_schedule`; top-level
-    // `read_schedule` is reserved for `reads` projections.
     if let Some(obj) = status.as_object_mut() {
         obj.remove("read_schedule");
     }
 }
 
-/// Stable diagnostic shapes when configuration or journal evidence is unavailable.
 pub use intervention::{unknown as unknown_intervention, unknown_work};
 
 pub fn unknown_risk() -> Value {
@@ -567,7 +539,6 @@ pub fn unknown_risk() -> Value {
         "retained_uncertainty_nonblocking_lanes":null})
 }
 
-/// Doctor supplies lifecycle facts; health owns their effect on existing evidence.
 pub(crate) fn qualify_doctor(report: &mut Value, repairs: &Value) {
     if repairs["restoration"]["verified"] == true && repairs["restoration"]["runtime"] == "restored"
     {
@@ -1049,7 +1020,6 @@ pub(crate) fn evaluate(config: &Config, options: Options, status: &Value, at: i6
 }
 
 fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
-    // Desired configuration never substitutes for missing applied evidence.
     let effective = &status["effective_runtime"];
     let floor = controller_floor(status);
     let stale = options.stale_seconds.max(floor.unwrap_or(0));
@@ -1167,8 +1137,6 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
             }
             continue;
         }
-        // Remote follow-up retains risk without becoming a dependency of
-        // canonical distinct or already completed participation.
         if work["nonblocking_for_fresh_work"] == true {
             if !acknowledged_historical && !warnings.contains(&"background_remote_work_retained") {
                 warnings.push("background_remote_work_retained");
@@ -1314,7 +1282,6 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
                 && row["count"].as_u64().unwrap_or(0) > 0
         });
     let admission = status["admission_blocked"].as_bool();
-    // Final readiness is reduced only after required component findings are known.
     if admission == Some(true) && options.expect_participation {
         issues.push("admission_blocked");
     } else if admission.is_none() {
@@ -1393,8 +1360,6 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
         "revision": effective["revision"].as_str(),
         "reload_blocked": effective["reload_blocked"].as_bool(),
     });
-    // Store owns control freshness, closure and uncertainty; never infer them
-    // from desired files or a successful resume.
     result["lane_controls"] = status["lane_controls"].clone();
     result["lane_participation"] = status["lane_participation"].clone();
     result["participation"] = status["participation"].clone();
@@ -1472,8 +1437,6 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     result
 }
 
-/// Typed classification of an automatic managed health wait (exit 3), keeping
-/// proven future retry deadlines distinct from bounded active in-flight I/O.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitClass {
     None,
@@ -1491,13 +1454,10 @@ impl WaitClass {
     }
 }
 
-/// Classify a failed health check as a managed wait only when every issue
-/// is covered by that lane's own fresh, bounded automatic admission path.
 pub fn managed_health_wait(report: &Value) -> bool {
     classify_managed_wait(report) != WaitClass::None
 }
 
-/// Classify a failed health check into `TimedWait`, `ActiveInFlight`, or `None`.
 pub fn classify_managed_wait(report: &Value) -> WaitClass {
     let Some(at) = report["checked_at"].as_i64() else {
         return WaitClass::None;
@@ -1630,7 +1590,6 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
         {
             continue;
         }
-        // Use the failing lane's own stale threshold rather than the controller-wide max.
         let lane_stale_limit = report["thresholds"]["lanes"][lane]["stale_seconds"]
             .as_i64()
             .or_else(|| report["thresholds"]["stale_seconds"].as_i64())
@@ -1736,10 +1695,6 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
             && intervention["next_action"] == "await_retry_eligibility"
             && intervention["observation_fresh"] == true
             && timed_reason(&reasons[0]);
-        // When waiting on a per-assignment hydration read (`candidate_wait` for discovery or
-        // `read_dependency == "assignment"`), use the exact assignment read's `read_last_success_at`
-        // emitted by `intervention::project` so healthy inventory refreshes never excuse a broken
-        // assignment hydration read.
         let is_assignment_read_wait = (intervention["candidate_wait"].is_object()
             && intervention["candidate_wait"]["target"] != "preparation")
             || intervention["read_dependency"] == "assignment";
@@ -1808,9 +1763,6 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
             }
         }
         if is_transient_upstream_wait && lane == "answer" {
-            // `components.answer.reasons` carries only the highest-priority finding
-            // (e.g. `api_dependency_unavailable`), while top-level `issues` also
-            // records `challenge_observation_stale` for the same bounded wait.
             explained.push("challenge_observation_stale");
         }
         if lane_blocked {
@@ -1851,10 +1803,6 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
     }
 }
 
-/// Compact 3-axis operator summary for `agmi health --summary`: separates
-/// controller liveness, current participation posture, and retained historical risk.
-/// Preserves `unknown` / `null` / `intentionally_inactive` honestly rather than
-/// turning missing evidence into positive "clear" or "operational" claims (M5).
 pub fn summary_report(report: &Value) -> Value {
     let controller_state = report["intervention"]["controller"]["state"]
         .as_str()
@@ -2038,8 +1986,6 @@ fn operational_summary(report: &mut Value) {
     });
 }
 
-/// Presentation only: the original completion and readiness predicates decide
-/// safety, and every deadline comes from the same lane's original evidence.
 fn qualify_refresh(report: &mut Value, status: &Value, options: Options, at: i64) {
     for lane in LANES {
         let stale = cycle_floor(status, lane).map(|floor| options.stale_seconds.max(floor));
@@ -2202,7 +2148,6 @@ pub(crate) fn model_route_fault(model: &Value) -> Option<&'static str> {
         | "core_guidance_missing"
         | "invalid_solver_setup"
         | "unsupported_harness_version"
-        // Legacy retired reason codes retained for SQLite journal backward compatibility.
         | "native_qualification_failed"
         | "native_qualification_unavailable"
         | "invalid_model_deadline" => Some("model_configuration_failed"),
@@ -2303,8 +2248,6 @@ fn qualify_components(result: &mut Value, status: &Value, options: Options) {
         if current
             && let Some(dependency) = api::bound(status, &status["work"][name])
             && matches!(dependency["purpose"].as_str(), Some("job" | "receipt"))
-            // Bound 404s already use the causal, page-independent decision
-            // above. Selection for display does not make a receipt required.
             && dependency["status"] != 404
         {
             let stale = cycle_floor(status, name)
@@ -2486,7 +2429,6 @@ fn inspection_actions() -> Value {
         "message":"Inspect agmi status and agmi health using the same selected configuration; these commands read local evidence only."}])
 }
 
-/// A stable shape for unavailable local evidence; this grants no replay authority.
 pub fn unknown_components() -> Value {
     let mut value = json!({"api":api::unknown()});
     for name in ["controller", "answer", "judge", "mine"] {
@@ -2513,7 +2455,6 @@ fn observation_fresh(
         .as_u64()
         .filter(|seconds| *seconds > 0)?;
     let assessment = &status["lane_participation"][lane]["assessment"];
-    // A later policy must not extend an already recorded observation deadline.
     let recorded_bound = assessment.is_null()
         || assessment["observed_at"].as_i64() != timestamp
         || assessment_fresh(assessment, at, stale);
@@ -2526,7 +2467,6 @@ fn observation_fresh(
 }
 
 fn assessment_fresh(assessment: &Value, at: i64, stale: u64) -> bool {
-    // Aggregate inventory validity expires at its earliest page, not its last.
     fresh(assessment["observed_at"].as_i64(), at, stale)
         && assessment["valid_until"]
             .as_i64()
@@ -2540,7 +2480,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
         .iter()
         .any(|name| lane_mode(status, name) == Some("active"));
     let identity = hosted_identity(status);
-    // Participation gates must not conceal independent intrinsic core evidence.
     let controller_findings = [
         (status["initialized"] != true, "unknown", "not_initialized"),
         (
@@ -2647,7 +2586,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
             observation(status, name)["observed_at"].as_i64()
         };
         let evidence_at = observation.or(primary["observed_at"].as_i64());
-        // Decide with borrowed codes; allocate each JSON component only once.
         let mut finding = ("unknown", "work_evidence_unavailable", evidence_at);
         let mut concurrent_read_issue = None;
         if mode == Some("off") {
@@ -2689,7 +2627,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         .unwrap_or("admission_blocked"),
                     evidence_at,
                 );
-                // An admission timer or cross-lane write does not explain a separate failed discovery.
                 if (finding.1 == "effect_in_flight"
                     || intervention::floor_kind(finding.1, &work["admission"]["restriction_basis"])
                         .is_some())
@@ -2785,8 +2722,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         observation,
                     );
                 }
-                // Completed current work or idle inventory cannot hide another
-                // overdue operation. Share the overall health deadline authority.
                 for pending in std::iter::once(&status["pending"])
                     .chain(status["pending_work"].as_array().into_iter().flatten())
                     .chain(status["captured_work"].as_array().into_iter().flatten())
@@ -2835,8 +2770,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         finding = ("ok", "work_in_progress", timestamp);
                     }
                 }
-                // A dependency is selected by owner and exact binding, never by
-                // the first job/receipt/hydration error in the account.
                 let bound = match work["next_action"].as_str() {
                     Some("read_job" | "read_receipt") => api::bound(status, work),
                     _ if !read_only
@@ -2862,8 +2795,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                         finding = ("unknown", "clock_regressed", evidence_at);
                         break;
                     }
-                    // Current completion or timely work supersedes older discovery
-                    // failures; unrelated recorded history is not a dependency.
                     if !read_only
                         && ((!bound_read
                             && complete
@@ -2905,8 +2836,6 @@ fn components(status: &Value, health: &Value, at: i64, stale: u64, options: Opti
                 }
             }
         }
-        // Intent does not cancel native execution or an unsettled dispatch.
-        // Keep its deadline visible even when admission/mode overlays win above.
         for pending in std::iter::once(&status["pending"])
             .chain(status["pending_work"].as_array().into_iter().flatten())
             .chain(status["captured_work"].as_array().into_iter().flatten())
@@ -3151,7 +3080,6 @@ mod origin_delivery_tests {
         assert!(!serialized.contains("https://"));
         assert_eq!(sanitized["last_failover_at"], 9950);
         assert_eq!(sanitized["logical_requests_attempting_fallback"], 10);
-        // Usable fallback completions MUST be clamped to <= logical_requests_attempting_fallback.
         assert_eq!(sanitized["usable_fallback_completions"], 10);
         let origins = sanitized["origins"].as_array().unwrap();
         assert_eq!(origins.len(), 2);
@@ -3177,7 +3105,6 @@ mod origin_delivery_tests {
      {
         let (_, options, mut status) = tests::fixture();
         status["process_identity"] = json!("observed_match");
-        // Clean primary with zero failovers and zero fallback attempts stays omitted in summary.
         status["origin_delivery"] = json!({
             "enabled": true,
             "policy_revision": "c".repeat(64),
@@ -3195,7 +3122,6 @@ mod origin_delivery_tests {
                 .is_none()
         );
 
-        // Returning to primary (`preferred_index == 0`) with nonzero failover_count retains summary.
         status["origin_delivery"] = json!({
             "enabled": true,
             "policy_revision": "c".repeat(64),
@@ -3220,7 +3146,6 @@ mod origin_delivery_tests {
         );
         assert_eq!(summary["origin_delivery"]["usable_fallback_completions"], 4);
 
-        // Even with nonzero fallback attempts and failover_count == 0, retain in summary.
         status["origin_delivery"]["failover_count"] = json!(0);
         let attempt_report = evaluate_evidence(options, &status, 10000);
         assert_eq!(
@@ -3228,7 +3153,6 @@ mod origin_delivery_tests {
             5
         );
 
-        // Rejected nested raw policy is still never resurrected.
         status.as_object_mut().unwrap().remove("origin_delivery");
         status["effective_runtime"]["policy"]["origin_delivery"] = json!({
             "enabled": true,

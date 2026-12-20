@@ -1,8 +1,3 @@
-//! Stateful, domain-free, brand-neutral circuit-breaker and AIMD coordinator held
-//! under the origin router mutex (Section 5, C3).
-//!
-//! All pure state transitions delegate to [`crate::decision::circuit_breaker`].
-
 #![forbid(unsafe_code)]
 
 use crate::decision::circuit_breaker::{
@@ -18,10 +13,8 @@ use std::time::Instant;
 pub const CLASS_COUNT: usize = 6;
 pub const MAX_ORIGINS: usize = 4;
 
-/// Decision produced synchronously before SQLite reservation when checking circuit breakers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReserveDecision {
-    /// Normal (non-probe) read with filtered candidate origins and preserved budget.
     Normal {
         candidates: [usize; MAX_ORIGINS],
         active_count: usize,
@@ -29,7 +22,6 @@ pub enum ReserveDecision {
         breaker_generation: u64,
         start_seq: u64,
     },
-    /// Sealed singleton `HalfOpen` probe holding an explicit `acquired_mask` under `owner`.
     Probe {
         origin_index: usize,
         owner: u64,
@@ -38,7 +30,6 @@ pub enum ReserveDecision {
         start_seq: u64,
         budget: u8,
     },
-    /// Preclaim pressure deferral: all eligible paths are blocked or already being probed.
     Denied,
 }
 
@@ -113,9 +104,6 @@ impl CircuitBreakerSet {
         self.classes.get(class_id).copied()
     }
 
-    /// Allocate the next monotonic non-zero start sequence.
-    /// If saturated at `u64::MAX`, retire/recreate only the breaker generation so old
-    /// leases are invalidated cleanly without wrapping equality (Section 5).
     fn allocate_start_seq(&mut self) -> (u64, u64) {
         if self.next_start_seq == u64::MAX {
             self.retire_and_reset();
@@ -203,10 +191,6 @@ impl CircuitBreakerSet {
             .min(MAX_OPEN_SECONDS * 1_000)
     }
 
-    /// Single atomic probe acquirer shared across aggregate, class, isolated-primary recovery,
-    /// and all-origins-open cases (A6). Does NOT bump `pressure_generation` on pre-send probe
-    /// claim so an unsent SQLite-ineligible probe rollback (`sent == false`) cannot churn
-    /// ephemeral partial-class cursors (R1-10); `blocked_classes_mask` already reflects `HalfOpen`.
     #[allow(clippy::too_many_arguments)]
     fn try_acquire_probe(
         &mut self,
@@ -245,7 +229,6 @@ impl CircuitBreakerSet {
         })
     }
 
-    /// Synchronously filter routes and/or acquire atomic multi-scope probe leases.
     pub fn reserve_read_plan(
         &mut self,
         now: Instant,
@@ -277,12 +260,10 @@ impl CircuitBreakerSet {
         let agg = self.aggregate;
         let cls = self.classes[class_id];
 
-        // Case A / B: An aggregate or class probe is already in flight.
         if agg.state == State::HalfOpen || cls.state == State::HalfOpen {
             return ReserveDecision::Denied;
         }
 
-        // Case C: Aggregate is Open.
         if agg.state == State::Open {
             if now_tick < agg.until || agg.owner.is_some() {
                 return ReserveDecision::Denied;
@@ -302,12 +283,10 @@ impl CircuitBreakerSet {
                 .unwrap_or(ReserveDecision::Denied);
         }
 
-        // Case D: Aggregate is Closed/Suspect, Class is Open.
         if cls.state == State::Open {
             if now_tick < cls.until || cls.owner.is_some() {
                 return ReserveDecision::Denied;
             }
-            // Prefer healthy/suspect origin in sticky order; fallback to elapsed unowned Open origin.
             let probe_orig = base_candidates
                 .iter()
                 .copied()
@@ -336,10 +315,6 @@ impl CircuitBreakerSet {
                 .unwrap_or(ReserveDecision::Denied);
         }
 
-        // Case E: Aggregate and Class are Closed/Suspect.
-        // R1-04: When primary (`0`) is first in sticky/preferred order and its isolated Open
-        // cooldown has elapsed (unowned), claim a single HalfOpen recovery probe on primary so
-        // an isolated primary outage can recover even while a fallback origin stays healthy.
         if base_candidates[0] == 0
             && self.origins[0].state == State::Open
             && self.origins[0].owner.is_none()
@@ -350,7 +325,6 @@ impl CircuitBreakerSet {
             return probe;
         }
 
-        // Filter remaining healthy/suspect origins under begin_at.
         let mut active = [0usize; MAX_ORIGINS];
         let mut active_count = 0usize;
         let mut first_fail: Option<Tick> = None;
@@ -388,8 +362,6 @@ impl CircuitBreakerSet {
             };
         }
 
-        // All origins are Open or HalfOpen while aggregate is still Closed/Suspect:
-        // claim an elapsed unowned Open origin probe rather than fabricating an empty route.
         for &idx in base_candidates {
             if self.origin_eligible_for_probe(idx, now_tick)
                 && let Some(probe) = self.try_acquire_probe(
@@ -408,9 +380,6 @@ impl CircuitBreakerSet {
         ReserveDecision::Denied
     }
 
-    /// Record an intermediate transport outage on one origin before failover continues
-    /// to another origin in the same logical flight. Does NOT mutate `aggregate` or AIMD
-    /// (both settle once at flight finalization).
     pub fn record_intermediate_origin_outage(
         &mut self,
         now: Instant,
@@ -439,10 +408,6 @@ impl CircuitBreakerSet {
         }
     }
 
-    /// Settle a sealed read flight at transport completion.
-    ///
-    /// Returns the subset of `acquired_mask` that remains unsettled (only `SCOPE_CLASS` when
-    /// an unrestricted `2xx` defers class validation to runtime semantic verification).
     #[allow(clippy::too_many_arguments)]
     pub fn settle_transport_outcome(
         &mut self,
@@ -464,7 +429,6 @@ impl CircuitBreakerSet {
         let now_tick = self.tick_at(now);
         let scoped = route_observation_scope(kind, restricted);
 
-        // 1. Origin breaker
         if origin_index < self.origin_count {
             if let Some(ev) = scoped.origin_event {
                 let stagger =
@@ -487,7 +451,6 @@ impl CircuitBreakerSet {
             }
         }
 
-        // 2. Aggregate breaker
         let agg_acquired = (acquired_mask & SCOPE_AGGREGATE) != 0;
         match scoped.origin_event {
             Some(Event::Success) => {
@@ -526,12 +489,9 @@ impl CircuitBreakerSet {
             }
         }
 
-        // 3. Class breaker
         let mut remaining_mask = 0u8;
         if class_id < CLASS_COUNT {
             if !restricted && kind == ObservationKind::Http2xxUnresolved {
-                // Defer class settlement to semantic validation in runtime; preserve
-                // SCOPE_CLASS ownership on ClassSettlement so Drop releases if unresolved.
                 remaining_mask = acquired_mask & SCOPE_CLASS;
             } else if let Some(ev) = scoped.class_event {
                 let stagger =
@@ -554,7 +514,6 @@ impl CircuitBreakerSet {
             }
         }
 
-        // 4. AIMD ConcurrencyWindow: once per sealed eligible flight; any transport loss dominates.
         let effective_win_event = if had_prior_transport_loss {
             Event::Outage
         } else {
@@ -569,7 +528,6 @@ impl CircuitBreakerSet {
         remaining_mask
     }
 
-    /// Settle a semantically validated unrestricted 2xx response for its endpoint class.
     pub fn settle_class_semantic_valid(
         &mut self,
         now: Instant,
@@ -601,7 +559,6 @@ impl CircuitBreakerSet {
         }
     }
 
-    /// Release all acquired probe scopes on cancellation, drop, no-evidence, or panic.
     #[allow(clippy::too_many_arguments)]
     pub fn release_acquired_scopes(
         &mut self,
@@ -629,15 +586,11 @@ impl CircuitBreakerSet {
             self.classes[class_id] =
                 release_probe(self.classes[class_id], owner, true, sent, now_tick);
         }
-        // R1-10: Only bump `pressure_generation` when a sent probe was rearmed (`sent == true`);
-        // rolling back an unsent SQLite-ineligible probe leaves prior open/blocked state intact.
         if sent && self.state_signature() != before {
             self.pressure_generation = self.pressure_generation.saturating_add(1);
         }
     }
 
-    /// True when the aggregate breaker is `Open`, unowned, and its cooldown has elapsed
-    /// so the next turn must arbitrate a single scarce recovery probe across pools.
     pub fn aggregate_probe_needed(&self, now: Instant) -> bool {
         self.aggregate.state == State::Open
             && self.aggregate.owner.is_none()
@@ -654,8 +607,6 @@ impl CircuitBreakerSet {
         self.pressure_generation = self.pressure_generation.saturating_add(1);
     }
 
-    /// Pre-selection blocked-class mask for SQLite reconciliation (H1 + H3).
-    /// Bit `7` = aggregate unavailable; bits `0..=5` = endpoint class unavailable.
     pub fn blocked_classes_mask(&self, now: Instant) -> u8 {
         let now_tick = self.tick_at(now);
         let mut mask = 0u8;
@@ -668,7 +619,6 @@ impl CircuitBreakerSet {
                     || self.next_aggregate_probe_origin(now_tick).is_none()
             }
             State::Closed | State::Suspect => {
-                // Also blocked at aggregate level if EVERY origin is unavailable (unelapsed Open or HalfOpen).
                 (0..self.origin_count).all(|i| !self.origin_eligible_for_probe(i, now_tick))
             }
         };
@@ -689,8 +639,6 @@ impl CircuitBreakerSet {
         mask
     }
 
-    /// Planner-facing pressure state for one dense endpoint class (`0..=5`), mapped onto
-    /// `planner_now_tick` without mixing clock epochs.
     pub fn class_pressure_state(
         &self,
         class_id: usize,
@@ -745,7 +693,6 @@ impl CircuitBreakerSet {
             State::Closed | State::Suspect => {}
         }
 
-        // Check origin availability when aggregate isn't already dictating the probe.
         if matches!(agg.state, State::Closed | State::Suspect) {
             let any_healthy = (0..self.origin_count)
                 .any(|i| matches!(self.origins[i].state, State::Closed | State::Suspect));
@@ -775,7 +722,6 @@ impl CircuitBreakerSet {
         }
     }
 
-    /// Build bounded telemetry `PressureView` for `request_activity` snapshots (Section 3).
     pub fn pressure_view(
         &self,
         now: Instant,
@@ -834,7 +780,6 @@ mod tests {
         let t0 = Instant::now();
         let mut set = CircuitBreakerSet::new(2, t0);
 
-        // Isolated primary outage twice while mirror is healthy -> origin[0] opens, aggregate stays Closed!
         let r1 = set.reserve_read_plan(t0, &[0, 1], 2, 3, 1);
         let ReserveDecision::Normal {
             breaker_generation: g,
@@ -859,7 +804,7 @@ mod tests {
         );
         assert_eq!(set.origin_breaker(0).unwrap().state, State::Suspect);
         assert_eq!(set.aggregate_breaker().state, State::Closed);
-        assert_eq!(set.aimd_limit(), 3); // transport loss dominated fallback success
+        assert_eq!(set.aimd_limit(), 3);
 
         let t1 = t0 + Duration::from_secs(5);
         let ReserveDecision::Normal {
@@ -890,7 +835,6 @@ mod tests {
             "isolated 2-strike on origin[0] must NOT open aggregate while origin[1] is healthy"
         );
 
-        // Next read filters out Open origin[0], routing directly to origin[1] with A=1 and preserved spare!
         let r3 = set.reserve_read_plan(t1, &[0, 1], 2, 3, 1);
         match r3 {
             ReserveDecision::Normal {
@@ -901,12 +845,11 @@ mod tests {
             } => {
                 assert_eq!(active_count, 1);
                 assert_eq!(candidates[0], 1);
-                assert_eq!(budget, 2); // A=1 + spare=1
+                assert_eq!(budget, 2);
             }
             other => panic!("expected filtered normal on mirror, got {other:?}"),
         }
 
-        // Now fresh set: correlated 1+1 <90s opens aggregate immediately at strikes=2, base=15s.
         let mut corr = CircuitBreakerSet::new(2, t0);
         let ReserveDecision::Normal {
             breaker_generation: g,
@@ -943,7 +886,6 @@ mod tests {
     fn aggregate_probe_structured_503_closes_origin_and_aggregate_and_localizes_class() {
         let t0 = Instant::now();
         let mut set = CircuitBreakerSet::new(2, t0);
-        // Trigger correlated open on both origins.
         let ReserveDecision::Normal {
             breaker_generation: g,
             start_seq: s1,
@@ -968,7 +910,6 @@ mod tests {
         assert_eq!(set.aggregate_breaker().state, State::Open);
         let limit_before = set.aimd_limit();
 
-        // Advance past aggregate cooldown -> claim probe on origin[0].
         let t_probe = t0 + Duration::from_secs(25);
         let probe = set.reserve_read_plan(t_probe, &[0, 1], 2, 3, 5);
         let ReserveDecision::Probe {
@@ -986,7 +927,6 @@ mod tests {
         assert_eq!(budget, 1);
         assert_eq!(acquired_mask, SCOPE_AGGREGATE);
 
-        // Structured 503 proves origin[0] + aggregate reachability, marks class[5] Suspect, leaves AIMD unchanged.
         let rem = set.settle_transport_outcome(
             t_probe,
             gp,
@@ -1002,7 +942,7 @@ mod tests {
         assert_eq!(rem, 0);
         assert_eq!(set.aggregate_breaker().state, State::Closed);
         assert_eq!(set.origin_breaker(0).unwrap().state, State::Closed);
-        assert_eq!(set.origin_breaker(1).unwrap().state, State::Suspect); // untouched!
+        assert_eq!(set.origin_breaker(1).unwrap().state, State::Suspect);
         assert_eq!(set.class_breaker(5).unwrap().state, State::Suspect);
         assert_eq!(set.aimd_limit(), limit_before);
     }
@@ -1011,7 +951,6 @@ mod tests {
     fn saturated_all_open_900s_half_open_bounds_probes_to_11() {
         let t0 = Instant::now();
         let mut set = CircuitBreakerSet::new(1, t0);
-        // Push singleton origin + aggregate up to strikes=5 (90s backoff).
         let mut now = t0;
         for _ in 0..2 {
             let ReserveDecision::Normal {
@@ -1036,7 +975,6 @@ mod tests {
             );
             now += Duration::from_secs(1);
         }
-        // Fail 3 probes (30s, 60s, 90s) to reach steady-state 90s saturation.
         for _ in 0..3 {
             now += Duration::from_secs(95);
             let ReserveDecision::Probe {
@@ -1066,7 +1004,6 @@ mod tests {
         assert_eq!(set.aggregate_breaker().strikes, 5);
         assert_eq!(set.origin_breaker(0).unwrap().strikes, 5);
 
-        // Over a 900s half-open window [start, start + 900s), poll every 1s: must be <= 1 + floor(900/90) = 11.
         let window_start = now + Duration::from_secs(90);
         let mut probes = 0u64;
         for sec in 0..900 {

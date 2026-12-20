@@ -1,6 +1,3 @@
-//! Adapter mapping concrete `agmi` lane, endpoint, and protocol facts onto the
-//! domain-free `decision::read_demand` and `runtime::read_planner` contracts.
-
 #![forbid(unsafe_code)]
 
 use crate::capability::LaneId;
@@ -8,7 +5,6 @@ use crate::decision::read_demand::{Admission, ReadDemand, Tick, Urgency};
 use crate::endpoints::Endpoint;
 use crate::runtime::read_planner::{ClassPressureState, ClockSample};
 
-/// Dense endpoint class ordinals (`0..=5`) aligned with `protocol::ACTIVITY_CLASS_NAMES`.
 pub(crate) const CLASS_IDENTITY: u8 = 0;
 pub(crate) const CLASS_CHALLENGE: u8 = 1;
 pub(crate) const CLASS_INVENTORY: u8 = 2;
@@ -16,12 +12,10 @@ pub(crate) const CLASS_HYDRATION: u8 = 3;
 pub(crate) const CLASS_JOB: u8 = 4;
 pub(crate) const CLASS_RECEIPT: u8 = 5;
 
-/// Fixed foreground source ordinals per group (Section 4.2(6)).
 pub(crate) const SOURCE_IDENTITY: u8 = 0;
 pub(crate) const SOURCE_TARGET: u8 = 1;
 pub(crate) const SOURCE_ORDINARY: u8 = 2;
 
-/// Map concrete lanes onto the fixed 3-way fairness group ordinals (`Answer=0, Judge=1, Mine=2`).
 pub(crate) fn lane_group(lane: LaneId) -> u8 {
     match lane {
         LaneId::Answer => 0,
@@ -30,7 +24,6 @@ pub(crate) fn lane_group(lane: LaneId) -> u8 {
     }
 }
 
-/// Map a read `Endpoint` onto its dense endpoint class `0..=5` (`None` for write effects).
 pub(crate) fn endpoint_class(endpoint: Endpoint) -> Option<u8> {
     match endpoint {
         Endpoint::Identity => Some(CLASS_IDENTITY),
@@ -54,10 +47,6 @@ pub(crate) fn endpoint_class(endpoint: Endpoint) -> Option<u8> {
     }
 }
 
-/// Adapter-owned compatible resource key used to certify multi-consumer read joining
-/// (Section 4.2(3)). Equality requires identical authority, account, credential, origin
-/// policy generation, endpoint/resource/page semantics, timeout class, causal barrier,
-/// and restriction scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompatibleResourceKey {
     pub authority_instance: String,
@@ -75,7 +64,6 @@ pub(crate) struct CompatibleResourceKey {
     pub restriction_scope: &'static str,
 }
 
-/// Build a `ReadDemand` for an ordinary or targeted discovery/hydration read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_discovery_demand(
     sample: &ClockSample,
@@ -113,7 +101,6 @@ pub(crate) fn build_discovery_demand(
     }
 }
 
-/// Build a `ReadDemand` for a reconciliation recovery read (Job or Receipt).
 pub(crate) fn build_recovery_demand(
     sample: &ClockSample,
     lane: LaneId,
@@ -140,7 +127,6 @@ pub(crate) fn build_recovery_demand(
     }
 }
 
-/// Build a `ReadDemand` for an authority identity read.
 pub(crate) fn build_identity_demand(
     sample: &ClockSample,
     lane: LaneId,
@@ -163,7 +149,6 @@ pub(crate) fn build_identity_demand(
     }
 }
 
-/// Build an `Admission` snapshot for `admit_read`.
 pub(crate) fn build_admission(
     sample: &ClockSample,
     current: bool,

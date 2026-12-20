@@ -467,7 +467,6 @@ impl HostContext {
                 .transpose()?
                 .unwrap_or(Value::Null),
         )?;
-        // Sent intent is not an unsent draft: pause/mode/config generations do not suppress bookkeeping.
         if let Some(mut current) = self.store.operation(effect.op.id)?
             && current.state == "dispatching"
             && current.binding_revision == effect.op.binding_revision
@@ -572,8 +571,6 @@ impl HostContext {
                 if submitted {
                     op.state = "retry".into();
                 }
-                // Actual server minima were already ingested with their original observation time.
-                // Only the classifier's no-minimum fallback is a new local retry delay.
                 let fallback = retry_after.is_none().then_some(after_seconds);
                 op.next_at = not_before(self.retry_delay(op.kind, fallback))
                     .max(self.store.operation_poll_timing(op.id)?.1);

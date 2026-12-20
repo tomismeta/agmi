@@ -1,4 +1,3 @@
-//! Pure interpretation of canonical local work evidence; never admission authority.
 use super::{Options, WorkTiming, fresh};
 use serde_json::{Value, json};
 
@@ -47,9 +46,6 @@ impl<'a> Finding<'a> {
         }
     }
 
-    /// Attach bounded typed witnesses without changing the classification.
-    /// Callers pass only canonical store evidence (blocker id lists, safe
-    /// read outcomes, retry-floor labels); nothing here re-decides admission.
     fn with(mut self, key: &str, value: Value) -> Self {
         if let Value::Object(fields) = &mut self.detail {
             fields.insert(key.to_owned(), value);
@@ -57,7 +53,6 @@ impl<'a> Finding<'a> {
         self
     }
 
-    /// Merge a prebuilt evidence object (flat scalar/array fields only).
     fn with_all(mut self, evidence: Value) -> Self {
         if let (Value::Object(fields), Value::Object(detail)) = (&mut self.detail, evidence) {
             fields.extend(detail);
@@ -116,14 +111,10 @@ fn timestamp(value: &Value) -> Option<i64> {
     value.as_i64().filter(|time| *time >= 0)
 }
 
-/// A retained deadline schedules future work only while it stays ahead of
-/// now. Expired timestamps are stale evidence, never a revived promise.
 fn future(value: &Value, at: i64) -> Option<i64> {
     timestamp(value).filter(|time| *time > at)
 }
 
-/// Which journal operations the store says must clear, carried verbatim from
-/// the canonical admission projection. Health never recomputes membership.
 fn blocker_evidence(detail: &Value) -> Value {
     json!({
         "blocker_ids": detail.get("blocker_ids").cloned().unwrap_or(Value::Null),
@@ -142,13 +133,10 @@ fn request_floor_kind(basis: &Value) -> &'static str {
     }
 }
 
-/// Shared discovery-dependency vocabulary emitted in `read_dependency` and consumed
-/// by `managed_health_wait`. Excludes bound operation (`job`/`receipt`) and `identity` reads.
 pub(super) fn is_discovery_dependency(dep: &str) -> bool {
     matches!(dep, "challenge" | "assignments" | "assignment")
 }
 
-/// Label the wait selected from the persisted admission deadlines.
 pub(super) fn floor_kind(reason: &str, basis: &Value) -> Option<&'static str> {
     match reason {
         "operation_retry_minimum" => Some("operation_minimum"),
@@ -160,8 +148,6 @@ pub(super) fn floor_kind(reason: &str, basis: &Value) -> Option<&'static str> {
     }
 }
 
-/// Keep sourced read restrictions distinct from local and legacy waits.
-/// The store's `next_at` remains the effective deadline.
 fn read_retry_evidence(row: &Value, at: i64) -> Value {
     let ahead = |field: &str| future(&row[field], at);
     let server = ahead("server_not_before").max(ahead("shared_server_not_before"));
@@ -256,8 +242,6 @@ fn bound_observation(work: &Value) -> Option<&Value> {
         .then_some(observed)
 }
 
-/// Keep the latest missing outcome bound to the operation it describes, even
-/// when a different operation or an admission timer wins the next-step vote.
 fn required_missing<'a>(status: &'a Value, name: &str, at: i64) -> Option<&'a Value> {
     let mut selected = None;
     for row in status["pending_work"]
@@ -389,8 +373,6 @@ fn controller(status: &Value, at: i64, stale: Option<u64>) -> (Option<bool>, Fin
     (Some(true), core_reason("controller_recent"))
 }
 
-/// Store decides how much must clear and which rows count. Health only assesses
-/// whether those exact blockers have a bound recovery path, never its success.
 fn release_path<'a>(
     status: &'a Value,
     name: &str,
@@ -482,8 +464,6 @@ fn release_path<'a>(
             uncertain += 1;
         }
     }
-    // Every outcome carries the store's own blocker list so the operator can
-    // see which journal operations actually hold the lane.
     let truncated = truncated_reads || detail["blocker_ids_truncated"] == true;
     if automatic >= needed {
         let next = selected.and_then(|row| future(&row["not_before"], at));
@@ -561,8 +541,6 @@ fn blocker<'a>(
         }
         "lane_paused" => Finding::blocked(reason, "resume"),
         reason if let Some(kind) = floor_kind(reason, &detail["restriction_basis"]) => {
-            // The primary reason can be an earlier operation-level check.
-            // A later request restriction still prevents reaching eligibility.
             let primary = future(&detail["not_before"], at).or(future(&detail["next_at"], at));
             let request = future(&detail["request_restriction_at"], at);
             match primary.max(request) {
@@ -735,7 +713,6 @@ fn lane<'a>(
             detail: json!({}),
         };
     }
-    // Current admission blockers outrank background job/receipt maintenance.
     if !read_only
         && work["admission"]["allowed"] == false
         && matches!(action, "read_job" | "read_receipt")
@@ -743,8 +720,6 @@ fn lane<'a>(
         return blocker(status, name, work, &work["admission"], at, stale, timing)
             .unwrap_or_else(|| Finding::unknown("admission_recovery_unproven"));
     }
-    // A bound original can be reconciled even when policy forbids a distinct
-    // risk-admitted retry. Never equate disabling retries with disabling reads.
     if !read_only && matches!(action, "read_job" | "read_receipt") {
         let purpose = if action == "read_job" {
             "job"
@@ -880,84 +855,74 @@ fn lane<'a>(
     {
         return Finding::unknown("judge_cap_coverage_unproven");
     }
-    if !read_only && model.is_object() {
-        // Assignment-specific failures do not fence other eligible judgments.
-        // Only current-route setup/auth evidence applies across assignments.
-        if ((name == "answer"
+    if !read_only
+        && model.is_object()
+        && ((name == "answer"
             && model["scope"] == "current_work"
             && lane_observation_fresh(status, name, at, stale) == Some(true))
             || (name == "judge"
                 && model["scope"] == "current_work"
                 && !complete
                 && !runnable_judgment))
-            && matches!(
-                model["state"].as_str(),
-                Some(
-                    "model_unknown"
-                        | "superseded_model_unknown"
-                        | "abandoned_model"
-                        | "rejected"
-                        | "retry_model"
-                        | "prelaunch_failed"
-                )
+        && matches!(
+            model["state"].as_str(),
+            Some(
+                "model_unknown"
+                    | "superseded_model_unknown"
+                    | "abandoned_model"
+                    | "rejected"
+                    | "retry_model"
+                    | "prelaunch_failed"
             )
-        {
-            if model["blocker"] == "model_budget_exhausted" {
-                return Finding::blocked(
-                    "model_attempt_budget_exhausted",
-                    "inspect_model_attempts",
-                );
-            }
-            if matches!(
-                model["blocker"].as_str(),
-                Some("model_uncertain_retry_disabled" | "model_uncertain_replacement_exhausted")
-            ) {
-                return Finding::blocked(
-                    model["blocker"].as_str().unwrap(),
-                    "inspect_model_attempts",
-                );
-            }
-            if model["blocker"] == "model_preparation_reserved" {
-                return Finding::automatic("model_preparation_reserved", "await_model", None);
-            }
-            match model["retry_eligible"].as_bool() {
-                Some(true) => {
-                    let preparation =
-                        Finding::automatic("model_retry_eligible", "retry_model", None);
-                    if work["admission"]["allowed"] == true {
-                        return preparation;
-                    }
-                    let mut gate =
-                        blocker(status, name, work, &work["admission"], at, stale, timing)
-                            .unwrap_or_else(|| Finding::unknown("admission_recovery_unproven"));
-                    if super::lane_policy(status, name)["preparation"]["while_blocked"] == true {
-                        gate = gate.with(
-                            "independent_preparation",
-                            json!(model["operation_id"].as_i64()),
-                        );
-                    }
-                    return gate;
+        )
+    {
+        if model["blocker"] == "model_budget_exhausted" {
+            return Finding::blocked("model_attempt_budget_exhausted", "inspect_model_attempts");
+        }
+        if matches!(
+            model["blocker"].as_str(),
+            Some("model_uncertain_retry_disabled" | "model_uncertain_replacement_exhausted")
+        ) {
+            return Finding::blocked(model["blocker"].as_str().unwrap(), "inspect_model_attempts");
+        }
+        if model["blocker"] == "model_preparation_reserved" {
+            return Finding::automatic("model_preparation_reserved", "await_model", None);
+        }
+        match model["retry_eligible"].as_bool() {
+            Some(true) => {
+                let preparation = Finding::automatic("model_retry_eligible", "retry_model", None);
+                if work["admission"]["allowed"] == true {
+                    return preparation;
                 }
-                Some(false) if timestamp(&model["next_at"]).is_some() => {
-                    if work["admission"]["allowed"] != true {
-                        return blocker(status, name, work, &work["admission"], at, stale, timing)
-                            .unwrap_or_else(|| Finding::unknown("admission_recovery_unproven"));
-                    }
-                    let next = future(&model["next_at"], at);
-                    return if let Some(next) = next {
-                        Finding::automatic("model_retry_backoff", "retry_model", Some(next))
-                    } else {
-                        Finding::unknown("model_retry_evidence_unavailable")
-                    };
+                let mut gate = blocker(status, name, work, &work["admission"], at, stale, timing)
+                    .unwrap_or_else(|| Finding::unknown("admission_recovery_unproven"));
+                if super::lane_policy(status, name)["preparation"]["while_blocked"] == true {
+                    gate = gate.with(
+                        "independent_preparation",
+                        json!(model["operation_id"].as_i64()),
+                    );
                 }
-                Some(false) if model["state"] == "model_unknown" => {
-                    return Finding::blocked("model_uncertain", "recover_model");
-                }
-                Some(false) => {
-                    return Finding::blocked("model_retry_unavailable", "inspect_model_attempts");
-                }
-                None => return Finding::unknown("model_retry_evidence_unavailable"),
+                return gate;
             }
+            Some(false) if timestamp(&model["next_at"]).is_some() => {
+                if work["admission"]["allowed"] != true {
+                    return blocker(status, name, work, &work["admission"], at, stale, timing)
+                        .unwrap_or_else(|| Finding::unknown("admission_recovery_unproven"));
+                }
+                let next = future(&model["next_at"], at);
+                return if let Some(next) = next {
+                    Finding::automatic("model_retry_backoff", "retry_model", Some(next))
+                } else {
+                    Finding::unknown("model_retry_evidence_unavailable")
+                };
+            }
+            Some(false) if model["state"] == "model_unknown" => {
+                return Finding::blocked("model_uncertain", "recover_model");
+            }
+            Some(false) => {
+                return Finding::blocked("model_retry_unavailable", "inspect_model_attempts");
+            }
+            None => return Finding::unknown("model_retry_evidence_unavailable"),
         }
     }
     if name == "judge"
@@ -1254,8 +1219,6 @@ pub(super) fn project(status: &Value, options: Options, at: i64) -> (Value, Valu
         } else {
             Finding::unknown("effective_policy_unavailable")
         };
-        // Preserve independently known lane blockers through a verified restart.
-        // Stop-only recommendations can then be qualified without losing them.
         if controller.reason == "controller_stopped"
             && rank(finding.status) < rank(controller.status)
             && mode(status, name) != Some("off")
@@ -1321,8 +1284,6 @@ pub(super) fn project(status: &Value, options: Options, at: i64) -> (Value, Valu
     (work, root)
 }
 
-/// Single authoritative operational-replacement mapping shared by `qualify_operational`
-/// and `lane_intervention_uses_synthetic_checked_at` (zero duplicated match tables).
 fn operational_replacement_finding<'a>(
     state: &str,
     reason: &'a str,
@@ -1384,10 +1345,6 @@ fn operational_replacement_finding<'a>(
     }
 }
 
-/// Single source of truth shared with `status --watch` transition deduplication:
-/// returns `true` ONLY when `qualify_operational` actually synthesized `lane_intervention`
-/// with `observed_at = checked_at` (and `evidence_fresh = null`) from `component`'s primary
-/// operational reason — never matching durable heartbeat clocks on non-replaced findings.
 pub fn lane_intervention_uses_synthetic_checked_at(
     component: &Value,
     lane_intervention: &Value,
@@ -1396,8 +1353,6 @@ pub fn lane_intervention_uses_synthetic_checked_at(
     if lane_intervention.get("observed_at").and_then(Value::as_i64) != Some(checked_at) {
         return false;
     }
-    // `qualify_operational` always passes `None` to `Finding::value`, setting `evidence_fresh`
-    // to `null` (whereas `project()` populates `Some(bool)` when a durable heartbeat is present).
     if lane_intervention
         .get("evidence_fresh")
         .is_some_and(|v| !v.is_null())
@@ -1427,8 +1382,6 @@ pub fn lane_intervention_uses_synthetic_checked_at(
             .is_none_or(|a| a == expected.action)
 }
 
-/// Reconcile action guidance with the shared readiness result. Background
-/// recovery stays visible separately and never wins the primary recommendation.
 pub(super) fn qualify_operational(report: &mut Value, status: &Value) {
     let observed = report["checked_at"].as_i64();
     for name in LANES {
@@ -1569,7 +1522,6 @@ fn select(root: &mut Value, finding: &Value) {
     }
 }
 
-/// Core first, then stable lane order. Qualifications always precede CLI actions.
 fn reduce(root: &mut Value, work: &Value, core: &Value, modes: &Value, paused: &Value) {
     select(root, core);
     root["owner"] = json!("controller");
@@ -1658,8 +1610,6 @@ pub(super) fn qualify_disk(report: &mut Value, code: &str) {
     let low = code == "state_disk_space_low";
     let root = &mut report["intervention"];
     let core = &mut root["controller"];
-    // A measurement is not a new controller observation. Known core blockers
-    // retain their evidence; low disk precedes an otherwise equivalent start.
     if core["ready"] != false || (low && core["reason"] == "controller_stopped") {
         core["ready"] = if low { json!(false) } else { Value::Null };
         core["reason"] = json!(code);

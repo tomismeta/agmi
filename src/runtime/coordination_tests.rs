@@ -267,7 +267,6 @@ async fn overdue_inventory_is_assessed_before_refresh_and_skips_cooled_candidate
             && !runtime.any_handles()
     })
     .await;
-    // A successful inventory may take longer than the ordinary poll interval.
     runtime.ctx.store.defer_until(LaneId::Judge, 0).unwrap();
     assert!(runtime.discovery_allowed(LaneId::Judge).unwrap());
     runtime.plan().unwrap();
@@ -446,8 +445,6 @@ async fn lane_observations_are_attributed_and_cannot_roll_answer_epoch_backward(
 
 #[tokio::test]
 async fn external_admission_contention_defers_once_without_an_attempt_or_wait() {
-    // Shutdown drains process-global native scratch; unrelated model tests must
-    // not turn this runtime's admission-deferral bound into their cleanup wait.
     const ISOLATED: &str = "AGMI_TEST_ISOLATED_ADMISSION_CONTENTION";
     const RECEIPT: &str = "AGMI_TEST_ADMISSION_CONTENTION_RECEIPT";
     if std::env::var_os(ISOLATED).is_none() {
@@ -1407,7 +1404,6 @@ fn once_model_admission_intersects_entry_counts_uncertainty_and_retry_deadlines(
         Some("model_uncertain_retry_disabled")
     );
 
-    // A retry becoming due after entry is not part of this finite invocation.
     runtime
         .once
         .as_mut()
@@ -1522,7 +1518,6 @@ async fn ambiguous_503_answer_dispatch_fences_unknown_without_same_operation_rep
         assert_eq!(unknown["retry_decision"], "fenced_unknown");
         assert_eq!(unknown["retry_reason"], "duplicate_risk_fenced");
 
-        // Strict policy with an uncertain answer must never automatically replay the operation.
         identity(&mut runtime, &listener).await;
         assert!(runtime.lanes.answer.ready.is_none());
         runtime.plan().unwrap();
@@ -1687,7 +1682,6 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
         no_discovery(&runtime);
         identity(&mut runtime, &listener).await;
 
-        // 1. Initial Answer dispatch suffers ambiguous 503 invalid JSON -> unknown.
         let original = prepared_answer(&mut runtime, 0);
         offer_ready_answer(&mut runtime, &original);
         runtime.arbitrate().unwrap();
@@ -1707,7 +1701,6 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
             "unknown"
         );
 
-        // 2. Policy-authorized linked retry reuses the captured payload and dispatches.
         identity(&mut runtime, &listener).await;
         let observed = observation(&runtime, LaneId::Answer);
         let retry = {
@@ -1731,7 +1724,6 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
         assert_eq!(sent["answer"], "canonical burning");
 
         if retry_succeeds {
-            // Late job binding followed by bound-job inclusion settles the linked retry.
             reply(retry_stream, 202, None, json!({"job_id":"late-retry-job"})).await;
             collect_until(&mut runtime, |runtime| runtime.effect.is_none()).await;
             {
@@ -1767,7 +1759,6 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
             })
             .await;
 
-            // Original stays honestly unknown; accepted retry blocks any further retry despite max_attempts=3.
             let original_after = runtime.ctx.store.operation(original.id).unwrap().unwrap();
             assert_eq!(original_after.state, "unknown");
             assert!(original_after.job_id.is_none() && original_after.txid.is_none());
@@ -1796,7 +1787,6 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
             );
             assert!(services.preparation().unwrap().is_none());
         } else {
-            // Second ambiguous 503 exhausts max_answer_attempts_per_epoch=2; no 3rd attempt admitted.
             retry_stream.write_all(bad_503.as_bytes()).await.unwrap();
             retry_stream.shutdown().await.unwrap();
             drop(retry_stream);
@@ -1829,7 +1819,6 @@ async fn linked_answer_retry_guards_acceptance_and_budget_while_original_stays_u
             assert!(services.preparation().unwrap().is_none());
         }
 
-        // Verify lineage and sanitized diagnostics in projected logs for both original and retry.
         assert_eq!(runtime.ctx.store.database_identity().unwrap().1, 2);
         let events = runtime.ctx.store.events(50).unwrap();
         let rows = events.as_array().unwrap();
@@ -1885,7 +1874,6 @@ fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_
     runtime.ctx.origin_policy_revision = protocol.origin_plan().effective_revision().to_owned();
     runtime.ctx.protocol = Arc::new(protocol);
 
-    // Initial refresh persists empty origins list before any traffic.
     runtime.refresh_runtime_state(false).unwrap();
     let initial = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
     assert_eq!(initial["origin_delivery"]["enabled"], true);
@@ -1897,8 +1885,6 @@ fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_
         initial["origin_delivery"]
     );
 
-    // Repeated healthy primary-only traffic advances in-memory counters without bumping
-    // delivery_generation, so immediate refresh_runtime_state must NOT perform per-request writes.
     let t0 = Instant::now();
     for (offset, wall) in [(0u64, 1000i64), (5, 1005)] {
         let mut attempt = runtime
@@ -1925,7 +1911,6 @@ fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_
         "healthy primary traffic must not rewrite runtime_policy before heartbeat is due"
     );
 
-    // Once the bounded heartbeat interval elapses, heartbeat refreshes persisted origin_delivery.
     if let Some((_, last_written)) = &mut runtime.ctx.last_runtime_state {
         *last_written = last_written
             .checked_sub(Duration::from_secs(5))
@@ -1942,7 +1927,6 @@ fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_
         1005
     );
 
-    // Failover to mirror bumps delivery_generation -> immediate persist on next refresh.
     let mut failover = runtime
         .ctx
         .protocol
@@ -1976,7 +1960,6 @@ fn healthy_and_sticky_mirror_origin_delivery_refreshes_on_heartbeat_without_per_
         1
     );
 
-    // Subsequent sticky-mirror traffic waits for heartbeat (no per-request churn) and then refreshes.
     let mut sticky = runtime
         .ctx
         .protocol
@@ -2033,7 +2016,6 @@ async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_e
     let (_temp, mut runtime, _stop) = fixture_with(config);
     identity(&mut runtime, &listener).await;
 
-    // Seed a due historical bound job AND a prepared answer in the same Answer lane.
     let _hist = seed_bound(&mut runtime, LaneId::Answer, "7:old-fp", "hist-job-wave2");
     let control = runtime.ctx.store.control().unwrap();
     let input = Input {
@@ -2065,8 +2047,6 @@ async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_e
         .unwrap();
     }
 
-    // 1. Foreground-first planning: preflight discovery (/api/challenge) must be assigned a
-    //    strictly lower request sequence than background reconciliation (/api/jobs/hist-job-wave2).
     runtime.plan().unwrap();
     let disc_seq = runtime
         .lanes
@@ -2107,8 +2087,6 @@ async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_e
     })
     .await;
 
-    // 2. While discovery is backed off after 503, repeated plan() calls record a SINGLE
-    //    deduplicated prepared_awaiting_preflight_backoff event without bumping work_revision.
     let work_rev_before = runtime.ctx.store.work_revision().unwrap();
     runtime.plan().unwrap();
     runtime.plan().unwrap();
@@ -2132,8 +2110,6 @@ async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_e
         "wait transition must never bump work_revision"
     );
 
-    // 3. Clear discovery backoff & deliver an epoch-9 challenge -> prepared epoch-8 answer
-    //    retires with typed supersession_reason="epoch_changed".
     {
         let db =
             rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -2182,8 +2158,6 @@ async fn wave2_foreground_first_wait_transitions_and_typed_supersession_end_to_e
 #[tokio::test]
 async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_restriction_and_paced_judge()
  {
-    // 1. W2-01: Foreground Mine discovery write during runtime.plan() must NOT invalidate
-    //    shared ReconciliationPass and bypass Mine's 14-day missing-job retirement.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
@@ -2207,8 +2181,6 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
             .max_unresolved_operations = crate::config::CountLimit::Unbounded;
         let (_temp, mut runtime, _stop) = fixture_with(config);
         identity(&mut runtime, &listener).await;
-        // Disable Answer foreground discovery so Answer only evaluates reconciliation, while
-        // Mine's foreground discovery IS due and will write `read_state` during Pass 1!
         let at = now();
         let ans_rev = runtime.ctx.config.lane_revision(LaneId::Answer).unwrap();
         let mine_rev = runtime.ctx.config.lane_revision(LaneId::Mine).unwrap();
@@ -2275,8 +2247,6 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
                 rusqlite::params![auth_epoch, acct_gen, at - 5],
             )
             .unwrap();
-            // Answer has a 2-day delayed missing job (would populate ReconciliationPass stamp).
-            // Mine has a 15-day retired missing job (must receive ZERO polls!).
             let prov_ans = json!({
                 "reconciliation": {
                     "binding_revision": 1,
@@ -2321,13 +2291,11 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
             .unwrap();
         }
         runtime.plan().unwrap();
-        // Verify Mine foreground discovery actually launched (wrote read_state before Phase 2).
         let (_disc_stream, disc_path) = accept(&listener).await;
         assert!(
             disc_path.contains("challenge"),
             "Mine foreground discovery must have launched: {disc_path}"
         );
-        // And NEITHER delayed Answer NOR 14d retired Mine job polled!
         assert!(
             runtime.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Mine)]
                 .reads
@@ -2342,8 +2310,6 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
         );
     }
 
-    // 2. W2-07: Active Endpoint::Answer restriction must record prepared_awaiting_effect_restriction,
-    //    not be shadowed by generic prepared_awaiting_admission.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
@@ -2413,8 +2379,6 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
         );
     }
 
-    // 3. W2-09: Paced Judge prepared preflight (`fresh_pace` active -> JudgeAction::Idle) with
-    //    discovery backoff must record prepared_awaiting_preflight_backoff (not preflight_read).
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::default();
@@ -2465,8 +2429,6 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
         );
     }
 
-    // 4. W2-03: Pending Answer model retirement on epoch change persists typed supersession_reason
-    //    atomically inside finish_model_attempt_with_diagnostics.
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
@@ -2527,7 +2489,6 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
             .key
             .operation
             .operation_id;
-        // Now trigger revalidation via a live epoch-9 challenge -> must retire pending with epoch_changed!
         runtime.plan().unwrap();
         let (stream, path) = accept(&listener).await;
         assert!(

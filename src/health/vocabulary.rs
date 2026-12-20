@@ -1,6 +1,3 @@
-//! Canonical closed vocabulary for health, doctor, and updater readiness boundaries.
-//! Shared directly between `health` and `update` so subprocess projections cannot drift.
-
 pub(crate) const DIAGNOSTIC_REASONS: &[&str] = &[
     "not_initialized",
     "local_evidence_unavailable",

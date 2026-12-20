@@ -76,8 +76,6 @@ fn wait_fd_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn wait_fd_readable(fd: libc::c_int, timeout: Duration) -> io::Result<bool> {
-    // macOS/BSD `poll(2)` does not support `/dev/tty` and immediately returns
-    // `POLLNVAL`, so keep `select(2)` on non-Linux Unix targets.
     if fd < 0 || (fd as usize) >= libc::FD_SETSIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

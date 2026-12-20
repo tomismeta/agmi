@@ -132,7 +132,6 @@ impl MineLane {
         else {
             return Ok(None);
         };
-        // Targeted read may withdraw active idle relaxation (never grant or rebase).
         services.withdraw_ordinary_idle_extension()?;
         let binding = services.binding(&op)?;
         if !services.draft_current(&binding)? {

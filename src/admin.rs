@@ -1,4 +1,3 @@
-//! Local, private administration. No journal initialization, provider or network calls.
 use crate::capability::LaneId;
 use crate::config::{
     Config, LoadedOriginPolicy, OriginFallbackPolicy, resolve_path, validate_guidance_bytes,
@@ -70,7 +69,6 @@ pub(crate) fn error_code(error: &anyhow::Error) -> Option<&'static str> {
     error_details(error).map(|(code, _)| code)
 }
 
-/// Canonical typed code and static public message for all administration errors.
 pub fn error_details(error: &anyhow::Error) -> Option<(&'static str, &'static str)> {
     if error.is::<RevisionConflict>() {
         Some((
@@ -84,7 +82,6 @@ pub fn error_details(error: &anyhow::Error) -> Option<(&'static str, &'static st
     }
 }
 
-/// Report only the revision observed during comparison and source-defined selectors.
 pub fn revision_conflict_details(error: &anyhow::Error) -> Option<Value> {
     let conflict = error.downcast_ref::<RevisionConflict>()?;
     let (flag, revision_field, refresh) = match conflict.field {
@@ -127,7 +124,6 @@ fn check_revision(
     if expected == actual.as_str() {
         return Ok(actual);
     }
-    // Direct admin callers need not have passed the CLI's selector validation.
     let guidance = guidance.and_then(|(kind, layer)| {
         let kind = match kind {
             "answer" => LaneId::Answer,
@@ -159,7 +155,6 @@ fn check_input(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Canonicalize only the parent: the target itself must never follow a symlink.
 fn absolute_target(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().ok_or_else(unsafe_file)?;
     let parent = path
@@ -223,8 +218,6 @@ impl DirectoryLock {
         if target.parent() == Some(self.path.as_path()) {
             Ok(None)
         } else {
-            // Never wait while holding a different directory: cross-referenced
-            // guidance files must not introduce an administration deadlock.
             Self::acquire(target, false).map(Some)
         }
     }
@@ -331,7 +324,6 @@ pub fn lock_config_directory(path: &Path) -> Result<ConfigDirectoryGuard> {
     })
 }
 
-/// Acquire the source directory before lane admission, sharing its finite deadline.
 pub fn lock_config_directory_until(
     path: &Path,
     deadline: std::time::Instant,
@@ -446,8 +438,6 @@ fn identity_guard(
     new: &Config,
     dry_run: bool,
 ) -> Result<(Vec<AccountAdmissionGuard>, Option<AccountLock>)> {
-    // Reject an initialized identity change before opening a candidate account gate.
-    // Recheck under the ordered guards: an initially fresh identity may become bound.
     check_identity_change(old, new)?;
     let mut guards = Vec::new();
     if !dry_run {
@@ -462,8 +452,6 @@ fn identity_guard(
             (new, old)
         };
         for (index, config) in [first, second].into_iter().enumerate() {
-            // An empty account cannot initialize a writer. Do not create a
-            // shared default-account gate while populating a fresh template.
             if config.network.address.is_empty() || (index == 1 && old_key == new_key) {
                 continue;
             }
@@ -713,8 +701,6 @@ fn defaults() -> Value {
 }
 fn patch_shape() -> Value {
     let mut shape = defaults();
-    // Optional objects have no enabled default, but their fields still belong
-    // to the patch allowlist. Config validation owns types and bounds.
     for lane in LaneId::ALL.map(LaneId::as_str) {
         shape["capabilities"][lane]["schedule"]["queued_job_polling"] =
             json!({"initial_seconds":1,"max_seconds":1});
@@ -1513,9 +1499,6 @@ pub fn apply_minepoa_mirror_with_guard(
         if let Some(g) = guard.as_mut() {
             g.cancel_before_effect()?;
         }
-        // Conservative safe ordering (never a fragile 2-file transaction):
-        // - Enable: authorize `.org` in config.toml first, then activate companion.
-        // - Disable: deactivate/update companion first, then remove `.org` trust.
         if enable {
             if config_changed && let Some(bytes) = &next_config_bytes {
                 lock.persist_file(&path, bytes)?;

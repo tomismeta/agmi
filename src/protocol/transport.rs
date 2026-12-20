@@ -8,8 +8,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Immutable dispatch cutoffs rechecked before any permitted pre-connect
-/// alternate-origin delivery of an effectful request.
 #[derive(Clone)]
 pub(crate) struct EffectDispatchCutoff {
     pub observation_admit_before: Option<Instant>,
@@ -75,7 +73,6 @@ pub(crate) struct RequestMeta {
     pub dispatch_sequence: Option<u64>,
 }
 
-// Private request/resource identifiers: deliberately not Debug or Deserialize.
 #[derive(Clone, Serialize)]
 #[non_exhaustive]
 pub(crate) struct RequestContext {
@@ -110,8 +107,6 @@ impl RequestContext {
             endpoint,
             method: endpoint.method().as_str().to_owned(),
             resource: parameter.map(str::to_owned),
-            // Job capabilities and bound receipts are account recovery, even
-            // where their route does not carry an X-Api-Key header.
             authenticated: endpoint.authenticated()
                 || matches!(endpoint, Endpoint::Job | Endpoint::Receipt),
             started_at: observed_now(),
@@ -154,11 +149,6 @@ struct HeaderRestrictionsInner {
     ingest_failed: AtomicBool,
 }
 
-// Intentionally no Drop acknowledgment: once a restriction is recorded on the
-// RetryAdmissionFence, only explicit post-persistence `acknowledge_fence()` may
-// release the pending counter. Dropping an un-ingested slot keeps secondary
-// failover fenced fail-closed.
-
 #[derive(Clone, Default)]
 pub(crate) struct HeaderRestrictionsSlot {
     inner: Arc<HeaderRestrictionsInner>,
@@ -181,7 +171,6 @@ impl HeaderRestrictionsSlot {
                 fence.note_restriction_received();
                 *pending = Some(Arc::clone(fence));
             } else {
-                // Generation still advances if a second restriction (e.g. body floor) arrives on the same slot.
                 fence.note_restriction_received();
                 fence.acknowledge_restriction_drained();
             }
@@ -196,8 +185,6 @@ impl HeaderRestrictionsSlot {
         self.inner.notify.notify_waiters();
     }
 
-    /// Take retained restriction evidence WITHOUT releasing the pending fence counter yet.
-    /// Call `acknowledge_fence()` only after durable persistence completes.
     pub(crate) fn take_evidence(&self) -> Vec<RestrictionEvidence> {
         self.inner
             .slot
@@ -206,8 +193,6 @@ impl HeaderRestrictionsSlot {
             .unwrap_or_default()
     }
 
-    /// Release the pending fence counter once retained evidence has been durably ingested.
-    /// Refuses to decrement the fence if this slot has been poisoned by an earlier ingest failure.
     pub(crate) fn acknowledge_fence(&self) {
         if self.inner.ingest_failed.load(Ordering::Acquire) {
             return;
@@ -219,9 +204,6 @@ impl HeaderRestrictionsSlot {
         }
     }
 
-    /// Retain/revoke fence ownership fail-closed when durable persistence of recorded
-    /// restriction evidence fails; latches terminal failure so later empty drains cannot
-    /// acknowledge or decrement `pending_restrictions`.
     pub(crate) fn poison_fence_on_ingest_failure(&self) {
         self.inner.ingest_failed.store(true, Ordering::Release);
         if let Ok(guard) = self.inner.pending_fence.lock()
@@ -306,8 +288,6 @@ pub(crate) enum HostedIdentityBody<'a> {
 }
 
 impl Response {
-    /// A complete successful identity body may omit its chain, but a supplied
-    /// chain must be valid before any account or chain mismatch is established.
     pub(crate) fn hosted_identity_body(
         &self,
         expected_address: Option<&str>,
@@ -400,8 +380,6 @@ impl RestrictionEvidence {
                 *endpoint == self.context.endpoint
                     && self.context.resource.as_deref() == Some(resource.as_str())
             }
-            // The transport alone captures this target from a validated queued
-            // response. Callers cannot retarget the scope or dispatch context.
             RestrictionProvenance::QueuedSubmission => {
                 *endpoint == Endpoint::Job
                     && matches!(
@@ -569,8 +547,6 @@ pub(super) fn observed_now() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-// Backoff origins round up so a whole-second deadline never retries early.
-// Observation timestamps round down; they must not appear to come from the future.
 pub(super) fn retry_observed_now() -> i64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)

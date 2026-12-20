@@ -1,6 +1,3 @@
-//! Pure, domain-free, inference-free circuit breaker, scoped outage classification,
-//! AIMD concurrency window, and route-filtering decision kernel (C3).
-
 #![forbid(unsafe_code)]
 
 pub type Tick = u64;
@@ -16,7 +13,6 @@ pub const AIMD_MAX_LIMIT: u8 = 6;
 pub const AIMD_CUT_SUPPRESS_MS: u64 = 15_000;
 pub const MAX_BUDGET_CAP: u8 = 5;
 
-/// Acquired-scope mask bits returned by [`claim_scopes`].
 pub const SCOPE_AGGREGATE: u8 = 1 << 0;
 pub const SCOPE_ORIGIN: u8 = 1 << 1;
 pub const SCOPE_CLASS: u8 = 1 << 2;
@@ -137,13 +133,6 @@ fn open_delay_ms(base_seconds: u64, stagger_seconds: u8) -> u64 {
     clamped_base.saturating_add(stagger).saturating_mul(1_000)
 }
 
-/// Total circuit-breaker transition kernel (`C.event`).
-///
-/// - Rejects stale generation, `seq == 0`, duplicate/older `seq <= last_applied_start_seq`.
-/// - `Neutral` and `Cancelled` are no-ops here (`HalfOpen` settlement uses only [`release_probe`]).
-/// - `HalfOpen` requires an exact `Some(owner)` match (`None` never matches `None`).
-/// - `open_immediately` opens from `Closed | Suspect` at `strikes=2, base=15s` (aggregate correlated path).
-/// - `HalfOpen` failed probe normalizes `strikes` (`0/1/2->3:30s`, `3->4:60s`, `4/5/255->5:90s`).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_event(
     breaker: Breaker,
@@ -235,7 +224,6 @@ pub fn apply_event(
     }
 }
 
-/// Claim a single elapsed, unowned `Open` breaker into `HalfOpen` (`C.claim`).
 pub fn claim_probe(breaker: Breaker, now: Tick, owner: u64) -> ClaimOutcome {
     if breaker.state == State::Open && breaker.owner.is_none() && now >= breaker.until {
         ClaimOutcome {
@@ -254,12 +242,6 @@ pub fn claim_probe(breaker: Breaker, now: Tick, owner: u64) -> ClaimOutcome {
     }
 }
 
-/// Atomic all-or-none multi-scope probe acquisition across `(aggregate, origin, class)` (`C.claim_scopes`).
-///
-/// - `Closed | Suspect` pass through unacquired (unchanged, bit unset in `acquired_mask`).
-/// - Every `Open` scope must be unowned and elapsed (`now >= until`) or the whole claim fails.
-/// - Any `HalfOpen` scope fails the whole claim.
-/// - If zero scopes require claiming (`acquired_mask == 0`), rejects cleanly (`won = false`).
 pub fn claim_scopes(
     aggregate: Breaker,
     origin: Breaker,
@@ -366,10 +348,6 @@ pub fn claim_scopes(
     }
 }
 
-/// Sent-aware probe release for neutral, no-evidence, cancelled, or dropped leases (`C.release`).
-///
-/// Requires `generation_matches && state == HalfOpen && breaker.owner == Some(owner)`.
-/// Unsent preserves existing elapsed `until`; sent rearms `Open` for `15s`.
 pub fn release_probe(
     breaker: Breaker,
     owner: u64,
@@ -393,11 +371,6 @@ pub fn release_probe(
     }
 }
 
-/// Pure observation-to-scope event router (`C.scope`).
-///
-/// - Any restricted response yields `(None, None, Neutral)`.
-/// - `Structured503` proves origin reachability (`Success`), localizes loss to class
-///   (`ServiceUnavailable`), and leaves AIMD `ConcurrencyWindow` strictly `Neutral`.
 pub fn route_observation_scope(kind: ObservationKind, restricted: bool) -> ScopeEvents {
     if restricted {
         return ScopeEvents {
@@ -435,9 +408,6 @@ pub fn route_observation_scope(kind: ObservationKind, restricted: bool) -> Scope
     }
 }
 
-/// Elective AIMD concurrency window transition (`C.window`).
-///
-/// Inductive invariant: `1 <= limit <= 6 && good < limit`.
 pub fn update_window(
     window: ConcurrencyWindow,
     now: Tick,
@@ -495,7 +465,6 @@ pub fn update_window(
     }
 }
 
-/// Filtered attempt budget calculation preserving `N` vs `N+1` stale-socket spare (`C.budget`).
 pub fn filtered_attempt_budget(
     original_count: u8,
     original_max: u8,
@@ -512,11 +481,6 @@ pub fn filtered_attempt_budget(
     active_count.saturating_add(spare).min(MAX_BUDGET_CAP)
 }
 
-/// Pairwise recent-overlap read candidate filter (`C.keep`).
-///
-/// Effects and the first eligible candidate are always kept. A non-first read alternate is
-/// suppressed iff BOTH the first candidate and the alternate have a valid nonfuture uncleared
-/// outage younger than `90s`.
 pub fn keep_candidate(
     is_effect: bool,
     is_first: bool,
@@ -534,11 +498,6 @@ pub fn keep_candidate(
     !(first_recent && cand_recent)
 }
 
-/// Correlated aggregate opening predicate across all configured origins (Section 5 H2).
-///
-/// - Multi-origin (`len >= 2`): true iff EVERY configured origin has a valid nonfuture uncleared
-///   failure strictly younger than `90s`.
-/// - Singleton (`len == 1`): requires the sole origin to have reached `Open` (2nd ordinary failure).
 pub fn is_correlated_aggregate_open(origin_breakers: &[Breaker], now: Tick) -> bool {
     match origin_breakers.len() {
         0 => false,
@@ -623,7 +582,6 @@ mod kani_proofs {
             breaker, event, now, seq, owner_opt, gen_ok, open_imm, stagger,
         );
 
-        // Stale gen, seq == 0, duplicate/older seq, Neutral/Cancelled never mutate.
         if !gen_ok
             || seq == 0
             || seq <= breaker.last_applied_start_seq
@@ -632,7 +590,6 @@ mod kani_proofs {
             assert_eq!(next, breaker);
         }
 
-        // Open transitions are always bounded within [15s, 90s] (before saturating add).
         if next.state == State::Open && breaker.state != State::Open {
             assert!(next.until >= now.saturating_add(15_000));
             assert!(next.until <= now.saturating_add(90_000));
@@ -640,7 +597,6 @@ mod kani_proofs {
             assert!(next.strikes >= 2 && next.strikes <= MAX_STRIKES);
         }
 
-        // Correlated aggregate open predicate checks: 1+1 <90s opens; 2-on-one-origin denied.
         let o0 = any_breaker();
         let o1 = any_breaker();
         let corr = is_correlated_aggregate_open(&[o0, o1], now);
@@ -648,7 +604,6 @@ mod kani_proofs {
             assert!(!corr);
         }
 
-        // Required covers
         kani::cover!(
             breaker.state == State::Closed
                 && !open_imm
@@ -738,7 +693,6 @@ mod kani_proofs {
         let scoped = claim_scopes(agg, origin, class, now, owner);
         if scoped.won {
             assert!(scoped.acquired_mask != 0);
-            // Competing claim before release must fail.
             let retry = claim_scopes(
                 scoped.aggregate,
                 scoped.origin,
@@ -748,7 +702,6 @@ mod kani_proofs {
             );
             assert!(!retry.won);
 
-            // Releasing every acquired scope with matching owner clears HalfOpen back to Open.
             let r_agg = if (scoped.acquired_mask & SCOPE_AGGREGATE) != 0 {
                 release_probe(scoped.aggregate, owner, true, sent, now)
             } else {
@@ -792,7 +745,6 @@ mod kani_proofs {
             assert_eq!(scoped.class, class);
         }
 
-        // Release and HalfOpen event ownership invariants.
         let b = any_breaker();
         let rel = release_probe(b, owner, gen_ok, sent, now);
         if !gen_ok || b.state != State::HalfOpen || b.owner != Some(owner) {
@@ -807,7 +759,6 @@ mod kani_proofs {
             }
         }
 
-        // None never matches None on HalfOpen.
         let none_half = Breaker {
             state: State::HalfOpen,
             owner: None,
@@ -819,7 +770,6 @@ mod kani_proofs {
             none_half
         );
 
-        // Matching owner Success closes HalfOpen.
         let owned_half = Breaker {
             state: State::HalfOpen,
             owner: Some(owner),
@@ -893,7 +843,6 @@ mod kani_proofs {
             assert_eq!(routed.origin_event, Some(Event::Success));
             assert_eq!(routed.class_event, Some(Event::ServiceUnavailable));
             assert_eq!(routed.window_event, Event::Neutral);
-            // Structured 503 with limit=1 must leave window at limit=1 (neither cut nor credit).
             let w1 = ConcurrencyWindow {
                 limit: 1,
                 good: 0,
@@ -903,7 +852,6 @@ mod kani_proofs {
             assert_eq!(w1_next, w1);
         }
 
-        // Stale sequence never mutates origin or unrelated origin.
         let b = any_breaker();
         let seq: u64 = kani::any();
         if seq == 0 || seq <= b.last_applied_start_seq {
@@ -1127,25 +1075,21 @@ mod tests {
     #[test]
     fn breaker_open_ladder_and_correlated_aggregate_opening() {
         let b0 = Breaker::new();
-        // Strike 1 at t=0 -> Suspect
         let b1 = apply_event(b0, Event::Outage, 0, 1, None, true, false, 0);
         assert_eq!(b1.state, State::Suspect);
         assert_eq!(b1.strikes, 1);
         assert_eq!(b1.last_failure, Some(0));
 
-        // Strike 2 at t=89_000 -> Open until 104_000 (15s)
         let b2 = apply_event(b1, Event::Outage, 89_000, 2, None, true, false, 0);
         assert_eq!(b2.state, State::Open);
         assert_eq!(b2.strikes, 2);
         assert_eq!(b2.until, 104_000);
 
-        // Expiry boundary: t=90_000 stays Suspect(1)
         let expired = apply_event(b1, Event::Outage, 90_000, 2, None, true, false, 0);
         assert_eq!(expired.state, State::Suspect);
         assert_eq!(expired.strikes, 1);
         assert_eq!(expired.last_failure, Some(90_000));
 
-        // Failed probe ladder: 2->3(30s), 3->4(60s), 4->5(90s), 5->5(90s), 255->5(90s)
         for (start_strikes, exp_strikes, exp_base_ms) in [
             (0u8, 3u8, 30_000u64),
             (1, 3, 30_000),
@@ -1170,7 +1114,6 @@ mod tests {
             assert!(failed.owner.is_none());
         }
 
-        // Correlated 1+1 <90s vs isolated 2-on-one-origin
         let o0_suspect = apply_event(
             Breaker::new(),
             Event::Outage,
@@ -1216,22 +1159,16 @@ mod tests {
         assert!(w.valid());
         let w = update_window(w, 10_000, Event::Outage, false);
         assert_eq!((w.limit, w.good, w.last_cut), (3, 0, Some(10_000)));
-        // Success inside window increments good
         let w = update_window(w, 11_000, Event::Success, false);
         assert_eq!((w.limit, w.good), (3, 1));
-        // Second outage within 15s clears good without cutting limit
         let w = update_window(w, 24_999, Event::Outage, false);
         assert_eq!((w.limit, w.good, w.last_cut), (3, 0, Some(10_000)));
-        // Outage at +15s cuts 3->1
         let w = update_window(w, 25_000, Event::Outage, false);
         assert_eq!((w.limit, w.good, w.last_cut), (1, 0, Some(25_000)));
-        // Structured 503 (Neutral) at limit=1 stays limit=1
         let w = update_window(w, 26_000, scoped.window_event, false);
         assert_eq!((w.limit, w.good), (1, 0));
-        // Success while aggregate_open stays 1
         let w = update_window(w, 27_000, Event::Success, true);
         assert_eq!((w.limit, w.good), (1, 0));
-        // Success when !aggregate_open increments 1->2
         let w = update_window(w, 28_000, Event::Success, false);
         assert_eq!((w.limit, w.good), (2, 0));
     }
@@ -1252,18 +1189,15 @@ mod tests {
             ..open_due
         };
 
-        // All closed/suspect -> rejected (empty required set)
         let empty = claim_scopes(closed, closed, closed, 20_000, 1);
         assert!(!empty.won);
         assert_eq!(empty.acquired_mask, 0);
 
-        // Partial unavailable -> atomic rollback
         let denied = claim_scopes(open_due, open_future, closed, 20_000, 1);
         assert!(!denied.won);
         assert_eq!(denied.aggregate, open_due);
         assert_eq!(denied.origin, open_future);
 
-        // Eligible pair + pass-through class -> acquires exact mask
         let won = claim_scopes(open_due, open_due, closed, 20_000, 42);
         assert!(won.won);
         assert_eq!(won.acquired_mask, SCOPE_AGGREGATE | SCOPE_ORIGIN);
@@ -1271,7 +1205,6 @@ mod tests {
         assert_eq!(won.aggregate.owner, Some(42));
         assert_eq!(won.class.state, State::Closed);
 
-        // Unsent release preserves elapsed until; sent release rearms +15s
         let unsent = release_probe(won.aggregate, 42, true, false, 20_000);
         assert_eq!(unsent.state, State::Open);
         assert_eq!(unsent.until, 16_000);

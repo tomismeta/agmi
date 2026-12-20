@@ -1,4 +1,3 @@
-//! Native lane controllers receive only role-bound services. Account authority stays in host.
 use crate::capability::LaneId;
 use crate::config::Mode;
 use crate::protocol::{

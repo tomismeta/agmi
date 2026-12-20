@@ -345,7 +345,6 @@ pub fn status_compact(config_path: &Path, config: &Config) -> Result<Value> {
     Ok(status)
 }
 
-/// Local metadata only: never initializes a journal or contacts the network.
 pub fn reads(config: &Config) -> Result<Value> {
     match Store::read_only(config)? {
         Some(store) => store.reads_projection(),
@@ -522,8 +521,6 @@ fn probe_drain_once(
         }
     }
 
-    // W5B-02: bracket spool inspection with a fresh journal control observation so
-    // a concurrent resume or new dispatch during spool probing cannot yield a false drain.
     if !seen_spools.is_empty() {
         match Store::read_only(config)
             .ok()
@@ -539,9 +536,6 @@ fn probe_drain_once(
                 let prev_spools = seen_spools.len();
                 seen_spools.extend(post.spool_dirs);
                 if seen_spools.len() > prev_spools {
-                    // W5B-03: a spool directory first discovered by the post-spool bracket
-                    // has not yet been inspected; invalidate this idle proof so the next
-                    // iteration probes it (or fails closed as indeterminate at deadline).
                     report.indeterminate = true;
                 }
             }
@@ -559,8 +553,6 @@ fn probe_phase1_fenced(
     expected_db_id: &str,
     seen_spools: &mut std::collections::BTreeSet<PathBuf>,
 ) -> (DrainProbeReport, bool) {
-    // W5B-04: synchronize with Answer lane admission while UpdateDrainFence is held,
-    // matching `update.rs` so an in-flight AnswerLoop commit cannot slip past an idle probe.
     let answer_gate = match crate::store::LaneAdmissionGuard::try_acquire_with_timeout(
         config,
         LaneId::Answer,
@@ -584,12 +576,8 @@ fn probe_phase1_fenced(
     (report, false)
 }
 
-/// Gracefully drain active AnswerLoop, native, and spool work before committing durable
-/// `paused = true`, without holding outer managed/config locks across the drain sleep.
 pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<Value> {
     let initial_config = Config::load_metadata(config_path)?;
-    // W5B-01: if journal does not exist yet, initialize it paused under locks, drop locks,
-    // and pass through the common verification path so configured spools are still checked.
     let store = match Store::read_only(&initial_config)? {
         Some(store) => store,
         None => {
@@ -609,8 +597,6 @@ pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<
         initial_snap.spool_dirs.into_iter().collect();
     drop(store);
 
-    // Phase 1: hold shared UpdateDrainFence so new AnswerLoop launches wait while any
-    // in-flight AnswerLoop run finishes cleanly without a premature generation bump.
     let fence = crate::lifecycle::acquire_update_drain_fence(&initial_config.state_dir)?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(drain_seconds);
 
@@ -624,8 +610,6 @@ pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<
         tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
     }
 
-    // Phase 2: commit durable `paused = true` under canonical lock order, then drop all
-    // mutation/config locks and the temporary drain fence immediately.
     let paused_generation = {
         let mut managed = crate::lifecycle::guard_managed_mutation(config_path)?;
         let _cfg_lock = crate::admin::lock_config_directory(config_path)?;
@@ -643,8 +627,6 @@ pub async fn pause_with_drain(config_path: &Path, drain_seconds: u64) -> Result<
     };
     drop(fence);
 
-    // Phase 3: verify zero residual in-flight work while continuously checking
-    // database identity, `paused == true`, and unchanged `generation`.
     let verify_config = Config::load_metadata(config_path)?;
     let mut final_probe;
     let mut decision;
@@ -704,8 +686,6 @@ pub(crate) fn restore_update_pause(
             bail!("resume requires a configured account and credential file");
         }
     }
-    // Restoration requires existing anchored authority; unlike ordinary initial
-    // control, this must never create a journal, account witness or admission gate.
     let gate = AccountAdmissionGuard::acquire(config)?;
     AccountLock::control_store(config, &gate)?.restore_update_pause(
         database_id,
@@ -762,8 +742,6 @@ fn stagger(config: &Config, bound: u64, phase: &str) -> u64 {
 
 fn queued_poll_interval(initial: u64, cap: u64, mut elapsed: u64) -> u64 {
     let mut interval = initial;
-    // Cumulative boundaries (initial, 3*initial, 7*initial, ...) retain
-    // progression from the durable queued transition, not process uptime.
     while interval < cap && elapsed >= interval {
         elapsed -= interval;
         interval = interval.saturating_mul(2).min(cap);
@@ -791,8 +769,6 @@ pub(super) struct AdmissionObservationKey {
     pub(super) valid_until: Option<i64>,
 }
 
-/// Private, non-serialized in-memory digest tracker for `changed` accounting.
-/// Cleared on authority/credential/origin-generation/control-revision change or clock regression.
 type InventoryDigestKey = (u64, Option<bool>, bool, [u8; 32]);
 
 #[derive(Default)]
@@ -866,7 +842,6 @@ impl TrafficDigestTracker {
         phase: u8,
         digest: [u8; 32],
     ) -> bool {
-        // Evict stale binding revisions for this operation so rebinds start a fresh baseline.
         self.operations
             .retain(|&(id, rev, _), _| id != op_id || rev == binding_revision);
         let key = (op_id, binding_revision, phase);
@@ -932,15 +907,10 @@ pub(super) struct HostContext {
     pub(in crate::runtime) last_causal_accel_at: [Option<i64>; 2],
     pub(in crate::runtime) suppressed_challenge_wake_epoch: Option<(u64, i64)>,
     pub(in crate::runtime) last_read_schedule_json: Option<String>,
-    /// Monotonic causal launch/observation order (R1-09: immune to same-second collisions).
     pub(in crate::runtime) causal_seq: u64,
-    /// Per-`ActivityKind` active-deferral bitmask (R1-08: transition-based `Deferred` accounting).
     pub(in crate::runtime) deferred_active: u16,
 }
 
-/// Runtime-only C6 elective scheduled-idle overlay (Section 8.2 / 8.3).
-/// Never persists to `schedule.next_at` or `read_state`; revoked on restart, reload,
-/// drift, failure, work arrival, or paired sibling disqualification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct ScheduledIdleGrant {
     pub wake_at: i64,
@@ -1254,7 +1224,6 @@ impl HostContext {
     }
 }
 
-/// Stream JSON directly into a SHA-256 hasher with zero intermediate `Vec<u8>` allocation (A2).
 struct Sha256Writer<'a> {
     hasher: &'a mut Sha256,
     written: u64,
@@ -1276,8 +1245,6 @@ fn hash_json_into(hasher: &mut Sha256, value: &Value) {
     hasher.update(len.to_le_bytes());
 }
 
-/// Top-level runtime owner separating shared host context from per-lane actors
-/// so lane transitions borrow `&mut self.ctx` and `&mut self.lanes` disjointly.
 pub(super) struct HostAccess {
     pub(super) ctx: HostContext,
     pub(super) lanes: NativeLanes,
@@ -1333,8 +1300,6 @@ fn identity_read_failure(failure: crate::protocol::ReadFailure) -> HostedIdentit
 }
 
 fn classify_hosted_identity(config: &Config, response: &Response) -> HostedIdentityOutcome {
-    // Either HTTP refusal still fences effects, independently of the
-    // distinction between authentication and permission in read diagnostics.
     if matches!(response.status, 401 | 403) {
         return HostedIdentityOutcome::AuthenticationFailed;
     }
@@ -1353,8 +1318,6 @@ fn classify_hosted_identity(config: &Config, response: &Response) -> HostedIdent
         HostedIdentityBody::Mismatch => HostedIdentityOutcome::IdentityMismatch,
     }
 }
-/// A single runtime owns the account lock even when paused or read-only. The
-/// admission lock is separate so local control commands can close admission.
 pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     crate::lifecycle::guard_managed_run(config_path)?;
     let config_guard = crate::admin::lock_config_directory(config_path)?;
@@ -1411,8 +1374,6 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
         None
     };
     let result = runtime.run_loop(once).await;
-    // Signals already stop advisory HTTP alongside effect draining. Internal
-    // exits must also stop it, then allow only local leased finalization.
     let _ = stop_tx.send(true);
     if let Some(task) = advisory {
         crate::update::advisory::finish_background(task).await;
@@ -1510,7 +1471,6 @@ mod drain_tests {
 
     #[test]
     fn w5b_02_07_evaluate_phase3_probe_distinguishes_resume_second_pause_and_unreadable_spool() {
-        // 1. Clean idle while paused at matching generation -> drained.
         let clean = DrainProbeReport {
             journal_verified: true,
             paused: true,
@@ -1527,7 +1487,6 @@ mod drain_tests {
             }
         );
 
-        // 2. Concurrent resume -> control_changed + concurrent_resume + paused=false.
         let resumed = DrainProbeReport {
             journal_verified: true,
             paused: false,
@@ -1544,7 +1503,6 @@ mod drain_tests {
             }
         );
 
-        // 3. Second ordinary pause bumps generation while remaining paused -> NOT concurrent_resume.
         let second_pause = DrainProbeReport {
             journal_verified: true,
             paused: true,
@@ -1561,7 +1519,6 @@ mod drain_tests {
             }
         );
 
-        // 4. Resume while a spool is unreadable -> spool indeterminacy must NOT hide real resume.
         let resumed_with_bad_spool = DrainProbeReport {
             journal_verified: true,
             paused: false,
@@ -1579,7 +1536,6 @@ mod drain_tests {
             }
         );
 
-        // 5. Unverified journal -> paused=false, drained=false.
         let unverified = DrainProbeReport {
             journal_verified: false,
             paused: true,

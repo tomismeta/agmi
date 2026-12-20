@@ -165,8 +165,6 @@ pub(crate) enum JudgeInventory {
     Blocked(&'static str),
 }
 
-/// Classify coverage, not admission. A positive selected candidate does not
-/// require complete inventory; every negative conclusion does.
 pub(crate) fn judge_inventory(assessment: &Value) -> JudgeInventory {
     use JudgeInventory::*;
     if assessment["locally_judgeable"] == true {
@@ -269,10 +267,6 @@ impl Store {
         )?)
     }
 
-    /// Qualify excluded work against the same snapshot as the inventory, returning the
-    /// exact assignment ID selected for `candidate_wait` when it is an assignment read wait
-    /// so `work.judge.read_key` and `assessment.candidate_wait` always identify the same witness.
-    /// Raw work keys never cross into `candidate_wait`.
     fn judge_work_evidence(
         &self,
         config: &Config,
@@ -373,8 +367,6 @@ impl Store {
                 }
             }
         }
-        // Preserve runtime eligibility. Only the read-only histogram may
-        // replace an exclusion with positively matched settlement.
         for index in settled {
             let row = &mut assessment["excluded_work"][index];
             let reason = row["reason"].take();
@@ -420,8 +412,6 @@ thread_local! {
     pub(super) static REMOTE_CONTEXT_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Participation relevance, not permission to retry or settle a remote effect.
-/// Admission owns capacity/uncertainty gates; current work owns deduplication.
 #[derive(Clone, Copy, Default)]
 struct RemoteWorkScope {
     admission_open: bool,
@@ -448,8 +438,6 @@ impl RemoteWorkScope {
         {
             return Some(false);
         }
-        // Inclusion is accepted participation, not finality. Keep its receipt
-        // recovery visible without making it a dependency of fresh work.
         if state == "confirmed" {
             return Some(true);
         }
@@ -574,9 +562,6 @@ fn judging_work_current_at(assessment: &Value, key: &str, at: i64) -> Option<boo
     (assessment["excluded_work_truncated"] == false && covered >= count).then_some(false)
 }
 
-/// Positive assignment-specific negative evidence proving `key` is absent from a
-/// complete, valid Judge assignment inventory at `at`. Never substitutes `answer_epoch`
-/// lag for assignment expiry.
 pub(super) fn judging_assignment_proven_absent(assessment: &Value, key: &str, at: i64) -> bool {
     let fresh = assessment["observed_at"]
         .as_i64()
@@ -633,9 +618,6 @@ fn judging_model_scope(context: &RemoteWorkContext, key: &str, op_updated_at: i6
     if judging_work_current_at(assessment, key, context.at) == Some(true) {
         return "current_work";
     }
-    // Unlike the runtime's independent-work check, a diagnostic claim of
-    // historical failure needs a strictly post-operation single-page negative
-    // proof about this exact assignment.
     let postdates_op = assessment["observed_at"]
         .as_i64()
         .is_some_and(|obs| obs > op_updated_at);
@@ -692,9 +674,6 @@ impl RemoteWorkContext {
         }
     }
 
-    /// Positive historical proof for reversible open-receipt service (Section 7.1 item 4).
-    /// Requires trusted decay provenance, no positive current conflict, and either
-    /// established monotone epoch separation or fresh post-operation negative proof.
     pub(super) fn historical_receipt_proven(
         &self,
         config: &Config,
@@ -772,9 +751,6 @@ impl RemoteWorkContext {
         self.lane_nonblocking(state, epoch, key)
     }
 
-    /// Authoritative blocking-currentness predicate for C2 outside-cap recovery
-    /// slot reservation (`Section 4.2(6)`), independent of decay-admission gating
-    /// (`admission_open`) and pass-cache warmness.
     pub(super) fn blocking_current(
         &self,
         config: &Config,
@@ -873,8 +849,6 @@ impl Store {
         if identity_rejected {
             blocker = Some(("identity_rejected", None));
         }
-        // Preserve eligibility before control/mode/reload intent overlays. This
-        // remains diagnostic evidence, never an independent admission permit.
         let pre_intent_blocker = blocker;
         if reload {
             blocker = Some(("config_reload_rejected", None));
@@ -1309,8 +1283,6 @@ impl Store {
             && !config.capabilities.mine.schedule.each_epoch)
             .then(|| self.participation_next_at(kind))
             .transpose()?;
-        // Only the latest current-epoch mine establishes completion; a newer
-        // failed or uncertain attempt must not be hidden by earlier success.
         let completed_mine = if kind == LaneId::Mine
             && config.mode(kind) == Mode::Active
             && (config.capabilities.mine.schedule.each_epoch
@@ -1321,10 +1293,6 @@ impl Store {
         } else {
             None
         };
-        // Structural capacity for background/decay classification ignores only
-        // temporary single-writer `effect_in_flight` occupancy while keeping
-        // real dispatch admission (`lane_admission`) and all structural blockers
-        // (finite capacity, strict/manual, server floors, pauses, identity) intact.
         let structural_admission_open = if lane_admission["allowed"] == true {
             true
         } else if lane_admission["reason"] == "effect_in_flight" {
@@ -1558,10 +1526,6 @@ impl Store {
         };
         let structural_blocker = if reason == Some("effect_in_flight") {
             let mut independent = accounting.clone();
-            // Exclude the single live dispatching op itself so `structural_blocker`
-            // flags only independent blockers that completing the current write
-            // cannot release (e.g. another unresolved op under Strict/Manual,
-            // exhausted independent finite lane capacity, server floors, pauses).
             if independent.writing {
                 independent.total = independent.total.saturating_sub(1);
                 if independent.own_writing {
@@ -1817,9 +1781,6 @@ impl Store {
                 row["timing_authority"] = json!("effective_next_at");
                 row["reconciliation_service_not_before"] = json!(service_floor);
                 row["historical"] = json!(row_historical);
-                // `reads` projects only active non-terminal operations (advancing to `final`
-                // retires the read binding and excludes the row here; check `epoch` or
-                // `operations list` for terminal `final` checkpoint evidence).
                 row["confirmed_finality"] = json!(fact.state == "confirmed");
                 row["receipt_confirmed"] =
                     json!(matches!(fact.state.as_str(), "confirmed" | "final"));
@@ -2021,8 +1982,6 @@ impl Store {
         let mut work = json!({});
         let mut scopes = Vec::with_capacity(LaneId::COUNT);
         for kind in LaneId::ALL {
-            // The applied snapshot has the revision captured by the controller;
-            // metadata-only config cannot recompute guidance-dependent revisions.
             let context = self.remote_work_context_with_revision(
                 config,
                 kind,
@@ -2030,8 +1989,6 @@ impl Store {
                 accounting,
                 lane_revisions[kind.as_str()].as_str(),
             )?;
-            // Keep live scheduling relevance unchanged. Only the diagnostic
-            // model candidate below needs stronger exact-assignment evidence.
             let RemoteWorkContext {
                 scope,
                 ref observation,
@@ -2096,8 +2053,6 @@ impl Store {
                     accounting,
                 )?
                 .value;
-            // Compute Judge work evidence ONCE so `work.judge.read_key` and
-            // `assessment.candidate_wait` always select the exact same assignment witness.
             let mut qualified_judge_assessment = if kind == LaneId::Judge {
                 Some(assessment.clone())
             } else {
@@ -2208,8 +2163,6 @@ impl Store {
                         phase = "prepared";
                         reason = "fresh_evidence_required";
                         action = "revalidate_request";
-                        // Targeted revalidation bypasses ordinary discovery cadence,
-                        // but not the canonical read retry or API restriction.
                         let endpoint = if kind == LaneId::Judge {
                             Endpoint::Assignments
                         } else {
@@ -2443,9 +2396,6 @@ impl Store {
                     model["current_runtime"] = json!(current_runtime == Some(true));
                     model["budget_used"] = json!(model_assessment.total_attempts);
                     model["budget_limit"] = json!(model_assessment.attempt_limit);
-                    // Receipt/admission diagnostics can replace generic evidence
-                    // after a successful model run; only immutable model
-                    // completion can identify a model failure.
                     model["failure_category"] = json!(
                         completion
                             .as_ref()
@@ -2578,14 +2528,6 @@ impl Store {
         Ok(policy.as_deref().map(serde_json::from_str).transpose()?)
     }
 
-    /// Extract and validate diagnostic `origin_delivery` from the current `runtime_policy` JSON.
-    /// Returns `None` when absent (e.g. prior-version controllers), stopped, stale/mismatched against
-    /// current runtime instance / authority epoch / account generation, or structurally invalid.
-    /// Extract and validate `origin_delivery` and sibling `origin_delivery_windows` from
-    /// `runtime_policy` JSON using a single `runtime_state` + `control` gate lookup, applying
-    /// rolling freshness bounds to the windowed telemetry so unclean exits never project stale windows.
-    /// Strip internal disposable root telemetry siblings (`request_activity`, `read_schedule`)
-    /// from public `effective_runtime.policy` projections while preserving all legacy fields.
     pub(super) fn sanitize_public_runtime_policy(policy: Option<&Value>) -> Option<Value> {
         policy.map(|raw| {
             let mut sanitized = raw.clone();
@@ -2741,11 +2683,6 @@ impl Store {
         Ok((delivery, windows, activity))
     }
 
-    /// Validate disposable `runtime_policy.read_schedule` against live SQLite continuity,
-    /// heartbeat (`<=30s`), lane controls/revisions, `lane_observations` / `judge_assessment`
-    /// proof stamps, active-work absence, and objective gap bounds (Section 8.3).
-    /// Returns only lanes currently inside `[source_at, wake_at)` (at `at == wake_at`
-    /// returns empty, restoring exact original projection/health behavior).
     pub(super) fn diagnostic_read_schedule(
         &self,
         policy: Option<&Value>,
@@ -2850,9 +2787,6 @@ impl Store {
         kind: LaneId,
         entry: &crate::store::ReadScheduleLane,
     ) -> Result<Option<crate::store::reads::QualifiedReadScheduleLane>> {
-        // Metadata-only `effective_config` reconstructed from `runtime_policy` cannot
-        // re-read relative guidance files from disk; compare against the controller's
-        // captured `lane_revisions` entry (matching `work_projection` and `observation_stamp_matches`).
         let Some(applied_lane_rev) = policy["lane_revisions"][kind.as_str()].as_str() else {
             return Ok(None);
         };
@@ -2875,8 +2809,6 @@ impl Store {
         if lane_paused || lane_control_rev != entry.control_revision {
             return Ok(None);
         }
-        // R1-07: Historical-only ordinary summaries qualify for `reads` without promoting
-        // `status`/`health` to `scheduled_idle`.
         if entry.reason == "ordinary"
             && entry.wake_at.is_none()
             && !entry.paired
@@ -2898,18 +2830,15 @@ impl Store {
         if config.mode(kind) != Mode::Active || !config.lane_allows_elective_scheduled_idle(kind) {
             return Ok(None);
         }
-        // Only proof-bearing reasons ("settled" / "empty") with a future `wake_at` qualify.
         if !matches!(entry.reason.as_str(), "settled" | "empty") {
             return Ok(None);
         }
         let Some(wake_at) = entry.wake_at else {
             return Ok(None);
         };
-        // Strict half-open interval: `at == wake_at` restores exact original behavior.
         if entry.source_at > at || at >= wake_at || wake_at <= entry.ordinary_at {
             return Ok(None);
         }
-        // Exact Section 8.3 objective gap bound: `wake_at <= source_at + min(poll, objective) + 1`.
         let sched_cfg = config.schedule(kind);
         let obj = crate::store::ReadScheduleSnapshot::objective_seconds_for(kind);
         let max_gap = sched_cfg.poll_seconds.min(obj).saturating_add(1);
@@ -2922,7 +2851,6 @@ impl Store {
         if wake_at > max_wake || entry.evidence_until > max_evidence {
             return Ok(None);
         }
-        // Discovery read must not be in-flight, failing, or carrying a later floor.
         let discovery_row: Option<(bool, u32, i64)> = self
             .db
             .query_row(
@@ -3077,12 +3005,16 @@ impl Store {
     ) -> Result<Option<Config>> {
         if let Some(policy) = policy
             && let (Ok(capabilities), Ok(identity), Ok(runtime)) = (
-                <crate::config::Capabilities as serde::Deserialize>::deserialize(&policy["capabilities"]),
-                <crate::config::IdentityPolicy as serde::Deserialize>::deserialize(&policy["identity"]),
-                <crate::config::RuntimePolicy as serde::Deserialize>::deserialize(&policy["runtime"]),
+                <crate::config::Capabilities as serde::Deserialize>::deserialize(
+                    &policy["capabilities"],
+                ),
+                <crate::config::IdentityPolicy as serde::Deserialize>::deserialize(
+                    &policy["identity"],
+                ),
+                <crate::config::RuntimePolicy as serde::Deserialize>::deserialize(
+                    &policy["runtime"],
+                ),
             )
-            // Captures are complete serialized output, not partial config input.
-            // Round trips reject missing defaulted fields at every nesting level.
             && serde_json::to_value(&capabilities)? == policy["capabilities"]
             && serde_json::to_value(identity)? == policy["identity"]
             && serde_json::to_value(runtime)? == policy["runtime"]
@@ -3150,9 +3082,6 @@ impl Store {
         })
     }
 
-    /// Reconstruct the last captured applied runtime policy for this journal, if present and
-    /// schema-complete. Shared by `status`, `uncertainty_triage`, and `routing_busy` so
-    /// unapplied on-disk policy edits can never diverge across classification or routing gates.
     pub(super) fn applied_policy_config(&self, config: &Config) -> Result<Option<Config>> {
         let (_, stored) = self.diagnostic_journal_identity()?;
         let policy = self.diagnostic_runtime_policy()?;
@@ -4063,7 +3992,6 @@ impl Store {
                     .get_mut(&entry.lane)
                     .and_then(Value::as_object_mut)
                 {
-                    // Do not attach scheduled_idle when admission is blocked on the lane.
                     let allowed = lane_obj
                         .get("admission")
                         .and_then(|a| a.get("allowed"))
@@ -4074,7 +4002,6 @@ impl Store {
                     }
                 }
             } else {
-                // Historical-only ordinary summary appears in `reads` without altering `status`/`health`.
                 reads_schedule_views.push(entry.reads_view());
             }
         }
@@ -4089,9 +4016,6 @@ impl Store {
         Ok(status)
     }
 
-    /// Sanitized AnswerLoop progress and Neon C9 prelaunch fault projection for
-    /// public `status`/`health`/`doctor`. Strictly excludes drafts, guidance,
-    /// rubric text, rationales, and opaque credentials/tokens.
     fn answerloop_progress_summary(
         &self,
         active_op_id: Option<i64>,
@@ -4263,8 +4187,6 @@ impl Store {
                 terminal_slot_outcome,
                 Some("invalid" | "unknown" | "tie" | "identical_to_incumbent" | "not_started")
             );
-        // Surface only allowlisted prelaunch reason codes from not_started slots so
-        // damaged or imported journals cannot leak arbitrary text into public status.
         let last_prelaunch_fault: Option<&'static str> = self
             .db
             .query_row(

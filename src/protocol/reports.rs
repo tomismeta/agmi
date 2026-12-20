@@ -1,4 +1,3 @@
-//! Keyless, fixed-authority report evidence. Never a participation client.
 use super::{canonical_txid, valid_txid};
 use crate::config::Config;
 use crate::net::origins::{OriginPlan, classify_read_transport_failure};
@@ -33,8 +32,6 @@ impl ReportSource {
         Self::new_with_plan(config, &plan)
     }
 
-    /// Construct a keyless public-report source intersecting the validated origin plan
-    /// with the shipped official MinePOA report replicas (`.com`, `.org`).
     pub fn new_with_plan(config: &Config, plan: &OriginPlan) -> anyhow::Result<Self> {
         let intersected = plan
             .intersect_official_reports()
@@ -221,7 +218,6 @@ async fn response_from_origin(
             && delay.is_none()
             && !retry_after_invalid;
         if header_eligible {
-            // Bounded check that an edge 5xx body does not carry a retry/halt/JSON directive.
             let mut preview = Vec::new();
             let mut resp = response;
             let mut readable = resp.content_length().is_none_or(|n| n <= 64 * 1024);
@@ -388,7 +384,6 @@ struct ExpiryRow {
     expires_at_close: u64,
     total: u64,
 }
-/// Each requested compact component has its own attempt and last-good timestamp.
 pub async fn fetch_compact(
     source: &ReportSource,
     component: &str,
@@ -603,8 +598,6 @@ pub async fn fetch_raw(
     {
         return Err(Failure::new("invalid_index_entry"));
     }
-    // Prefer the origin that supplied the verified index; permit only pre-body failover
-    // to another approved replica while verifying downloaded bytes against this exact index entry.
     let (mut response, _) = response_with_preferred(
         source,
         &format!("/api/epochs/{epoch}"),
@@ -679,7 +672,6 @@ pub async fn fetch_raw(
     value["account_reward"]["integrity"] = json!("index_hash_verified");
     Ok(value)
 }
-/// Exact fixed-six decimal scaled units; never floating point.
 pub fn reward_units(value: &str) -> Option<u128> {
     let (whole, fraction) = value.split_once('.')?;
     if whole.is_empty()
@@ -755,7 +747,6 @@ impl<'de> Visitor<'de> for Filter<'_> {
             if Instant::now() >= self.deadline {
                 return Err(de::Error::custom("deadline"));
             }
-            // Track only relevant keys: unrelated maps can contain millions of keys.
             let relevant = match self.scope {
                 Scope::Root => matches!(key.as_str(), "epoch" | "rewards" | "basis"),
                 Scope::Basis => key == "pending",
@@ -1139,7 +1130,6 @@ mod index_bounds_tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // 1. ReportSource::new_with_plan intersects ONLY shipped official origins (.com, .org).
         let mut cfg = Config::for_onboarding();
         cfg.network.address = format!("poa1{}", "1".repeat(32));
         cfg.network
@@ -1161,14 +1151,12 @@ mod index_bounds_tests {
         let src = ReportSource::new_with_plan(&cfg, &plan).unwrap();
         assert_eq!(src.configured_origins(), 2);
 
-        // 2. Two-server fixture: 502 without Retry-After fails over; 503 + Retry-After does NOT.
         let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let m = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_url = format!("http://{}", p.local_addr().unwrap());
         let m_url = format!("http://{}", m.local_addr().unwrap());
 
         let p_task = tokio::spawn(async move {
-            // Request 1: 502 Bad Gateway -> eligible for failover.
             let (mut s1, _) = p.accept().await.unwrap();
             let mut buf = [0u8; 2048];
             let _ = s1.read(&mut buf).await;
@@ -1177,7 +1165,6 @@ mod index_bounds_tests {
             )
             .await
             .unwrap();
-            // Request 2: 503 + Retry-After: 90 -> terminal, MUST NOT touch mirror.
             let (mut s2, _) = p.accept().await.unwrap();
             let _ = s2.read(&mut buf).await;
             s2.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1189,7 +1176,6 @@ mod index_bounds_tests {
             let mut buf = [0u8; 2048];
             let n = s1.read(&mut buf).await.unwrap();
             let text = String::from_utf8_lossy(&buf[..n]);
-            // Public reports must never send X-Api-Key.
             assert!(!text.to_ascii_lowercase().contains("x-api-key"));
             let body = br#"{"epoch":9,"count":0,"rows":[]}"#;
             s1.write_all(
@@ -1250,8 +1236,6 @@ mod index_bounds_tests {
         let good_index = super::tests::index(&body, &good_digest);
         let bad_index = super::tests::index(&body, &"0".repeat(64));
 
-        // 1. Primary returns 502 on /api/epochs; mirror serves /api/epochs AND receives
-        //    the subsequent /api/epochs/9 fetch directly (index-origin affinity, 0 extra hits on primary).
         let p = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let m = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_url = format!("http://{}", p.local_addr().unwrap());
@@ -1262,7 +1246,6 @@ mod index_bounds_tests {
 
         let p_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
-            // Request 1 (run 1 /api/epochs): 502 -> fails over to mirror.
             let (mut s1, _) = p.accept().await.unwrap();
             let n = s1.read(&mut buf).await.unwrap();
             assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/epochs "));
@@ -1271,7 +1254,6 @@ mod index_bounds_tests {
             )
             .await
             .unwrap();
-            // Request 2 (run 2 /api/epochs): 502 -> fails over to mirror with mismatched hash.
             let (mut s2, _) = p.accept().await.unwrap();
             let n2 = s2.read(&mut buf).await.unwrap();
             assert!(
@@ -1286,7 +1268,6 @@ mod index_bounds_tests {
         });
         let m_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
-            // Run 1: mirror serves /api/epochs AND /api/epochs/9 (affinity).
             for (expected_prefix, payload) in [
                 ("GET /api/epochs ", good_index_clone),
                 ("GET /api/epochs/9 ", body_clone.clone()),
@@ -1325,7 +1306,6 @@ mod index_bounds_tests {
         assert_eq!(ok["close_epoch"], 9);
         assert!(source.alternate_used());
 
-        // Run 2: alternate serves raw payload whose SHA-256 does not match index -> HashOrLengthMismatch.
         let dir2 = tempfile::tempdir().unwrap();
         let err = fetch_raw(
             &source,

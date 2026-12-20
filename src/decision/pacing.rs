@@ -130,10 +130,6 @@ pub(crate) const fn optional_extension_cap(input: ExtensionCapInput) -> u64 {
     )
 }
 
-/// Effective discovery failure retry base (Section 6, C4, `P.failure_base`).
-///
-/// Ordinary discovery raises its failure retry base to at least `min(poll, max(1, max_age / 2))`
-/// without altering persisted shared `read_state` floors; targeted discovery keeps `configured`.
 pub(crate) const fn discovery_failure_base(
     configured: u64,
     poll: u64,
@@ -153,7 +149,6 @@ pub(crate) const fn discovery_failure_base(
     }
 }
 
-/// Canonical saturating exponential read-backoff delay (`src/store.rs:339-346`).
 pub(crate) const fn read_backoff_delay(failures: u32, base: u64, cap: u64, jitter: u64) -> u64 {
     let shift = failures.saturating_sub(1);
     let mult = match 1_u64.checked_shl(shift) {
@@ -170,11 +165,6 @@ pub(crate) const fn read_backoff_delay(failures: u32, base: u64, cap: u64, jitte
     capped.saturating_add(jitter)
 }
 
-/// Supplemental failure-backoff gate for an ordinary discovery request (Section 6, C4).
-///
-/// Applies only when `failures > 0` and `last_failure_at` is a valid non-negative timestamp
-/// at or before `now`. Missing, negative, or future anchors return `None` without fabricating
-/// an anchor; callers retain mandatory persisted backoff floors.
 #[allow(clippy::too_many_arguments)]
 pub(crate) const fn ordinary_failure_overlay_deadline(
     last_failure_at: Option<i64>,
@@ -389,7 +379,6 @@ mod kani_proofs {
                 assert!((d as u128) + (ext as u128) + 1 <= rem as u128);
             }
         }
-        // Composition theorem: relaxed delay at any legal D <= M never exceeds M + E(M).
         assert!((d as u128) + (ext as u128) <= (m as u128) + (policy_e as u128));
 
         kani::cover!(!eligible && ext == 0);
@@ -437,18 +426,14 @@ mod tests {
         assert_eq!(discovery_failure_base(0, 120, 1, true), 1);
         assert_eq!(discovery_failure_base(0, 0, 120, true), 0);
 
-        // Example from Section 6: configured 30/120, poll=age=120, jitter=0:
-        // target at +31 vs ordinary at +61.
         assert_eq!(
             ordinary_failure_overlay_deadline(Some(1_000), 1, 30, 120, 120, 120, 0, 1_000),
             Some(1_061)
         );
-        // Configured cap below raised base still uses max(cap, raised_base).
         assert_eq!(
             ordinary_failure_overlay_deadline(Some(1_000), 1, 10, 20, 120, 120, 0, 1_000),
             Some(1_061)
         );
-        // Missing, negative, or future last_failure_at never fabricates an anchor.
         assert_eq!(
             ordinary_failure_overlay_deadline(None, 1, 30, 120, 120, 120, 0, 1_000),
             None
@@ -531,7 +516,6 @@ mod tests {
 
     #[test]
     fn planted_bug_regressions_floors_and_failure_isolation() {
-        // Server floor must beat a shorter healthy clamp.
         let out = clamp_durable_deadline(DurableDeadlineInput {
             persisted_next_at: 1_000,
             last_success_at: Some(1_000),
@@ -542,7 +526,6 @@ mod tests {
         });
         assert_eq!(out, 1_500);
 
-        // Failure backoff ignores persisted schedule entirely.
         let failed = clamp_durable_deadline(DurableDeadlineInput {
             persisted_next_at: 9_999,
             last_success_at: Some(1_000),
@@ -553,7 +536,6 @@ mod tests {
         });
         assert_eq!(failed, 1_200);
 
-        // Missing last_success_at preserves persisted schedule (no fabricated clamp).
         let no_success = clamp_durable_deadline(DurableDeadlineInput {
             persisted_next_at: 2_500,
             last_success_at: None,
@@ -567,7 +549,6 @@ mod tests {
 
     #[test]
     fn optional_extension_defaults_composition_and_tiny_ages() {
-        // Defaults 120/120/30: D=90 gets max 14s (90+14+1=105 <= 120-15), D=60 gets 15s (76 <= 105).
         let e_at_m = optional_extension_cap(ExtensionCapInput {
             poll: 120,
             max_age: 120,
@@ -592,7 +573,6 @@ mod tests {
         assert_eq!(e_at_60, 15);
         assert!(60 + e_at_60 <= 90 + e_at_m);
 
-        // Zero cap or ineligible returns 0; tiny max_age saturates cleanly to 0.
         assert_eq!(
             optional_extension_cap(ExtensionCapInput {
                 poll: 120,
@@ -622,7 +602,6 @@ mod tests {
                 0
             );
         }
-        // Participation remaining cap honors +1s rounding.
         assert_eq!(
             optional_extension_cap(ExtensionCapInput {
                 poll: 120,

@@ -1,14 +1,10 @@
-//! Local diagnosis and guarded refusal recovery / legacy identity normalization.
 use crate::{config::Config, health, lifecycle, store};
 use serde_json::{Value, json};
 use std::path::Path;
 
 pub(crate) const DIAGNOSTIC_CHILD_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const REPAIR_ARRAYS: [&str; 4] = ["eligible", "ineligible", "applied", "skipped"];
-// The 15 KiB compact target, repair metadata, and CLI envelope fit in this reserve.
 const COMPACT_BODY_RESERVE: usize = 128 * 1024;
-// repair_row emits six fixed keys, a signed 64-bit ID, two booleans, and fixed
-// ASCII enums (no escaped text). 256 bytes covers the largest row and its comma.
 const REPAIR_ROW_BYTES: usize = 256;
 const REPAIR_ROW_BUDGET: usize = (DIAGNOSTIC_CHILD_LIMIT - COMPACT_BODY_RESERVE) / REPAIR_ROW_BYTES;
 
@@ -27,8 +23,6 @@ impl LegacyRepairArrays {
     }
 }
 
-/// Move the bounded compatibility receipt outside ordinary compact projection.
-/// Only the repair constructor and the preflight failure constructor supply it.
 pub(crate) fn take_legacy_repair_arrays(report: &mut Value) -> Option<LegacyRepairArrays> {
     if report["repair_requested"] != true {
         return None;
@@ -142,11 +136,6 @@ fn compact_origin_policy_summary(policy: &Value) -> Option<Value> {
     (!summary.is_empty()).then_some(Value::Object(summary))
 }
 
-/// Trim secondary verbose fields to reclaim compact budget while preserving
-/// minimal lane modes (`effective_capabilities.{lane}.mode`), minimal component
-/// states (`components.{controller,api,database,lane}.state` + lane `mode`),
-/// core readiness/verdict, `origin_delivery` counters, `participation`, and
-/// the `repairs` contract.
 fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
     if json_serialized_len(report) <= limit {
         return true;
@@ -405,16 +394,11 @@ fn push_omitted_section_within_budget(report: &mut Value, section: &str, limit: 
         return true;
     }
 
-    // Cannot fit the extra omission marker even after trimming non-essential fields:
-    // roll back the marker while keeping `truncated: true` within budget.
     report["presentation"] = saved_presentation;
     set_presentation_truncated_within_budget(report, limit);
     false
 }
 
-/// Compact ordinary diagnostics while preserving a bounded `release_advisory`
-/// summary (including refusal `reason`, e.g. `update_signature_missing`) and
-/// bounded `origin_delivery` / `origin_policy` summaries when budget remains.
 pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
     let saved_full = compact_release_advisory_summary(&report["release_advisory"], false);
     let saved_min = compact_release_advisory_summary(&report["release_advisory"], true);
@@ -523,7 +507,6 @@ pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
     }
 }
 
-/// Compact ordinary diagnostics without shortening the legacy repair receipt.
 pub fn compact_report(report: &mut Value) {
     let legacy = take_legacy_repair_arrays(report);
     compact_diagnostics_with_release_advisory(report);
@@ -601,8 +584,6 @@ fn finish_repairs(
 ) -> Value {
     let eligible = rows(&preview, "eligible").len();
     let ineligible = rows(&preview, "ineligible").len();
-    // The frozen preview has one result slot per eligible row, even when
-    // runtime preflight fails. Reserve all those slots before invoking it.
     let oversized =
         repair && eligible.saturating_mul(2).saturating_add(ineligible) > REPAIR_ROW_BUDGET;
     preview["preview"] = json!("complete");
@@ -614,8 +595,6 @@ fn finish_repairs(
         "not_started"
     });
     preview["details_truncated"] = json!(oversized);
-    // Aggregate sanitized ineligible reasons across the full preview BEFORE
-    // oversized receipt clearing or compact projection truncates `repairs.ineligible`.
     let mut by_reason: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for row in rows(&preview, "ineligible") {
         let reason = row["reason"]
@@ -720,9 +699,6 @@ fn push_unique_str(target: &mut Value, code: &str) {
     }
 }
 
-/// Purely local origin-fallback policy inspection (zero network calls, zero raw URLs).
-/// Disabled mirror or active alternate preference never fails doctor; only an invalid
-/// or mismatched companion produces an actionable error finding.
 fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
     let runtime_policy_revision = health::extract_origin_delivery(report)
         .and_then(|d| d["policy_revision"].as_str().map(str::to_owned));
@@ -897,8 +873,6 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
     }
 }
 
-/// No network/model calls. Repair may restore a previously running managed service;
-/// that service resumes its existing participation policy, not a doctor replay.
 pub fn check(path: &Path, repair: bool) -> Value {
     let repairs = match store::doctor_repairs(path, None) {
         Ok(preview) => finish_repairs(preview, repair, |preview| {
@@ -910,8 +884,6 @@ pub fn check(path: &Path, repair: bool) -> Value {
         }),
         Err(error) => failed_repairs(recovery_code(&error), repair),
     };
-    // Refresh after repair/restoration. A changed or invalid configuration is not
-    // silently diagnosed using the old account's state.
     let mut prelaunch_storms = Vec::new();
     let mut loaded_config: Option<Config> = None;
     let mut report = match Config::load_metadata(path) {
@@ -1270,21 +1242,17 @@ mod tests {
         use std::process::Command;
         use std::time::{Duration, Instant};
 
-        // 1. Normal fast command.
         let mut ok_cmd = Command::new("sh");
         ok_cmd.args(["-c", "printf 'yes\\n'"]);
         let out = capture_command_stdout_bounded(ok_cmd, Duration::from_secs(2), 1024).unwrap();
         assert_eq!(out, b"yes\n");
 
-        // 2. Output larger than capture cap is truncated cleanly without blocking.
         let mut big_cmd = Command::new("sh");
         big_cmd.args(["-c", "head -c 65536 /dev/zero | tr '\\0' 'A'"]);
         let big = capture_command_stdout_bounded(big_cmd, Duration::from_secs(2), 1024).unwrap();
         assert_eq!(big.len(), 1024);
         assert!(big.iter().all(|&b| b == b'A'));
 
-        // 3. Inherited idle stdout pipe held open by a grandchild after parent exits must
-        //    return None cleanly right at the deadline without hanging or leaking a reader thread.
         let mut leak_cmd = Command::new("sh");
         leak_cmd.args(["-c", "printf 'yes\\n'; sleep 30 & exit 0"]);
         let started = Instant::now();
@@ -1295,8 +1263,6 @@ mod tests {
             "inherited idle pipe must not block past bounded deadline (elapsed={:?})",
             started.elapsed()
         );
-        // 4. Continuous infinite stdout producer must still respect the deadline even after
-        //    the capture buffer is full (inner read loop must be time-bounded).
         let mut flood_cmd = Command::new("sh");
         flood_cmd.args([
             "-c",
@@ -1344,7 +1310,6 @@ mod tests {
         assert!(parse_systemd_autostart("ActiveState=inactive\nUnitFileState=linked\n").is_none());
         assert!(parse_systemd_autostart("ActiveState=active\nUnitFileState=weird;rm\n").is_none());
 
-        // Active timer with linked UnitFileState or dangling .wants/ symlinks marks autostart disabled.
         let timer_linked = parse_systemd_autostart_full(
             "ActiveState=active\nUnitFileState=enabled\n",
             Some("ActiveState=active\nUnitFileState=linked\n"),
@@ -1386,7 +1351,6 @@ mod tests {
                     .unwrap()
                     .contains("dangling systemd wants symlink(s): agmi.service")
             );
-            // Stopped controller still surfaces active unenabled timer and dangling .wants/ links.
             let stopped_timer = parse_systemd_autostart_full(
                 "ActiveState=inactive\nUnitFileState=enabled\n",
                 Some("ActiveState=active\nUnitFileState=linked\n"),
@@ -1399,7 +1363,6 @@ mod tests {
                 stopped_timer["dangling_wants_links"],
                 json!(["agmi.service"])
             );
-            // Missing controller UnitFileState still surfaces active timer and dangling links.
             let missing_service_ufs = parse_systemd_autostart_full(
                 "ActiveState=inactive\n",
                 Some("ActiveState=active\nUnitFileState=linked\n"),
@@ -1413,7 +1376,6 @@ mod tests {
                 missing_service_ufs["dangling_wants_links"],
                 json!(["agmi.service"])
             );
-            // Inactive masked controller + active linked timer requires unmask before enable.
             let masked_service = parse_systemd_autostart_full(
                 "ActiveState=inactive\nUnitFileState=masked\n",
                 Some("ActiveState=active\nUnitFileState=linked\n"),
@@ -1498,7 +1460,6 @@ mod tests {
             serde_json::to_vec(&report).unwrap().len() <= COMPACT_DIAGNOSTIC_BUDGET,
             "compact doctor report must fit within 15 KiB budget"
         );
-        // B2: minimal lane modes and component states MUST survive Pass-5 compaction.
         assert_eq!(report["effective_capabilities"]["answer"]["mode"], "active");
         assert_eq!(
             report["effective_capabilities"]["judge"]["mode"],
@@ -1514,7 +1475,6 @@ mod tests {
         assert_eq!(report["components"]["judge"]["mode"], "read_only");
         assert_eq!(report["components"]["mine"]["state"], "disabled");
         assert_eq!(report["components"]["mine"]["mode"], "off");
-        // B5: essential origin_delivery counters survive compaction.
         assert_eq!(report["origin_delivery"]["failover_count"], 3);
         assert_eq!(
             report["origin_delivery"]["logical_requests_attempting_fallback"],
@@ -1523,7 +1483,6 @@ mod tests {
         assert_eq!(report["origin_delivery"]["usable_fallback_completions"], 12);
         assert_eq!(report["origin_delivery"]["last_failover_at"], 1_699_999_500);
 
-        // Stopped controller must never resurrect origin_delivery from raw effective_runtime.
         let mut stopped = json!({
             "controller_stopped": true,
             "process_identity": "stopped",
@@ -1567,9 +1526,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
-        // (a) Missing companion on shipped MinePOA (single-origin and multi-origin drift):
-        //     must describe `agmi config check` as read-only inspection and emit
-        //     `--expected-origins-revision missing`.
         let single_cfg = Config::default();
         let mut single_report = unknown_report("local_evidence_unavailable");
         attach_origin_policy(&cfg_path, &single_cfg, &mut single_report);
@@ -1600,9 +1556,6 @@ mod tests {
             "{drift_note}"
         );
 
-        // (b) Existing valid zero-fallback companion on disk:
-        //     must emit `--expected-origins-revision <actual_revision>` (NOT `missing`)
-        //     and survive compact_report intact without leaking URLs.
         let companion = crate::fs_util::origins_companion_path(&cfg_path);
         let zero_fallback_toml =
             b"base_url = \"https://minepoa.com\"\nchain = \"poa-mainnet-1\"\nfallback_origins = []\n";
@@ -1693,10 +1646,6 @@ mod tests {
             json_serialized_len(&probe)
         };
 
-        // Deterministically pack allowlisted fields until `health::compact_diagnostics`
-        // lands strictly 10..=25 bytes below 15 KiB (15,360 bytes), right at the boundary
-        // where appending `"origin_policy"` / `"origin_delivery"` to `omitted_sections`
-        // would overflow 15 KiB if unguarded.
         let target = COMPACT_DIAGNOSTIC_BUDGET - 12;
         let pad_140 = "a".repeat(140);
         let mut cur_len = measure_compact(&base);
@@ -1824,8 +1773,6 @@ mod tests {
             assert_eq!(rep["components"]["mine"]["mode"], "off");
         };
 
-        // Case 1: Boundary report + oversized `origin_policy` (would overflow 15 KiB when
-        // appending `"origin_policy"` to `presentation.omitted_sections` without budget trimming).
         let mut with_policy = base.clone();
         with_policy["origin_policy"] = json!({
             "status": "enabled",
@@ -1853,7 +1800,6 @@ mod tests {
             with_policy["presentation"]
         );
 
-        // Case 2: Boundary report + both `origin_policy` and `origin_delivery`.
         let mut both_input = base;
         both_input["origin_policy"] = json!({
             "status": "enabled",
@@ -1885,8 +1831,6 @@ mod tests {
         compact_report(&mut both_input);
         check_essentials(&both_input);
 
-        // Case 3: Direct boundary guard when no trimmable fields remain — helper must
-        // refuse to push the marker over the budget ceiling while still marking truncated=true.
         let mut no_trim = json!({
             "healthy": true,
             "operational": {"status": "clear", "issues": []},
@@ -1965,7 +1909,6 @@ mod tests {
             "process_identity_unverified"
         );
 
-        // W1-06: Oversized repair previews still retain bounded `ineligible_summary` before clearing detail arrays.
         let oversized_rows: Vec<Value> = (0..=REPAIR_ROW_BUDGET)
             .map(|i| {
                 json!({

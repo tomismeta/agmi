@@ -76,8 +76,6 @@ pub(crate) struct GuidanceRoleSpec {
     pub require_nonblank: bool,
 }
 
-/// Only source-defined selectors and messages may cross the CLI error boundary.
-/// Parser errors, file paths and configuration values are deliberately excluded.
 #[derive(Debug, Serialize)]
 pub struct ConfigDiagnostic {
     reason: &'static str,
@@ -149,7 +147,6 @@ impl std::fmt::Display for ConfigDiagnostic {
 }
 impl std::error::Error for ConfigDiagnostic {}
 
-/// A finite count policy or an explicit absence of a cumulative count ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CountLimit {
     Bounded(u32),
@@ -401,7 +398,6 @@ pub struct OmpConfig {
     pub profile: Option<String>,
     pub agent_dir: Option<PathBuf>,
     pub provider_discovery_cwd: Option<PathBuf>,
-    /// Native environment variable names, never credential values.
     pub env: Vec<String>,
 }
 
@@ -514,9 +510,6 @@ pub struct ModelConfig {
     pub harness: Harness,
     #[serde(default)]
     pub executable: PathBuf,
-    /// Optional explicit provider for Hermes (e.g. `xai-oauth`, `opencode-go`,
-    /// `openai`, `openrouter`). Omitted / `None` defaults to `openai-codex`.
-    /// Must be `None` for OpenClaw, OMP, and Spool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default)]
@@ -544,8 +537,6 @@ pub(crate) enum OmpSelectionError {
     ToolEnabled,
 }
 
-/// Returns true if a model identifier enables built-in web search or external
-/// retrieval tools (OpenRouter `:online` modifier or known search-intrinsic IDs).
 pub(crate) fn is_tool_enabled_model(provider: &str, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     let mut parts = lower.split(':');
@@ -600,9 +591,6 @@ pub(crate) fn valid_provider_id(provider: &str) -> bool {
 }
 
 impl ModelConfig {
-    /// Resolve `(provider, model)` for the Hermes harness.
-    /// Explicit `provider = "..."` selects that Hermes runtime provider;
-    /// omitting `provider` defaults to `openai-codex`.
     pub(crate) fn hermes_selection(&self) -> (&str, &str) {
         (
             self.provider.as_deref().unwrap_or("openai-codex"),
@@ -610,8 +598,6 @@ impl ModelConfig {
         )
     }
 
-    /// Validate local syntax only. The installed omp runtime owns catalog lookup, model-specific
-    /// effort support and authentication. Split only the provider prefix; IDs may be namespaced.
     pub(crate) fn omp_selection(&self) -> std::result::Result<(&str, &str), OmpSelectionError> {
         let (provider, model) = self.model.split_once('/').ok_or(OmpSelectionError::Route)?;
         if self.model.len() > 256
@@ -628,7 +614,6 @@ impl ModelConfig {
         if has_online_suffix || is_tool_enabled_model(provider, model) {
             return Err(OmpSelectionError::ToolEnabled);
         }
-        // Local reasoning vocabulary; the runtime validates per-model support.
         if !matches!(
             self.reasoning.as_str(),
             "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -725,7 +710,6 @@ impl NetworkConfig {
         origins.len()
     }
 
-    /// A reusable network-only profile, or the network table from full configuration.
     pub fn read_profile(path: &Path) -> Result<Self> {
         let bytes =
             crate::fs_util::read_bounded_shared(path, 65536).map_err(|error| match error {
@@ -789,9 +773,6 @@ fn is_default_origin_sticky(value: &u64) -> bool {
     *value == crate::net::origins::DEFAULT_STICKY_SECONDS
 }
 
-/// Optional strict companion file (`<config>.origins.toml`) configuring ordered
-/// delivery mirrors and bounded attempt/timeout/stickiness settings without modifying
-/// the main `config.toml` schema (preserving full bidirectional v0.4.4 rollback).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OriginFallbackPolicy {
@@ -999,9 +980,6 @@ impl LoadedOriginPolicy {
     }
 }
 
-/// Reject `<config>.origins.toml` targets that alias configuration, credentials,
-/// guidance/rubric files, registration evidence, durable state, symlinks, or
-/// reserved system namespaces before reading, hashing, replacing, or unlinking.
 pub fn ensure_companion_target_safe(
     config: &Config,
     config_path: &Path,
@@ -1114,7 +1092,6 @@ impl Default for JudgeConfig {
     }
 }
 
-// Judge's partial preparation table must not inherit answer's cost permission.
 fn deserialize_judge_preparation<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Preparation, D::Error> {
@@ -1260,8 +1237,6 @@ impl Schedule {
             .unwrap_or(crate::decision::pacing::MAX_IDLE_EXTENSION_SECONDS)
     }
 
-    /// Raw `idle_extension_seconds = None` allows the runtime-only C6 elective
-    /// scheduled-idle overlay; any explicit `Some(v)` (including `Some(15)`) opts out.
     pub(crate) fn allows_elective_scheduled_idle(&self) -> bool {
         self.idle_extension_seconds.is_none()
     }
@@ -1539,7 +1514,6 @@ impl AnswerLoopConfig {
             || self.select_guidance_file.is_some()
     }
 
-    /// Stock 1-pitch / 0-sharpen without overrides normalizes to the native single-shot path.
     pub(crate) fn is_effective(&self) -> bool {
         self.enabled
             && !(self.pitch_count == 1 && self.max_sharpen_rounds == 0 && !self.has_overrides())
@@ -1767,8 +1741,6 @@ fn default_state_dir() -> PathBuf {
         .join("agmi")
 }
 
-/// Resolve a new account's default exactly as a stored configuration does.
-/// Callers pass the selected absolute configuration path.
 pub(crate) fn default_state_dir_for_config(config: &Path) -> PathBuf {
     resolve_path(
         config
@@ -1807,12 +1779,10 @@ impl Default for Config {
     }
 }
 impl Config {
-    /// Set policy explicitly for new configurations without changing how older files load.
     pub fn for_onboarding() -> Self {
         Self::for_onboarding_with_mirror(true)
     }
 
-    /// Fresh-onboarding profile with optional official MinePOA mirror trust authorization.
     pub fn for_onboarding_with_mirror(minepoa_mirror: bool) -> Self {
         let mut config = Self::default();
         if minepoa_mirror && config.network.is_shipped_minepoa() {
@@ -1878,7 +1848,6 @@ impl Config {
         Self::parse_bytes(path, &Self::read_file_bytes(path)?, true)
     }
 
-    /// Validate the saved configuration and hash the exact TOML bytes used to load it.
     pub fn load_with_file_revision(path: &Path) -> Result<(Self, String)> {
         let bytes = Self::read_file_bytes(path)?;
         let config = Self::parse_bytes(path, &bytes, true)?;
@@ -1886,12 +1855,10 @@ impl Config {
         Ok((config, format!("{:x}", Sha256::digest(&bytes))))
     }
 
-    /// Local controls must not depend on optional model-input files being usable.
     pub fn load_metadata(path: &Path) -> Result<Self> {
         Self::parse_bytes(path, &Self::read_file_bytes(path)?, false)
     }
 
-    /// Load and validate the optional `<config>.origins.toml` companion alongside this config.
     pub fn load_origin_policy(&self, config_path: &Path) -> Result<LoadedOriginPolicy> {
         let companion = crate::fs_util::origins_companion_path(config_path);
         ensure_companion_target_safe(self, config_path, &companion)?;
@@ -1945,7 +1912,6 @@ impl Config {
         );
         let text = std::str::from_utf8(bytes)
             .map_err(|_| ConfigDiagnostic::new("file_not_utf8", "Configuration must be UTF-8."))?;
-        // Never expose parser diagnostics: even unknown field names may contain secrets.
         let mut config: Self = toml::from_str(text).map_err(|_| {
             ConfigDiagnostic::new(
                 "parse_invalid",
@@ -1984,7 +1950,6 @@ impl Config {
             (LaneId::Answer, &mut config.capabilities.answer.model),
             (LaneId::Judge, &mut config.capabilities.judge.model),
         ] {
-            // Bare entrypoints intentionally use PATH; explicit relative paths are config-relative.
             if model.executable.components().count() > 1 {
                 model.executable = resolve_path(root, &model.executable);
             }
@@ -2762,8 +2727,6 @@ impl Config {
         }
         Ok(())
     }
-    /// Shared effective AnswerLoop limits `(max_calls_per_run, slot_timeout_seconds, run_timeout_seconds)`
-    /// used identically by live `effective_answer_loop()` and offline `simulate`.
     pub(crate) fn answerloop_effective_limits(
         &self,
         derived_calls: u32,
@@ -2868,8 +2831,6 @@ impl Config {
         })
     }
 
-    /// Public sanitized route summary for `agmi agents` when AnswerLoop is effective.
-    /// Never exposes private rubric or stage guidance content.
     pub fn answer_loop_route_summary(&self) -> Option<serde_json::Value> {
         let eff = self.effective_answer_loop()?;
         let stage_route = |m: &ModelConfig| {
@@ -3084,8 +3045,6 @@ impl Config {
         }
     }
     pub(crate) fn producer_revision(&self, kind: LaneId) -> Result<String> {
-        // Retiring the config marker deliberately changes producer identity. Existing
-        // attempt charges and captured producers remain evidence, not replay permission.
         let mut digest = Sha256::new();
         digest.update(kind.as_str().as_bytes());
         if let Some(model) = self.model(kind) {
@@ -3438,7 +3397,6 @@ fn validate_model_route(kind: LaneId, model: &ModelConfig) -> Result<()> {
             }
         }
     }
-    // The URL is present in saved config and diagnostics even when the harness ignores it.
     let api_url = reqwest::Url::parse(&model.hermes_api_url)
         .map_err(|_| ConfigDiagnostic::model(kind, "hermes_api_url", "Invalid Hermes API URL."))?;
     ensure!(
@@ -3621,7 +3579,6 @@ pub(crate) fn safe_segment(value: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 pub(crate) fn valid_address(value: &str) -> bool {
-    // The reference client encodes a 32-byte Ed25519 key in base58 after poa1.
     let Some(encoded) = value.strip_prefix("poa1") else {
         return false;
     };

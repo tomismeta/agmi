@@ -205,7 +205,6 @@ async fn slow_pages_preserve_each_candidate_deadline_and_cannot_prove_stale_abse
         .observation_max_age_seconds = 15;
     let (_temp, mut runtime, _stop) = tests::fixture_with(config);
     let mut inventory = paged_inventory(&runtime, 4);
-    // Four six-second reads: at page four, page one is eighteen seconds old.
     let current = Instant::now();
     let wall = now();
     for (index, source) in inventory.sources.iter_mut().flatten().enumerate() {
@@ -385,7 +384,6 @@ async fn partial_retries_preserve_inventory_failure_and_can_continue_paging() {
             .failures,
         1
     );
-    // Move only the elapsed retry deadline and failure anchor; keep the failed traversal evidence.
     let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
         "UPDATE read_state SET local_next_at=?1, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
@@ -539,9 +537,6 @@ async fn aggregate_assessment_expires_with_earliest_page_not_selected_or_last_pa
         .unwrap();
         let status = tests::store(&mut runtime).status(&config).unwrap();
         let participation = &status["lane_participation"]["judge"];
-        // Multi-page offset/limit inventories cannot prove atomic negative absence without
-        // a server snapshot cursor, so they report `bounded_partial` while still expiring
-        // with the earliest page's deadline.
         assert_eq!(
             participation["assessment"]["completeness"],
             "bounded_partial"
@@ -586,8 +581,6 @@ async fn bounded_target_search_continues_past_duplicate_pages_and_tail_absence_i
                 let body = if offset == 400 {
                     json!({"assignments":[tail.clone()],"has_more":false})
                 } else {
-                    // A moving view may repeat every ID without repeating
-                    // its offset. Such pages must not reset the traversal.
                     json!({"assignments":first.clone(),"has_more":true})
                 };
                 tests::reply(stream, 200, None, body).await;
@@ -655,8 +648,6 @@ async fn bounded_target_search_continues_past_duplicate_pages_and_tail_absence_i
             "prepared"
         );
 
-        // Reconstructing the controller must use the journal's continuation,
-        // not a transient field from the old in-memory inventory.
         lane = JudgeLane::default();
         assert!(
             lane.start_inventory(&mut GradeServices::new(&mut runtime), Some(target.clone()),)
@@ -681,8 +672,6 @@ async fn bounded_target_search_continues_past_duplicate_pages_and_tail_absence_i
             tests::store(&mut runtime).judge_inventory_offset().unwrap(),
             0
         );
-        // Even an explicit end flag only completes this tail window. It
-        // cannot retire a target omitted from the beginning of the list.
         lane.inventory.as_mut().unwrap().target = Some(Target::Prepared(Box::new(op.clone())));
         lane.inventory.as_mut().unwrap().ids[0] = "e".repeat(64);
         lane.inventory.as_mut().unwrap().response.body["assignments"][0]["answer_txid"] =
@@ -861,8 +850,6 @@ async fn blocked_judge_draft_revalidates_and_only_changed_input_retires() {
             matches!(lane.read.as_ref().and_then(|read| read.target.as_ref()),
             Some(Target::Prepared(current)) if current.id == op.id)
         );
-        // Complete only the assignment flight; the unrelated identity
-        // request remains fenced and is cancelled at shutdown.
         let mut response = inventory.response;
         response.body["has_more"] = json!(false);
         if changed {
@@ -1082,8 +1069,6 @@ async fn negative_inventory_uses_pre_request_started_at_and_fails_closed_across_
     let wall = now();
     let revision = GradeServices::new(&mut runtime).lane_revision().unwrap();
 
-    // 1. Single-page complete offset-0 inventory: negative absence IS `complete` and MUST
-    //    publish `started_at` (pre-request timestamp), NOT the later `completed_at`.
     let mut single = paged_inventory(&runtime, 1);
     let single_started = wall - 42;
     let single_completed = wall - 35;
@@ -1127,9 +1112,6 @@ async fn negative_inventory_uses_pre_request_started_at_and_fails_closed_across_
         "single-page negative absence MUST publish pre-request started_at, not later completed_at"
     );
 
-    // 2. Multi-page offset/limit inventory (even with has_more=false and zero overlaps):
-    //    MUST report `bounded_partial` (never `complete`), publish earliest `started_at`,
-    //    and MUST NOT retire an absent prepared target as `request_no_longer_current`.
     let mut multi = paged_inventory(&runtime, 2);
     let page1_started = wall - 45;
     let page1_completed = wall - 40;
@@ -1234,7 +1216,6 @@ async fn multi_page_discovery_recovers_read_health_without_claiming_atomic_absen
         .read_finished(&key, Some(503), Some("http_5xx"))
         .unwrap();
     tests::store(&mut runtime).fail_read(&key, 0, 0, 0).unwrap();
-    // Expire backoff timer and failure anchor immediately while preserving `failures > 0` so next discovery runs now.
     let db = rusqlite::Connection::open(_temp.path().join("state/state.sqlite3")).unwrap();
     db.execute(
         "UPDATE read_state SET local_next_at=0, last_failure_at=0 WHERE owner='judge' AND purpose='discovery'",
@@ -1291,7 +1272,6 @@ async fn multi_page_discovery_recovers_read_health_without_claiming_atomic_absen
     lane.collect(&mut GradeServices::new(&mut runtime)).unwrap();
     assert_eq!(lane.inventory.as_ref().unwrap().pages, 1);
     assert!(lane.inventory.as_ref().unwrap().more);
-    // Still mid-traversal: prior discovery failure is not cleared yet.
     assert!(
         tests::store(&mut runtime)
             .read_backoff(&key)
@@ -1345,7 +1325,6 @@ async fn contradictory_offset_echo_is_rejected_and_does_not_retire_target() {
         )
         .unwrap();
 
-    // Server answers an `offset=0` query with a contradictory `"offset": 50` empty final page!
     let server = tokio::spawn(async move {
         let (stream, req) = tests::accept(&listener).await;
         assert!(req.contains("offset=0"), "{req}");
@@ -1403,7 +1382,6 @@ async fn contradictory_offset_echo_is_rejected_and_does_not_retire_target() {
         "contradictory echoed offset must fail discovery inventory evaluation"
     );
 
-    // Nonzero cursor receiving server-clamped `offset: 0` must reset cursor to 0 (never wedge).
     let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config2 = Config::default();
     config2.network.base_url = format!("http://{}", listener2.local_addr().unwrap());
@@ -1448,8 +1426,6 @@ async fn contradictory_offset_echo_is_rejected_and_does_not_retire_target() {
         "mismatched echoed offset on a nonzero cursor must reset judge_inventory_offset to 0"
     );
 
-    // Mixed clamped+malformed page (`offset: 0`, invalid `assignments`) on nonzero cursor
-    // MUST also reset judge_inventory_offset to 0 instead of wedging!
     let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config3 = Config::default();
     config3.network.base_url = format!("http://{}", listener3.local_addr().unwrap());
@@ -1503,8 +1479,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
     config.capabilities.judge.mode = Mode::ReadOnly;
     let (_temp, mut runtime, _stop) = tests::fixture_with(config);
 
-    // Seed a prior discovery failure so we prove window 1 (4 pages) keeps failure > 0 and
-    // window 2 (page 5 reaching has_more:false) cleanly clears failures while remaining partial.
     let key = crate::store::ReadKey::Discovery {
         lane: LaneId::Judge,
         source: crate::store::DiscoverySource::Assignments,
@@ -1552,7 +1526,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
     });
 
     let mut lane = JudgeLane::default();
-    // Window 1: pages 0, 1, 2, 3 (4-page cap)
     assert!(
         lane.start_inventory(&mut GradeServices::new(&mut runtime), None)
             .unwrap()
@@ -1585,7 +1558,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         "failure must persist after bounded 4-page window 1 before reaching has_more:false"
     );
 
-    // Window 2: page 4 (offset=4, has_more:false) completes the 5-page sweep!
     assert!(
         lane.start_inventory(&mut GradeServices::new(&mut runtime), None)
             .unwrap()
@@ -1618,8 +1590,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         "clean 5-page multi-window sweep reaching has_more:false must recover discovery read health"
     );
 
-    // Separate fixture: a 2-page traversal with an OVERLAPPING ID MUST disqualify
-    // `traversal_complete` and leave prior discovery failure `failures > 0`!
     let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config2 = Config::default();
     config2.network.base_url = format!("http://{}", listener2.local_addr().unwrap());
@@ -1701,8 +1671,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         "overlapping multi-page traversal must not recover discovery read health"
     );
 
-    // Separate fixture: a 5-page sweep across an AUTHORITY CHANGE between window 1 and window 2
-    // MUST NOT clear discovery read failure using a prefix collected under old authority!
     let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config3 = Config::default();
     config3.network.base_url = format!("http://{}", listener3.local_addr().unwrap());
@@ -1764,7 +1732,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
             lane3.plan(&mut GradeServices::new(&mut runtime3)).unwrap();
         }
     }
-    // Advance account control generation (authority stamp change) between window 1 and window 2!
     db3.execute(
         "UPDATE control SET generation = generation + 1 WHERE singleton=1",
         [],
@@ -1799,8 +1766,6 @@ async fn five_page_multi_window_discovery_recovers_read_health_without_claiming_
         "cross-authority multi-window tail must not clear discovery failure using old-authority prefix"
     );
 
-    // Separate fixture: 5-page CROSS-WINDOW repetition (`A, B, C, D, A`) where page 5 repeats
-    // page 1's ID `A` across window 1 -> window 2 MUST NOT clear discovery failure!
     let listener4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config4 = Config::default();
     config4.network.base_url = format!("http://{}", listener4.local_addr().unwrap());

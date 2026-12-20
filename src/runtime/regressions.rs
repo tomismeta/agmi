@@ -435,7 +435,6 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
         .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
         .unwrap();
     assert!(original.next_at > floor && floor > now());
-    // Simulate the duplicated retry timestamp left by a previous runtime.
     runtime
         .ctx
         .store
@@ -499,8 +498,6 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
         floor
     );
 
-    // Advance the persisted deadlines, not wall time, to exercise eligibility
-    // after the minimum while the obsolete lane timestamp is still in the future.
     let db =
         rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
     db.execute(
@@ -530,7 +527,6 @@ async fn discovery_retry_reload_and_restart_use_one_clock_without_losing_server_
             <= now()
     );
 
-    // Successful reads still honor the ordinary discovery cadence.
     runtime.evaluate_read(&key, true).unwrap();
     assert!(!runtime.discovery_allowed(LaneId::Answer).unwrap());
 }
@@ -612,7 +608,6 @@ async fn prepared_revalidation_projects_retry_and_api_floors_without_ordinary_ca
     std::fs::write(&runtime.ctx.config_path, toml::to_string(&changed).unwrap()).unwrap();
     runtime.reload().unwrap();
     assert_states(&runtime, floor);
-    // A shorter operation blocker must not hide the later read/API floor.
     db.execute(
         "UPDATE operations SET next_at=?1 WHERE id=?2",
         rusqlite::params![floor - 10, op.id],
@@ -721,7 +716,6 @@ async fn shutdown_cancels_discovery_before_draining_sent_effect() {
             if completed {
                 reply(effect_stream, 200, None, json!({"ok":true,"attested":1})).await;
             } else {
-                // Keep the upstream socket open beyond the drain deadline.
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 drop(effect_stream);
             }
@@ -1081,7 +1075,6 @@ fn invalid_reload_keeps_effective_snapshot_and_cap_lowering_keeps_unknowns() {
 #[tokio::test]
 async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restriction() {
     let (_temp, mut runtime, _stop) = fixture();
-    // Configure both Answer and Mine lanes so a shared ordinary /challenge launches once for 2 logical lanes.
     runtime.ctx.config.capabilities.answer.mode = crate::config::Mode::ReadOnly;
     runtime.ctx.config.capabilities.mine.mode = crate::config::Mode::ReadOnly;
     runtime.ctx.config.capabilities.judge.mode = crate::config::Mode::Off;
@@ -1093,10 +1086,6 @@ async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restricti
     runtime.reload().unwrap();
     assert!(!runtime.ctx.reload_blocked);
 
-    // Serve 3 sequential /challenge responses:
-    // 1) epoch 100, answered=false (baseline -> changed=2)
-    // 2) epoch 100, answered=false (identical -> changed=0)
-    // 3) 429 with Retry-After + body error (restricted=1, usable=0)
     let server = tokio::spawn(async move {
         for idx in 0..3 {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -1138,14 +1127,12 @@ async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restricti
         panic!("physical challenge flight did not settle");
     }
 
-    // Flight 1: shared ordinary challenge across Answer + Mine.
     runtime.stage_ordinary_challenge(LaneId::Answer);
     runtime.stage_ordinary_challenge(LaneId::Mine);
     runtime.flush_staged_ordinary_challenge().unwrap();
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
     settle_physical(&mut runtime).await;
 
-    // Flight 2: identical repeat shared ordinary challenge (changed must stay 2).
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.ctx.store.defer_until(LaneId::Mine, 0).unwrap();
     runtime.stage_ordinary_challenge(LaneId::Answer);
@@ -1154,7 +1141,6 @@ async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restricti
     assert_eq!(runtime.ctx.physical_challenges.len(), 1);
     settle_physical(&mut runtime).await;
 
-    // Flight 3: 429 restriction on single Answer ordinary challenge.
     runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
     runtime.stage_ordinary_challenge(LaneId::Answer);
     runtime.flush_staged_ordinary_challenge().unwrap();
@@ -1178,7 +1164,6 @@ async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restricti
     assert_eq!(row.changed, 2, "only baseline flight 1 changed state");
     assert_eq!(row.restricted, 1, "429 counts restricted once per flight");
 
-    // Verify single-origin heartbeat emits request_activity even without fallback origins.
     runtime.refresh_runtime_state(true).unwrap();
     let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
     assert_eq!(

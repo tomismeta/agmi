@@ -344,7 +344,6 @@ fn pending_model_admission_uses_only_its_captured_execution_bound() {
     );
     assert_eq!(before["work"]["answer"]["intervention"]["next_at"], 10001);
 
-    // Diagnostic budgets cannot renew the captured bound.
     status["captured_work"][0]["diagnostic"]["remaining_budget_millis"] = json!(999999);
     let expired = evaluate(&config, options, &status, 10001);
     assert!(has(&expired, "pending_model_execution_expired"));
@@ -920,8 +919,6 @@ fn current_completion_supersedes_old_reads_without_folding_unrelated_resources()
     assert!(has(&dependent, "api_dependency_unavailable"));
     assert_eq!(dependent["components"]["answer"]["state"], "degraded");
     assert_eq!(dependent["components"]["judge"]["state"], "ok");
-    // Isolate exact-binding behavior from the independently failed discovery
-    // dependency, which became required again after local generation ended.
     status["reads"][0]["last_success_at"] = json!(10000);
     status["reads"][0]["last_failure_at"] = Value::Null;
     status["reads"][0]["failure_category"] = Value::Null;
@@ -1234,14 +1231,12 @@ fn repair_failure_preserves_observed_readiness_without_claiming_doctor_success()
 fn restoration_reports_lane_pause_not_global_pause_for_desired_judge_pause() {
     let (config, options, mut status) = fixture();
     status["controller_stopped"] = json!(true);
-    // Global admission is unpaused; only the judge lane requests a pause.
     status["paused"] = json!(false);
     status["lane_controls"]["judge"] = json!({"desired": {
         "paused": true,
         "control_token": "judge-token",
         "control_revision": 7
     }});
-    // An unrelated lane keeps an independent fault through restoration.
     status["work"]["mine"]["model"] =
         json!({"current_route": true, "failure_category": "executable_unavailable"});
     for lane in LANES {
@@ -1352,7 +1347,6 @@ fn retired_background_job_is_excluded_from_automatic_next_observation_selection(
 #[test]
 fn wave6_scheduled_idle_health_intervention_and_wake_at_restoration() {
     let (config, options, mut status) = fixture();
-    // Stale Answer observation (last observed at 9_700, > 120s max_age) during valid scheduled_idle until 10_150.
     status["observations"]["answer"] = json!({
         "epoch": 223,
         "answered": true,
@@ -1369,8 +1363,6 @@ fn wave6_scheduled_idle_health_intervention_and_wake_at_restoration() {
         "no_dispatch_authority": true
     });
 
-    // Strictly before `wake_at` (`at = 10_000 < 10_150`): Answer reports healthy scheduled_idle,
-    // automatic_recovery with next_at = wake_at, and zero stale observation warning/degradation.
     let idle_report = evaluate(&config, options, &status, 10_000);
     assert_eq!(idle_report["components"]["answer"]["state"], "ok");
     assert_eq!(
@@ -1400,14 +1392,12 @@ fn wave6_scheduled_idle_health_intervention_and_wake_at_restoration() {
         10_150
     );
 
-    // At `at == wake_at` (`10_150`): exact original behavior restored (scheduled_idle inactive, stale surfaces).
     let at_wake = evaluate(&config, options, &status, 10_150);
     assert_ne!(
         at_wake["work"]["answer"]["intervention"]["reason"], "scheduled_idle",
         "at == wake_at must restore exact original stale behavior"
     );
 
-    // Higher severity always wins even while `at < wake_at` (e.g., global pause / reload_blocked).
     let mut paused = status.clone();
     paused["paused"] = json!(true);
     let paused_report = evaluate(&config, options, &paused, 10_000);

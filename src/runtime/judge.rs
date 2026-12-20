@@ -60,27 +60,18 @@ struct CandidateSelection {
 struct Inventory {
     response: Response,
     ids: Vec<String>,
-    // Each candidate retains the page's original authority and freshness deadline.
     sources: [Option<InventorySource>; 4],
     pages: usize,
     start_offset: u64,
     offset: u64,
-    /// True ONLY for a single-page offset-0 scan ending with `has_more: false` and no overlaps
-    /// (atomic snapshot capable of proving negative absence / retiring absent targets).
     complete: bool,
-    /// True for any clean offset-0 traversal reaching `has_more: false` across 1+ pages
-    /// (sufficient to recover discovery read-health without claiming atomic absence).
     traversal_complete: bool,
     overlapping_pages: bool,
     more: bool,
     usable: bool,
     eligible_candidates: usize,
     exclusions: std::collections::BTreeMap<&'static str, usize>,
-    // Bounded diagnostic witnesses, indexed into the canonical inventory IDs.
-    // These identify current dependencies; they never authorize another attempt.
     excluded_work: Vec<(usize, &'static str)>,
-    /// Per-pass exclusions for assignments whose task context was locally rejected;
-    /// keeps `ids`, `response.body["assignments"]`, and `sources` indices 100% aligned.
     skipped_ungradable: std::collections::HashSet<String>,
     target: Option<Target>,
 }
@@ -144,14 +135,8 @@ fn sweep_id_digest(id: &str) -> [u8; 16] {
 }
 
 struct DiscoverySweep {
-    /// Original offset-0 page observation (authority stamp + monotonic freshness deadline).
-    /// Multi-window sweeps (>4 pages) remain valid ONLY while this origin observation stays
-    /// current under the exact same authority, control revision, config revision, and TTL.
     origin_observation: Observation,
     next_offset: u64,
-    /// 128-bit SHA-256 digests of every assignment ID observed across all windows of this sweep.
-    /// Disqualifies cross-window repetition (e.g. moving pages `A, B, C, D, A`) from clearing
-    /// discovery failure.
     seen_ids: std::collections::HashSet<[u8; 16]>,
 }
 
@@ -537,13 +522,8 @@ impl JudgeLane {
                         self.sweep = None;
                     }
                 }
-                // Only re-anchor an overrun ordinary launch once no active multi-window
-                // sweep remains in progress so page-4 continuation windows aren't pushed past
-                // the sweep's origin observation expiry.
                 if active_target.is_none() && self.sweep.is_none() {
                     services.record_ordinary_discovery_applied()?;
-                    // Derive Judge idle eligibility directly from this completed ordinary
-                    // offset-0 atomic raw-empty inventory before dropping or reusing it.
                     let inventory_atomic_empty = match self.inventory.as_ref() {
                         Some(inv) if !inv.more && inv.ids.is_empty() => {
                             inv.atomic_complete_snapshot(services)?
@@ -558,9 +538,6 @@ impl JudgeLane {
                         && services.inventory_offset()? == 0
                         && inventory_atomic_empty;
                     if atomic_empty {
-                        // Record the complete zero-work assessment BEFORE evaluating C6
-                        // scheduled_idle so `runtime_state.lane_participation.judge` carries
-                        // this flight's exact stamp and `observed_at` on the very first poll.
                         self.report(services, Some(false), Some("excluded_or_unavailable"), None)?;
                     }
                     let judge_source = self
@@ -584,7 +561,6 @@ impl JudgeLane {
                             }),
                     )?;
                 } else if active_target.is_some() && !rows_empty {
-                    // Targeted read observing work withdraws any active ordinary idle extension.
                     services.withdraw_ordinary_idle_extension()?;
                 }
                 if let Some(selected) = self.selected.as_ref()
@@ -1408,7 +1384,6 @@ impl JudgeLane {
             self.selected = None;
             return Ok(());
         }
-        // Missing rubric/input is sourced abstention evidence, never a model attempt or grant.
         if selected.assignment.words.is_empty() {
             if services.record_abstention(&selected.assignment, &selected.observation)? {
                 self.selected = None;
@@ -1416,9 +1391,6 @@ impl JudgeLane {
             return Ok(());
         }
         let Some(task) = services.task(&selected.assignment)? else {
-            // Local task-construction refusal (e.g., an inherently ungradable oversized
-            // assignment) must not abort Judge or shift inventory indices; record in the
-            // per-pass exclusion set while leaving `ids`/`rows`/`sources` 100% aligned.
             let bad_id = selected.assignment.id.clone();
             if let Some(inventory) = self.inventory.as_mut() {
                 inventory.skipped_ungradable.insert(bad_id);
@@ -1426,8 +1398,6 @@ impl JudgeLane {
             self.selected = None;
             return Ok(());
         };
-        // Retain the bound input through preflight and pending admission. The
-        // generating operation belongs to this slot, not a competing attempt.
         services.begin_model(
             &mut self.model,
             task,

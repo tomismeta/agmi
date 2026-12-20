@@ -1,14 +1,8 @@
-//! Compact, fixed-size monotonic minute-bucket traffic accounting.
-//!
-//! Domain-neutral storage indexed solely by dense numeric kind/counter/class IDs.
-//! Adapters supply wire names at snapshot construction and validation boundaries.
-
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Stream-count the exact serialized UTF-8 JSON byte length of `value` with zero heap allocation.
 pub(crate) fn json_serialized_len<T: Serialize + ?Sized>(value: &T) -> Option<usize> {
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
@@ -543,7 +537,6 @@ impl TrafficCounter {
     }
 }
 
-/// Once-consumed physical flight accounting handle passed into transport execution.
 pub struct FlightActivity {
     counter: Arc<TrafficCounter>,
     generation: u64,
@@ -674,7 +667,6 @@ mod tests {
         assert!(snap60.window_15m.rows.is_empty());
         assert!(snap60.window_1h.rows.is_empty());
 
-        // Reset bumps generation; stale writes are ignored.
         let gen2 = counter.reset_at(5_000, t0 + Duration::from_secs(61 * 60));
         assert_ne!(gen1, gen2);
         counter.record_at(
@@ -750,7 +742,6 @@ mod tests {
             "worst-case saturated compact={} B",
             compact_json.len()
         );
-        // Typical (non-saturated) compact summary stays well under 512 B.
         let typical = TrafficCounter::new_at(1_000, t0);
         typical.record_at(typical.generation(), t0, 1, Counter::Logical, 12);
         let typical_compact = typical
@@ -792,7 +783,6 @@ mod tests {
             &TEST_CLASSES,
             Some(1_500)
         ));
-        // Stale (>300s) and future (>+60s) rejected.
         assert!(!base.validate_with_reference(
             "controller_protocol",
             &TEST_KINDS,
@@ -805,7 +795,6 @@ mod tests {
             &TEST_CLASSES,
             Some(1_139)
         ));
-        // Wrong scope / wrong schema / started_at > sampled_at.
         let mut bad = base.clone();
         bad.scope = "other".into();
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
@@ -815,11 +804,9 @@ mod tests {
         let mut bad = base.clone();
         bad.started_at = bad.sampled_at + 1;
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
-        // Zero row rejected.
         let mut bad = base.clone();
         bad.window_15m.rows[0].logical = 0;
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
-        // Unknown kind and out-of-order rows rejected.
         let mut bad = base.clone();
         bad.window_15m.rows[0].kind = "unknown_kind".into();
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
@@ -828,7 +815,6 @@ mod tests {
         row0.kind = "identity".into();
         bad.window_15m.rows.push(row0);
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
-        // Pressure violations: limit > 6, in_flight > limit, unsorted/unknown open_classes.
         let mut bad = base.clone();
         bad.pressure.background_limit = MAX_BACKGROUND_LIMIT + 1;
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
@@ -838,7 +824,6 @@ mod tests {
         let mut bad = base.clone();
         bad.pressure.open_classes = vec!["job".into(), "challenge".into()];
         assert!(!bad.validate("controller_protocol", &TEST_KINDS, &TEST_CLASSES));
-        // deny_unknown_fields check.
         let mut raw = serde_json::to_value(&base).unwrap();
         raw["extra"] = serde_json::json!(1);
         assert!(serde_json::from_value::<RequestActivitySnapshot>(raw).is_err());

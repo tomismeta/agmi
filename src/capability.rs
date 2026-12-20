@@ -1,4 +1,3 @@
-//! Stable native capability identity and public metadata, independent of configuration.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -48,7 +47,6 @@ impl LaneId {
 pub struct LaneDescriptor {
     pub id: LaneId,
     pub summary: &'static str,
-    /// Native model task; absent lanes have no model or guidance route.
     pub model_task: Option<&'static str>,
 }
 
