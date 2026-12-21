@@ -459,6 +459,23 @@ fn lane_model_budgets_and_captured_deadlines_are_independent() {
 }
 
 #[test]
+fn compact_health_retains_runtime_and_legacy_observation_without_policy() {
+    let (config, options, mut status) = fixture();
+    status["effective_runtime"]["revision"] = json!("a".repeat(64));
+    status["effective_runtime"]["authority_epoch"] = json!(42);
+    status["legacy_observation"] =
+        json!({"epoch": 6, "observed_at": 9000, "basis": "unattributed_legacy"});
+    let mut report = evaluate(&config, options, &status, 10000);
+    compact_diagnostics(&mut report);
+    status["effective_runtime"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policy");
+    assert_eq!(report["effective_runtime"], status["effective_runtime"]);
+    assert_eq!(report["legacy_observation"], status["legacy_observation"]);
+}
+
+#[test]
 fn mine_observation_never_refreshes_answer_evidence() {
     let (config, options, mut status) = fixture();
     status["observations"]["answer"]["observed_at"] = json!(1);

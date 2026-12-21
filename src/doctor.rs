@@ -253,7 +253,6 @@ fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
         "lane_controls",
         "lane_participation",
         "migration",
-        "legacy_observation",
         "desired_capabilities",
         "selected_image",
         "last_reported_build",
@@ -263,7 +262,6 @@ fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
         "assessment_scope",
         "effects",
         "process_observation",
-        "effective_runtime",
         "historical_uncertainty",
         "uncertainty_summary",
     ] {

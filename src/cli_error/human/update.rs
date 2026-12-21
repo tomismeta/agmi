@@ -149,9 +149,9 @@ pub(super) fn render_update(out: &mut String, data: &Value, ui: &Ui) {
         }
         if let Some(required) = data["readiness"]["operator_action_required"].as_bool() {
             let note = if required {
-                " (operator required or undetermined; see decision above)"
+                " (operator required or undetermined; see Readiness above)"
             } else {
-                " (see decision above)"
+                " (see Readiness above)"
             };
             let _ = writeln!(out, "Legacy operator_action_required={required}{note}.");
         }

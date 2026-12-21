@@ -647,6 +647,7 @@ pub(super) struct ActivityPressureView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RequestActivityView {
+    pub(super) started_at: Option<i64>,
     pub(super) sampled_at: Option<i64>,
     pub(super) saturated: Option<bool>,
     #[serde(deserialize_with = "de_default")]

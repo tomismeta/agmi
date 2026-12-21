@@ -551,6 +551,54 @@ mod tests {
     }
 
     #[test]
+    fn clear_decision_keeps_warning_review_separate_from_api_identity() {
+        let data = json!({
+            "operator_decision": {"action": "none"},
+            "hosted_identity": {"status": "verified"},
+            "components": {"api": {"identity": {"state": "unknown"}}},
+            "warnings": ["participation_risk_admitted", "outside_repair_scope", "state_disk_headroom_low"]
+        });
+        let out = render_human("health", &data, &Ui::fixed(10_000));
+        assert!(out.contains("identity=verified (account; API read check stale/unknown)"));
+        assert!(out.contains(
+            "Next: no immediate controller action; historical review remains (never replay)."
+        ));
+        let warnings: Vec<_> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("Warning: "))
+            .map(|line| line.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "state_disk_headroom_low",
+                "outside_repair_scope",
+                "participation_risk_admitted"
+            ]
+        );
+    }
+
+    #[test]
+    fn request_windows_distinguish_elapsed_coverage_at_the_boundary() {
+        let data = json!({
+            "request_activity": {
+                "started_at": 1_700_000_000,
+                "sampled_at": 1_700_000_900,
+                "window_15m": {"logical": 1},
+                "window_1h": {"logical": 1},
+                "pressure": {"aggregate_open": false, "background_in_flight": 1, "background_limit": 3}
+            }
+        });
+        let out = render_human("health_summary", &data, &Ui::fixed(1_700_000_900));
+        assert!(out.contains("Requests · last 15m: 1 logical"));
+        assert!(out.contains(
+            "Requests · last 1h (partial; 15m observed since 2023-11-14 22:13:20 UTC): 1 logical"
+        ));
+        assert!(out.contains("aggregate closed (normal pacing)"));
+        assert!(out.contains("background 1/3 slots"));
+    }
+
+    #[test]
     fn epoch_and_operations_list_render_stage_routes_headroom_local_select_and_lint_flags() {
         let epoch_data = json!({
             "work_epoch": 177,
@@ -641,6 +689,9 @@ mod tests {
         let mut ops_out = String::new();
         epoch::render_operations_list(&mut ops_out, &ops_data, &Ui::fixed(10_000));
         assert!(ops_out.contains("lint=[triplet]"), "{ops_out}");
+        assert!(ops_out.contains("Operations: 1 · final=1"), "{ops_out}");
+        assert!(ops_out.ends_with("overlap = history trigram overlap.\n"));
+        assert!(!ops_out.contains("agmi operations list --outstanding"));
     }
 
     #[test]
@@ -950,7 +1001,7 @@ mod tests {
         });
         let retry_wait_out = render_human("health_summary", &retry_wait_summary, &ui);
         assert!(
-            retry_wait_out.starts_with("WAIT · answer · uncertain_answer_retry_delay")
+            retry_wait_out.starts_with("Decision: WAIT · answer · uncertain_answer_retry_delay")
                 && retry_wait_out.contains("answer eligible in 10m")
                 && retry_wait_out.contains("operator_action_required=false"),
             "{retry_wait_out}"
@@ -975,7 +1026,8 @@ mod tests {
         });
         let retry_wait_health_out = render_human("health", &retry_wait_health, &ui);
         assert!(
-            retry_wait_health_out.starts_with("WAIT · answer · uncertain_answer_retry_delay")
+            retry_wait_health_out
+                .starts_with("Decision: WAIT · answer · uncertain_answer_retry_delay")
                 && retry_wait_health_out.contains("answer eligible in 10m")
                 && !retry_wait_health_out.contains("attention required"),
             "{retry_wait_health_out}"
@@ -1527,8 +1579,7 @@ mod tests {
         let doc_out = render_human("doctor", &doctor, &ui);
         assert!(
             doc_out.contains("unattended=unknown (process_identity_unverified)")
-                && doc_out
-                    .contains("61 historical_refusal_retired, 16 retained_refusal_not_proven"),
+                && doc_out.contains("61 historical_refusal_retired, 16 retained_refusal_not_proven (saved evidence does not prove refusal)"),
             "{doc_out}"
         );
     }
@@ -1761,9 +1812,11 @@ mod tests {
             "operational": {"status": "clear", "issues": []},
             "components": {"controller": {"state": "ok"}},
             "work": {},
+            "operator_decision": {"action": "none"},
             "historical_reconciliation": {"operational_disposition": disp}
         });
         let hs_out = render_human("health_summary", &hs, &ui);
+        assert!(hs_out.contains("historical review remains (2 reviewable; never replay)."));
         assert!(
             hs_out.contains(
                 "Disposition: dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
@@ -2175,7 +2228,7 @@ mod tests {
         let summary_restricted = agmi::health::summary_report(&full_report);
         let restricted_out = render_human("health_summary", &summary_restricted, &ui);
         assert!(
-            restricted_out.starts_with("MONITOR · account · shared_server_restriction")
+            restricted_out.starts_with("Decision: MONITOR · account · shared_server_restriction")
                 && !restricted_out.contains("automatic retry active")
                 && !restricted_out.contains("Local/lane blocker"),
             "{restricted_out}"
@@ -2191,7 +2244,7 @@ mod tests {
         let summary_auth_failed = agmi::health::summary_report(&auth_failed_report);
         let auth_failed_out = render_human("health_summary", &summary_auth_failed, &ui);
         assert!(
-            auth_failed_out.starts_with("ACT · answer · read_authentication_failed")
+            auth_failed_out.starts_with("Decision: ACT · answer · read_authentication_failed")
                 && !auth_failed_out.contains("automatic retry active"),
             "{auth_failed_out}"
         );
@@ -2201,7 +2254,7 @@ mod tests {
         let summary_unknown_ctrl = agmi::health::summary_report(&unknown_ctrl_report);
         let unknown_ctrl_out = render_human("health_summary", &summary_unknown_ctrl, &ui);
         assert!(
-            unknown_ctrl_out.starts_with("MONITOR")
+            unknown_ctrl_out.starts_with("Decision: MONITOR")
                 && !unknown_ctrl_out.contains("automatic retry active"),
             "{unknown_ctrl_out}"
         );

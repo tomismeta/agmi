@@ -200,6 +200,19 @@ pub(super) fn render_diagnostic_tail(
     }
 }
 
+fn repair_reason(reason: &str) -> &str {
+    match reason {
+        "retained_refusal_not_proven" => {
+            "retained_refusal_not_proven (saved evidence does not prove refusal)"
+        }
+        "acceptance_or_linkage_evidence" => {
+            "acceptance_or_linkage_evidence (possible acceptance or linked work)"
+        }
+        "existing_resolution" => "existing_resolution (resolution already recorded)",
+        _ => reason,
+    }
+}
+
 pub(super) fn render_doctor_repairs(out: &mut String, view: &DoctorView, ui: &Ui, verbose: bool) {
     let repairs = &view.repairs;
     let counts = &repairs.counts;
@@ -329,7 +342,7 @@ pub(super) fn render_doctor_repairs(out: &mut String, view: &DoctorView, ui: &Ui
                 .as_deref()
                 .filter(|r| *r != "eligible" && Some(*r) != classification)
             {
-                let _ = write!(out, " · {reason}");
+                let _ = write!(out, " · {}", repair_reason(reason));
             }
             if let Some(at) = row.retry_not_before {
                 let _ = write!(out, " · retry no earlier than {}", ui.format_datetime(at));
@@ -352,7 +365,7 @@ pub(super) fn render_doctor_repairs(out: &mut String, view: &DoctorView, ui: &Ui
                 .filter_map(|item| {
                     let reason = item.reason.as_deref()?;
                     let count = item.count.filter(|&c| c > 0)?;
-                    Some(format!("{count} {reason}"))
+                    Some(format!("{count} {}", repair_reason(reason)))
                 })
                 .collect();
             if breakdown.is_empty() {

@@ -121,7 +121,7 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
     let epoch = &data["current_epoch"];
     let _ = write!(
         out,
-        "{action} · {scope} · {reason} · epoch {}",
+        "Decision: {action} · {scope} · {reason} · epoch {}",
         fmt_opt_u64(epoch["epoch"].as_u64())
     );
     if let Some(answered) = epoch["answered"].as_bool() {
@@ -160,6 +160,9 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
         }
     }
     let _ = write!(out, " · identity={identity}");
+    if data["components"]["api"]["identity"]["state"] == "unknown" {
+        out.push_str(" (account; API read check stale/unknown)");
+    }
     for name in ["admission", "continuation"] {
         let _ = write!(out, " · {name}=");
         if LaneId::NAMES.contains(&scope) {
@@ -176,7 +179,25 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
     out.push('\n');
     let _ = write!(out, "{}", ui.bold("Next:"));
     let steps = &data["next_actions"];
-    if steps.as_array().is_some_and(|steps| !steps.is_empty()) {
+    let reviewable = data["risk"]["operational_disposition"]["blocker"]
+        .as_u64()
+        .or_else(|| {
+            data["historical_reconciliation"]["operational_disposition"]["blocker"].as_u64()
+        })
+        .or_else(|| data["operational_disposition"]["blocker"].as_u64())
+        .unwrap_or(0);
+    if decision["action"] == "none"
+        && (reviewable > 0
+            || data["attention_required"] == true
+            || data["warnings"].as_array().is_some_and(|w| !w.is_empty()))
+    {
+        out.push_str(" no immediate controller action; historical review remains (");
+        if reviewable > 0 {
+            let _ = write!(out, "{reviewable} reviewable; ");
+        }
+        out.push_str("never replay).\n");
+        render_action_list(out, steps, Some(ui), true);
+    } else if steps.as_array().is_some_and(|steps| !steps.is_empty()) {
         out.push('\n');
         render_action_list(out, steps, Some(ui), true);
     } else {
@@ -205,7 +226,9 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
         let _ = writeln!(out, "Legacy operator_action_required={required}{note}.");
     }
     if data["presentation"]["truncated"] == true {
-        out.push_str("Compact evidence truncated; some details omitted. Inspect the full report with --verbose.\n");
+        out.push_str(
+            "Compact view: some detail fields omitted. Pass --verbose for the full report.\n",
+        );
     }
     if data["request_activity"].is_null()
         && data["presentation"]["omitted_sections"]
@@ -803,9 +826,25 @@ fn format_activity_window_summary(w: &ActivityWindowTotalsView) -> Option<String
 }
 
 pub(super) fn render_request_activity(out: &mut String, activity: &RequestActivityView, ui: &Ui) {
-    for (span, window) in [("15m", &activity.window_15m), ("1h", &activity.window_1h)] {
+    let observed = activity
+        .started_at
+        .zip(activity.sampled_at)
+        .map(|(start, at)| (start, at.saturating_sub(start) as u64));
+    for (span, seconds, window) in [
+        ("15m", 900, &activity.window_15m),
+        ("1h", 3600, &activity.window_1h),
+    ] {
         if let Some(text) = format_activity_window_summary(window) {
-            let _ = writeln!(out, "Requests · last {span}: {text}");
+            let _ = write!(out, "Requests · last {span}");
+            if let Some((start, elapsed)) = observed.filter(|&(_, elapsed)| elapsed < seconds) {
+                let _ = write!(
+                    out,
+                    " (partial; {} observed since {})",
+                    Ui::format_duration(elapsed),
+                    ui.format_datetime(start)
+                );
+            }
+            let _ = writeln!(out, ": {text}");
         }
     }
     if activity.saturated == Some(true) {
@@ -820,8 +859,8 @@ pub(super) fn render_request_activity(out: &mut String, activity: &RequestActivi
 pub(super) fn render_pressure(out: &mut String, activity: &RequestActivityView, ui: &Ui) {
     let p = &activity.pressure;
     let aggregate = match p.aggregate_open {
-        Some(true) => "open",
-        Some(false) => "closed",
+        Some(true) => "open (breaker pacing)",
+        Some(false) => "closed (normal pacing)",
         None => "unknown",
     };
     let classes = if !p.open_classes.is_empty() {
@@ -833,7 +872,7 @@ pub(super) fn render_pressure(out: &mut String, activity: &RequestActivityView, 
     };
     let _ = write!(
         out,
-        "Read pressure: aggregate {aggregate} · open endpoint classes: {classes} · background {}/{}",
+        "Read pressure: aggregate {aggregate} · open endpoint classes: {classes} · background {}/{} slots",
         opt_u64(p.background_in_flight, "?"),
         opt_u64(p.background_limit, "?")
     );
@@ -878,7 +917,7 @@ pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryVi
         notice.availability.as_deref().unwrap_or("unknown")
     };
     let freshness = notice.freshness.as_deref().unwrap_or("unavailable");
-    let _ = write!(out, "Release: {availability}; evidence={freshness}");
+    let _ = write!(out, "Update check: {availability}; cache={freshness}");
     if let Some(reason) = notice.reason.as_deref() {
         let _ = write!(out, "; reason={reason}");
     }
@@ -1313,10 +1352,9 @@ pub(super) fn render_findings(
     for level in 0..3 {
         for code in warnings {
             let priority = match code.as_str() {
+                "state_disk_headroom_low" | "origin_policy_reload_pending" => 0,
                 "participation_risk_admitted"
-                | "state_disk_headroom_low"
-                | "origin_policy_reload_pending" => 0,
-                "acknowledged_historical_uncertainty"
+                | "acknowledged_historical_uncertainty"
                 | "settlement_window_closed"
                 | "background_remote_work_retained" => 2,
                 _ => 1,
@@ -1404,7 +1442,7 @@ pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &U
     if diag.healthy == Some(true) && diag.attention_required == Some(true) {
         let _ = writeln!(
             out,
-            "Operationally healthy; retained risk or warnings still require attention, not replay."
+            "No immediate controller fault; retained risk or warnings are listed above for review, not replay."
         );
     }
     let nonblocking: Vec<&str> = LaneId::NAMES
@@ -1509,28 +1547,52 @@ pub(super) fn render_lane_control(out: &mut String, control: &Value, ui: &Ui) {
         str_or(&desired["lane_id"], "unknown"),
         desired["paused"],
         desired["control_revision"],
-        str_or(&desired["control_token"], "unavailable")
+        if desired["control_token"].is_string() {
+            "redacted"
+        } else {
+            "unavailable"
+        }
     );
-    let _ = writeln!(
+    let closure = &control["authoritative_closure"];
+    let state = match closure["state"].as_str() {
+        Some("not_closed") => "not closed",
+        Some(state) => state,
+        None => "unknown",
+    };
+    let _ = write!(out, "  Journal closure: {state}");
+    if let Some(reasons) = join_strs(&closure["reasons"], ", ") {
+        let _ = write!(out, " ({reasons})");
+    }
+    let admission = &control["observed_admission"];
+    let freshness = str_or(&admission["freshness"], "unobserved");
+    let source = str_or(&admission["source"], "none");
+    let _ = write!(
         out,
-        "  Journal closure: {} {}; runtime observed admission: {} ({}, source={})",
-        str_or(&control["authoritative_closure"]["state"], "unknown"),
-        control["authoritative_closure"]["reasons"],
-        str_or(&control["observed_admission"]["state"], "unknown"),
-        str_or(&control["observed_admission"]["freshness"], "unobserved"),
-        str_or(&control["observed_admission"]["source"], "none")
+        "; runtime observed admission: {} ({freshness}, source={source})",
+        str_or(&admission["state"], "unknown")
     );
+    if source == "runtime_snapshot" && freshness == "stale" {
+        out.push_str(" (snapshot scope; see agmi status for current admission)");
+    }
+    out.push('\n');
     let date = |v: &Value| {
         v.as_i64()
             .map_or_else(|| "unknown".to_owned(), |ts| ui.format_datetime(ts))
     };
+    let _ = write!(out, "  Observation: {} · ", date(&admission["observed_at"]));
+    if let Some(until) = admission["valid_until"].as_i64() {
+        let _ = write!(out, "valid until {}", ui.format_datetime(until));
+    } else {
+        out.push_str("no expiry recorded");
+    }
     let _ = writeln!(
         out,
-        "  Observation: {} · valid until {} · control revision={} · accepted lane config revision={}",
-        date(&control["observed_admission"]["observed_at"]),
-        date(&control["observed_admission"]["valid_until"]),
-        control["observed_admission"]["observed_control_revision"],
-        control["observed_admission"]["accepted_config_revision"]
+        " · control revision={} · accepted lane config revision={}",
+        admission["observed_control_revision"],
+        admission["accepted_config_revision"]
+            .as_str()
+            .and_then(super::health::short_revision)
+            .unwrap_or("unknown")
     );
     if control["fence_ack"].is_object() {
         let _ = writeln!(

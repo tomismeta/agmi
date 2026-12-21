@@ -1154,7 +1154,7 @@ fn render_human_covers_fleet_ox_enhancements() {
     });
     let rendered_local = render_human("health_summary", &local_fault, &ui);
     assert!(
-        rendered_local.starts_with("ACT · controller · controller_stopped · epoch 162"),
+        rendered_local.starts_with("Decision: ACT · controller · controller_stopped · epoch 162"),
         "expected ACT header on line 1:\n{rendered_local}"
     );
 
@@ -1179,7 +1179,8 @@ fn render_human_covers_fleet_ox_enhancements() {
     });
     let rendered_wait = render_human("health_summary", &upstream_wait, &ui);
     assert!(
-        rendered_wait.starts_with("WAIT · answer · api_dependency_unavailable · epoch 162")
+        rendered_wait
+            .starts_with("Decision: WAIT · answer · api_dependency_unavailable · epoch 162")
             && rendered_wait.contains("Next: answer eligible"),
         "expected WAIT header on line 1:\n{rendered_wait}"
     );
@@ -1495,7 +1496,8 @@ fn dirty_state_operator_ux_contracts() {
     });
     let rendered_wait = render_human("health_summary", &wait_summary, &skewed_ui);
     assert!(
-        rendered_wait.starts_with("WAIT · judge · api_dependency_unavailable · epoch 165")
+        rendered_wait
+            .starts_with("Decision: WAIT · judge · api_dependency_unavailable · epoch 165")
             && rendered_wait.contains("Retry eligible in 16s"),
         "{rendered_wait}"
     );
@@ -1506,7 +1508,8 @@ fn dirty_state_operator_ux_contracts() {
         json!({"action": "act", "scope": "controller", "reason": "config_reload_blocked"});
     let rendered_mixed = render_human("health_summary", &mixed_blocker, &skewed_ui);
     assert!(
-        rendered_mixed.starts_with("ACT · controller · config_reload_blocked · epoch 165"),
+        rendered_mixed
+            .starts_with("Decision: ACT · controller · config_reload_blocked · epoch 165"),
         "{rendered_mixed}"
     );
 
@@ -1527,15 +1530,18 @@ fn dirty_state_operator_ux_contracts() {
     assert!(rendered_cmds.contains("agmi --json commands"));
     assert!(!rendered_cmds.contains('{'));
 
-    // 4. `lane show` keeps control_token visible for CAS while incidental actions stay redacted.
     let lane_show = json!({
         "desired": {"lane_id": "answer", "paused": false, "control_revision": 2, "control_token": "tok-cas-123"},
         "authoritative_closure": {"state": "not_closed", "reasons": []},
-        "observed_admission": {"state": "open", "freshness": "fresh", "source": "runtime", "observed_at": 1, "valid_until": 2, "observed_control_revision": 2, "accepted_config_revision": 1},
+        "observed_admission": {"state": "open", "freshness": "stale", "source": "runtime_snapshot", "observed_at": 1, "valid_until": null, "observed_control_revision": 2, "accepted_config_revision": "abcd".repeat(16)},
         "dispatch_uncertainty": {"dispatch_intent_unsettled_count": 0, "dispatch_intent_unsettled_ids": [], "ids_truncated": false, "unresolved_sent_count": 0}
     });
     let rendered_lane = render_human("lane_show", &lane_show, &skewed_ui);
-    assert!(rendered_lane.contains("token=tok-cas-123"));
+    assert!(rendered_lane.contains("token=redacted") && !rendered_lane.contains("tok-cas-123"));
+    assert!(rendered_lane.contains("Journal closure: not closed;"));
+    assert!(rendered_lane.contains("snapshot scope; see agmi status for current admission"));
+    assert!(rendered_lane.contains("no expiry recorded"));
+    assert!(rendered_lane.contains("accepted lane config revision=abcdabcdabcd\n"));
 
     // 5. Parser errors for recognized subcommands offer `<subcommand> --help` preserving `--config`,
     //    and never echo arbitrary/unrecognized argv tokens.
@@ -1717,7 +1723,8 @@ fn dirty_state_operator_ux_contracts() {
         json!({"action": "wait", "scope": "participation", "reason": "api_dependency_unavailable"});
     let rendered_sustained = render_human("health_summary", &sustained_case, &wave2_ui);
     assert!(
-        rendered_sustained.starts_with("WAIT · participation · api_dependency_unavailable")
+        rendered_sustained
+            .starts_with("Decision: WAIT · participation · api_dependency_unavailable")
             && !rendered_sustained.contains("Local/lane blocker"),
         "{rendered_sustained}"
     );
@@ -1726,7 +1733,8 @@ fn dirty_state_operator_ux_contracts() {
     partial_inv["operator_decision"] = json!({"action": "review", "scope": "participation", "reason": "work_evidence_unavailable"});
     let rendered_partial_inv = render_human("health_summary", &partial_inv, &wave2_ui);
     assert!(
-        rendered_partial_inv.starts_with("REVIEW · participation · work_evidence_unavailable")
+        rendered_partial_inv
+            .starts_with("Decision: REVIEW · participation · work_evidence_unavailable")
             && !rendered_partial_inv.contains("Sustained upstream outage"),
         "{rendered_partial_inv}"
     );
@@ -1736,7 +1744,7 @@ fn dirty_state_operator_ux_contracts() {
         json!({"action": "act", "scope": "answer", "reason": "admission_blocked"});
     let rendered_blocked_lane = render_human("health_summary", &blocked_lane_summary, &wave2_ui);
     assert!(
-        rendered_blocked_lane.starts_with("ACT · answer · admission_blocked")
+        rendered_blocked_lane.starts_with("Decision: ACT · answer · admission_blocked")
             && !rendered_blocked_lane.contains("Sustained upstream outage"),
         "{rendered_blocked_lane}"
     );
@@ -1749,7 +1757,7 @@ fn dirty_state_operator_ux_contracts() {
         json!({"action": "act", "scope": "answer", "reason": "model_attempt_budget_exhausted"});
     let rendered_mixed = render_human("health_summary", &mixed_local_fault, &wave2_ui);
     assert!(
-        rendered_mixed.starts_with("ACT · answer · model_attempt_budget_exhausted")
+        rendered_mixed.starts_with("Decision: ACT · answer · model_attempt_budget_exhausted")
             && !rendered_mixed.contains("Sustained upstream outage"),
         "{rendered_mixed}"
     );
@@ -2197,7 +2205,7 @@ fn update_readiness_distinguishes_undetermined_evidence_from_operator_action() {
         &ui::Ui::fixed(1_700_000_000),
     );
     assert!(
-        rendered.contains("Readiness: REVIEW · account · evidence_unavailable\nLegacy operator_action_required=true (operator required or undetermined; see decision above)."),
+        rendered.contains("Readiness: REVIEW · account · evidence_unavailable\nLegacy operator_action_required=true (operator required or undetermined; see Readiness above)."),
         "{rendered}"
     );
 }
@@ -3381,7 +3389,7 @@ fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verb
     let rendered = render_human("doctor", &report, &ui);
     assert!(
         rendered
-            .contains("Release: unknown; evidence=unavailable; reason=update_signature_missing"),
+            .contains("Update check: unknown; cache=unavailable; reason=update_signature_missing"),
         "{rendered}"
     );
     assert!(
@@ -3702,7 +3710,7 @@ fn w5a_health_summary_unmanaged_controller_and_no_false_warmup_masking() {
     });
     let rendered = render_human("health_summary", &summary, &ui);
     assert!(
-        rendered.starts_with("REVIEW · judge · work_evidence_unavailable · epoch 214"),
+        rendered.starts_with("Decision: REVIEW · judge · work_evidence_unavailable · epoch 214"),
         "{rendered}"
     );
     assert!(
@@ -3753,7 +3761,9 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
     stale_case["operator_decision"] = json!({"action": "review", "scope": "participation", "reason": "challenge_observation_stale"});
     let stale_out = render_human("health_summary", &stale_case, &ui);
     assert!(
-        stale_out.starts_with("REVIEW · participation · challenge_observation_stale · epoch 214"),
+        stale_out.starts_with(
+            "Decision: REVIEW · participation · challenge_observation_stale · epoch 214"
+        ),
         "{stale_out}"
     );
     assert!(!stale_out.contains("Local/lane blocker"), "{stale_out}");
@@ -3782,7 +3792,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         json!({"action": "wait", "scope": "answer", "reason": "shared_server_restriction"});
     let outage_out = render_human("health_summary", &unmanaged_outage, &ui);
     assert!(
-        outage_out.starts_with("WAIT · answer · shared_server_restriction · epoch 214"),
+        outage_out.starts_with("Decision: WAIT · answer · shared_server_restriction · epoch 214"),
         "{outage_out}"
     );
     assert!(!outage_out.contains("Local/lane blocker"), "{outage_out}");
@@ -3802,7 +3812,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         json!({"action": "act", "scope": "judge", "reason": "read_authentication_failed"});
     let mixed_out = render_human("health_summary", &mixed_local, &ui);
     assert!(
-        mixed_out.starts_with("ACT · judge · read_authentication_failed · epoch 214"),
+        mixed_out.starts_with("Decision: ACT · judge · read_authentication_failed · epoch 214"),
         "{mixed_out}"
     );
 
@@ -3812,7 +3822,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         json!({"action": "act", "scope": "controller", "reason": "controller_degraded"});
     let dead_out = render_human("health_summary", &dead_ctrl, &ui);
     assert!(
-        dead_out.starts_with("ACT · controller · controller_degraded · epoch 214"),
+        dead_out.starts_with("Decision: ACT · controller · controller_degraded · epoch 214"),
         "{dead_out}"
     );
 
@@ -3823,7 +3833,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         json!({"action": "act", "scope": "controller", "reason": "lane_control_state_missing"});
     let cont_out = render_human("health_summary", &continuity, &ui);
     assert!(
-        cont_out.starts_with("ACT · controller · lane_control_state_missing · epoch 214"),
+        cont_out.starts_with("Decision: ACT · controller · lane_control_state_missing · epoch 214"),
         "{cont_out}"
     );
 
@@ -3937,7 +3947,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         json!({"action": "review", "scope": "answer", "reason": "challenge_unobserved"});
     let cold_out = render_human("health_summary", &cold_stale, &ui);
     assert!(
-        cold_out.starts_with("REVIEW · answer · challenge_unobserved · epoch 214")
+        cold_out.starts_with("Decision: REVIEW · answer · challenge_unobserved · epoch 214")
             && !cold_out.contains("Local/lane blocker"),
         "{cold_out}"
     );
@@ -3947,7 +3957,7 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         json!({"action": "act", "scope": "answer", "reason": "answer_evidence_unavailable"});
     let bare_out = render_human("health_summary", &bare_ans, &ui);
     assert!(
-        bare_out.starts_with("ACT · answer · answer_evidence_unavailable · epoch 214"),
+        bare_out.starts_with("Decision: ACT · answer · answer_evidence_unavailable · epoch 214"),
         "{bare_out}"
     );
 }

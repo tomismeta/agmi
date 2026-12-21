@@ -113,7 +113,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let s = &view.summary;
     let _ = write!(
         out,
-        "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown_outcomes={} (attempt-scoped, not unique challenges)",
+        "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown_outcomes={} (attempt-scoped, not unique challenges or the unresolved ledger count in `agmi recover triage`)",
         fmt_opt_u64(s.graded),
         fmt_opt_u64(s.passed),
         fmt_opt_u64(s.failed),
@@ -590,15 +590,21 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
 
 pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
     let view: OperationsListView = views::from_value(data);
-    let _ = writeln!(out, "{} {}", ui.bold("Operations:"), view.operations.len());
-    let _ = writeln!(
-        out,
-        "Use `agmi operations list --outstanding` for unfinished work."
-    );
+    let mut counts = std::collections::BTreeMap::new();
+    for op in &view.operations {
+        let state = op.state.as_deref().unwrap_or("unknown");
+        *counts.entry(state).or_insert(0) += 1;
+    }
+    let _ = write!(out, "{} {}", ui.bold("Operations:"), view.operations.len());
+    for (state, count) in counts {
+        let _ = write!(out, " · {state}={count}");
+    }
+    out.push_str("\nMatching operation rows only. `agmi recover triage` partitions the full tracked ledger, including retained and model records.\n");
     if view.operations.is_empty() {
         let _ = writeln!(out, "  no operations matched");
         return;
     }
+    let mut has_lint = false;
     for op in &view.operations {
         let updated = op
             .updated_at
@@ -661,6 +667,7 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
             let _ = write!(out, " · [{}]", flags.join(", "));
         }
         if let Some(lint) = op.naturalness.as_ref().and_then(format_naturalness_flags) {
+            has_lint = true;
             let _ = write!(out, " · {}", ui.warn(&format!("lint=[{lint}]")));
         }
         let _ = writeln!(out);
@@ -670,6 +677,9 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
             out,
             "Next page: rerun with --before {next_before} (preserving any --config/--kind/--state/--outstanding/--epoch/--since/--unacknowledged/--limit filters)"
         );
+    }
+    if has_lint {
+        out.push_str("Lint (non-gating; not a rejection or jury score): crammed = all required words in one sentence; triplet = one-word sentence triplet; overlap = history trigram overlap.\n");
     }
 }
 

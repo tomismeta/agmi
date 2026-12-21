@@ -690,7 +690,6 @@ pub fn compact_diagnostics(data: &mut Value) {
         "hosted_identity",
         "desired_capabilities",
         "migration",
-        "legacy_observation",
         "effects",
     ] {
         if source.get(name).is_some() {
@@ -947,12 +946,20 @@ pub fn compact_diagnostics(data: &mut Value) {
             &mut truncated,
         );
     }
-    if source.get("effective_runtime").is_some() {
-        out["effective_runtime"] = fields(
-            &source["effective_runtime"],
+    for (name, cols) in [
+        ("legacy_observation", "epoch,observed_at,basis"),
+        (
+            "effective_runtime",
             "revision,reload_blocked,observed_at,authority_epoch",
-            &mut truncated,
-        );
+        ),
+    ] {
+        if let Some(value) = source.get(name) {
+            out[name] = if value.is_object() {
+                fields(value, cols, &mut truncated)
+            } else {
+                Value::Null
+            };
+        }
     }
     out["components"]["controller"] =
         fields(&source["components"]["controller"], FINDING, &mut truncated);
@@ -1118,11 +1125,7 @@ pub fn compact_diagnostics(data: &mut Value) {
             fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
         }
     }
-    for name in [
-        "effective_capabilities",
-        "lane_participation",
-        "effective_runtime",
-    ] {
+    for name in ["effective_capabilities", "lane_participation"] {
         if fits {
             break;
         }
@@ -1131,12 +1134,6 @@ pub fn compact_diagnostics(data: &mut Value) {
                 for lane in LANES {
                     out[name][lane] = fields(&out[name][lane], "mode", &mut truncated);
                 }
-            } else if name == "effective_runtime" {
-                out[name] = fields(
-                    &source["effective_runtime"],
-                    "revision,reload_blocked",
-                    &mut truncated,
-                );
             } else {
                 out[name] = json!({});
             }
@@ -1266,6 +1263,8 @@ pub fn compact_diagnostics(data: &mut Value) {
                         | "origin_policy"
                         | "pending_work_totals"
                         | "request_activity"
+                        | "effective_runtime"
+                        | "legacy_observation"
                         | "current_epoch"
                         | "risk"
                         | "uncertainty_summary"
@@ -1453,23 +1452,6 @@ fn trim_hard_floor_to_budget(
     }
     let preserved_participation = minimal_participation(source, out);
     let preserved_identity = minimal_hosted_identity(source);
-    let preserved_runtime = source
-        .get("effective_runtime")
-        .filter(|v| v.is_object())
-        .map(|rt| {
-            let mut m = serde_json::Map::new();
-            if let Some(rev) = rt["revision"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128)
-            {
-                m.insert("revision".to_owned(), json!(rev));
-            }
-            if let Some(rb) = rt["reload_blocked"].as_bool() {
-                m.insert("reload_blocked".to_owned(), json!(rb));
-            }
-            Value::Object(m)
-        })
-        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()));
     if let Some(obj) = out.as_object_mut() {
         for name in [
             "release_advisory",
@@ -1479,12 +1461,10 @@ fn trim_hard_floor_to_budget(
             "thresholds",
             "observations",
             "migration",
-            "legacy_observation",
             "desired_capabilities",
             "assessment_scope",
             "last_reported_build",
             "hosted_identity",
-            "effective_runtime",
             "process_observation",
             "selected_image",
             "effects",
@@ -1504,9 +1484,6 @@ fn trim_hard_floor_to_budget(
     }
     if let Some(hi) = preserved_identity {
         out["hosted_identity"] = hi;
-    }
-    if let Some(rt) = preserved_runtime {
-        out["effective_runtime"] = rt;
     }
     if within_budget(out) {
         return;
@@ -1671,6 +1648,8 @@ fn trim_hard_floor_to_budget(
         "issue_count",
         "writer_authority",
         "request_activity",
+        "effective_runtime",
+        "legacy_observation",
         "pending_work_totals",
         "origin_policy",
         "supervision",

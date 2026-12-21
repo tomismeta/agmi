@@ -13,7 +13,7 @@ use agmi::capability::LaneId;
 use serde_json::Value;
 use std::fmt::Write as _;
 
-fn short_revision(rev: &str) -> Option<&str> {
+pub(super) fn short_revision(rev: &str) -> Option<&str> {
     let trimmed = rev.trim();
     if trimmed.is_empty() {
         return None;

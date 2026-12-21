@@ -1384,10 +1384,16 @@ fn evaluate_evidence(options: Options, status: &Value, at: i64) -> Value {
     result["affected_capabilities"] = status["affected_capabilities"].clone();
     result["progress_age_seconds"] = json!(age(&status["last_progress_at"], at));
     result["effective_capabilities"] = effective["policy"]["capabilities"].clone();
-    result["effective_runtime"] = json!({
-        "revision": effective["revision"].as_str(),
-        "reload_blocked": effective["reload_blocked"].as_bool(),
-    });
+    result["effective_runtime"] = if effective.is_object() {
+        json!({
+            "revision": effective["revision"].as_str(),
+            "reload_blocked": effective["reload_blocked"].as_bool(),
+            "observed_at": effective["observed_at"].as_i64(),
+            "authority_epoch": effective["authority_epoch"].as_u64(),
+        })
+    } else {
+        Value::Null
+    };
     result["lane_controls"] = status["lane_controls"].clone();
     result["lane_participation"] = status["lane_participation"].clone();
     result["participation"] = status["participation"].clone();

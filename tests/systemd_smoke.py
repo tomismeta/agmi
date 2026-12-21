@@ -1385,7 +1385,7 @@ def managed_health_exit(binary, home):
         human_wait = subprocess.run([str(binary), 'health', '--summary'], capture_output=True,
                                     text=True, timeout=15, check=False)
         assert human_wait.returncode == 1, human_wait.stdout
-        assert (human_wait.stdout.startswith('WAIT · answer · operation_backoff')
+        assert (human_wait.stdout.startswith('Decision: WAIT · answer · operation_backoff')
                 and 'Legacy operator_action_required=false (see decision above).' in human_wait.stdout
                 and 'Health summary: blocked · local evidence only' in human_wait.stdout
                 and 'attention required' not in human_wait.stdout), human_wait.stdout
@@ -1401,7 +1401,7 @@ def managed_health_exit(binary, home):
         human_paused = subprocess.run([str(binary), 'health', '--summary'], capture_output=True,
                                       text=True, timeout=15, check=False)
         assert human_paused.returncode == 1, human_paused.stdout
-        assert (human_paused.stdout.startswith('ACT · ')
+        assert (human_paused.stdout.startswith('Decision: ACT · ')
                 and 'Legacy operator_action_required=true (operator required or undetermined; see decision above).' in human_paused.stdout
                 and 'Health summary: degraded · local evidence only' in human_paused.stdout), human_paused.stdout
         managed_status(1, 'exit-code')

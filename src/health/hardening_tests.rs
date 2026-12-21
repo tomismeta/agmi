@@ -1742,7 +1742,7 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
             "mine": {"paused": false, "authoritative_closure": closure}
         },
         "migration": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
-        "legacy_observation": {"status": pad, "reason": pad, "source": pad, "evidence": pad, "issues": pad_reasons},
+        "legacy_observation": null,
         "desired_capabilities": {"answer": pad, "judge": pad, "mine": pad, "reason": pad, "issues": pad_reasons},
         "origin_delivery": {
             "enabled": true,
@@ -1784,8 +1784,15 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
     enrich_status(&mut uninit_status, Options::default(), 1_797_379_000);
     assert_eq!(uninit_status["evidence"], "local_only");
 
+    let runtime = json!({
+        "revision": "a".repeat(64), "reload_blocked": false,
+        "observed_at": 1_797_378_990_i64, "authority_epoch": 17
+    });
+    big["effective_runtime"] = runtime.clone();
     let mut doctor_copy = big.clone();
     compact_diagnostics(&mut big);
+    assert_eq!(big["effective_runtime"], runtime);
+    assert_eq!(big.get("legacy_observation"), Some(&Value::Null));
     let compact_bytes = serde_json::to_vec(&big).unwrap().len();
     assert!(
         compact_bytes <= 15 * 1024,
@@ -1817,6 +1824,8 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
     assert_eq!(big["authorization"]["applies_to"], "mutation_request");
 
     crate::doctor::compact_diagnostics_with_release_advisory(&mut doctor_copy);
+    assert_eq!(doctor_copy["effective_runtime"], runtime);
+    assert_eq!(doctor_copy.get("legacy_observation"), Some(&Value::Null));
     let doc_bytes = serde_json::to_vec(&doctor_copy).unwrap().len();
     assert!(
         doc_bytes <= 15 * 1024,
