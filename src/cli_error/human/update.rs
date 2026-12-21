@@ -27,11 +27,15 @@ pub(super) fn render_update(out: &mut String, data: &Value, ui: &Ui) {
         .reason
         .as_deref()
         .unwrap_or("no_reason_reported");
-    let _ = writeln!(
-        out,
-        "Update: {} ({reason})",
-        ui.status_badge(view.update.status.as_deref().unwrap_or("unknown")),
-    );
+    if reason == "installed_version_newer" && view.update.status.as_deref() == Some("current") {
+        out.push_str("Update: installed version is newer than published stable.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "Update: {} ({reason})",
+            ui.status_badge(view.update.status.as_deref().unwrap_or("unknown")),
+        );
+    }
     if let Some(note) = update_reason_note(reason) {
         let _ = writeln!(out, "Trust: {note}");
     }
@@ -357,7 +361,12 @@ pub(super) fn render_install_or_service(out: &mut String, kind: &str, data: &Val
     };
     let is_status = kind == "service"
         && (view.plan.arguments.get(1).map(String::as_str) == Some("status")
+            || data["arguments"][1] == "status"
             || stage.as_str() == Some("status"));
+    if is_status && view.dry_run == Some(true) {
+        out.push_str("Plan only: service status was not queried; run agmi service status.\n");
+        return;
+    }
     let installed_release = view
         .manager
         .as_ref()
@@ -428,4 +437,5 @@ pub(super) fn render_install_or_service(out: &mut String, kind: &str, data: &Val
             let _ = writeln!(out);
         }
     }
+    render_actions(out, &data["next_actions"], ui);
 }

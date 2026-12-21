@@ -50,7 +50,7 @@ fn render_origin_policy(out: &mut String, policy: &OriginPolicyView, ui: &Ui) {
     }
     let _ = writeln!(
         out,
-        " · saved effective {} · last reported {} · {}",
+        " · saved policy revision {} · last reported {} · {}",
         revision(policy.effective_revision.as_deref()),
         revision(policy.runtime_policy_revision.as_deref()),
         match policy.runtime_matches_configured {
@@ -90,6 +90,15 @@ pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bo
         ui.dim("(local evidence only)"),
         ui.status_badge(outcome)
     );
+    if let Some(revision) = view
+        .diag
+        .effective_runtime
+        .revision
+        .as_deref()
+        .and_then(super::health::short_revision)
+    {
+        let _ = writeln!(out, "Effective runtime revision: {revision}");
+    }
     if view.supervision.as_deref() == Some("caller_managed") {
         let _ = writeln!(
             out,

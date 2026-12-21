@@ -121,7 +121,12 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
     let epoch = &data["current_epoch"];
     let _ = write!(
         out,
-        "Decision: {action} · {scope} · {reason} · epoch {}",
+        "Decision: {action} · {scope} · {reason}{} · epoch {}",
+        if reason == "continuing_owner_unverified" {
+            " (continuous controller not confirmed)"
+        } else {
+            ""
+        },
         fmt_opt_u64(epoch["epoch"].as_u64())
     );
     if let Some(answered) = epoch["answered"].as_bool() {
@@ -153,6 +158,9 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
             "unknown"
         });
     let _ = write!(out, "Process: {process}");
+    if process == "unknown" {
+        out.push_str(" (no verified process evidence)");
+    }
     if let Some(owner) = ctrl["owner"].as_str() {
         let mode = str_or(&ctrl["run_mode"], "mode unknown");
         if owner != "unknown" || mode != "unknown" {
@@ -288,16 +296,29 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
     {
         out.push_str("Disagreement: fresh challenge says answered=false despite a confirmed receipt. Preserve both observations; never replay.\n");
     }
-    if answer["lint"].as_array().is_some_and(|flags| {
-        flags
+    if let Some(flags) = answer["lint"].as_array() {
+        let tags: Vec<_> = flags
             .iter()
-            .any(|f| f == "crammed_all_words_single_sentence")
-    }) {
-        let _ = writeln!(
-            out,
-            "Answer {} lint=[crammed] (non-gating advisory): all required words occur in one sentence; not a rejection or jury score.",
-            op_hash(answer["lint_operation_id"].as_i64())
-        );
+            .filter_map(|flag| match flag.as_str()? {
+                "one_word_sentence_triplet" => Some("triplet"),
+                "crammed_all_words_single_sentence" => Some("crammed"),
+                "high_history_overlap" => Some("overlap"),
+                _ => None,
+            })
+            .collect();
+        if !tags.is_empty() {
+            let _ = writeln!(
+                out,
+                "Answer {} lint=[{}] (non-gating advisory): {}not a rejection or jury score.",
+                op_hash(answer["lint_operation_id"].as_i64()),
+                tags.join(","),
+                if tags == ["crammed"] {
+                    "all required words occur in one sentence; "
+                } else {
+                    ""
+                }
+            );
+        }
     }
 }
 
@@ -811,11 +832,11 @@ fn format_activity_window_summary(w: &ActivityWindowTotalsView) -> Option<String
         return None;
     }
     let mut text = format!(
-        "{logical} logical, {dispatches} dispatches, {attempts} wire attempts, {usable} usable (of which {changed} changed)"
+        "{logical} logical, {dispatches} dispatches, {attempts} wire attempts, {usable} usable (accepted locally; {changed} changed)"
     );
     for (n, label) in [
         (joined, "joined"),
-        (restricted, "restricted"),
+        (restricted, "restricted (server limits observed)"),
         (deferred, "deferred"),
     ] {
         if n > 0 {
@@ -859,7 +880,7 @@ pub(super) fn render_request_activity(out: &mut String, activity: &RequestActivi
 pub(super) fn render_pressure(out: &mut String, activity: &RequestActivityView, ui: &Ui) {
     let p = &activity.pressure;
     let aggregate = match p.aggregate_open {
-        Some(true) => "open (breaker pacing)",
+        Some(true) => "open (reads slowed by breaker)",
         Some(false) => "closed (normal pacing)",
         None => "unknown",
     };
@@ -1117,6 +1138,9 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
     );
     if let Some(state) = work.continuation.state.as_deref() {
         let _ = write!(out, "; continuation={state}");
+        if state == "unknown" {
+            out.push_str(" (automatic progress unverified)");
+        }
         if let Some(target) = work.continuation.target.as_deref().filter(|t| *t != "none") {
             let _ = write!(out, " ({target})");
         }

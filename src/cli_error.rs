@@ -286,12 +286,17 @@ pub(crate) fn execution_for(
     config: Option<&Path>,
     command: &crate::Command,
 ) -> Value {
-    use crate::{Command, ConfigCommand, RecoveryCommand, ReleasesCommand};
+    use crate::{Command, ConfigCommand, IdentityCommand, RecoveryCommand, ReleasesCommand};
 
     let ctx = match command {
         Command::Status { .. } => InvocationContext::Status,
         Command::Health { .. } => InvocationContext::Health,
         Command::Doctor { repair: false, .. } => InvocationContext::Doctor,
+        Command::Identity { command } => InvocationContext::Exact(match command {
+            IdentityCommand::Status => &["identity", "status"],
+            IdentityCommand::Resume { .. } => &["identity", "resume"],
+            IdentityCommand::Create { .. } => &["identity", "create"],
+        }),
         Command::Service { action, .. } if action == "status" => {
             InvocationContext::Exact(&["service", "status"])
         }
@@ -539,13 +544,32 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
         };
         return json!({"code": err.0, "message": message, "details": {}, "next_actions": [action(config, &["recover", "resolve", "--help"], false)]});
     }
-    if let Some((code, message, details)) = agmi::registration::error_details(error) {
+    if let Some(err) = error.downcast_ref::<agmi::simulate::ReportDestinationError>() {
         return json!({
-            "code": code,
-            "message": message,
-            "details": details,
-            "next_actions": [action(config, &["identity", "status"], false), action(config, &["identity", "create", "--help"], false)]
+            "code":"simulation_output_invalid", "message":err.to_string(), "details":{},
+            "next_actions":[action(config, &["simulate", "answer", "--help"], false)]
         });
+    }
+    if let Some((code, message, details)) = agmi::registration::error_details(error) {
+        let actions = match details["cause"].as_str() {
+            Some(
+                "existing_install_without_attempt"
+                | "existing_install_after_rejection"
+                | "no_retained_attempt",
+            ) => [
+                action(config, &["status"], false),
+                action(config, &["config", "show"], false),
+            ],
+            _ if code == "registration_conflict" => [
+                action(config, &["identity", "status"], false),
+                action(config, &["config", "show"], false),
+            ],
+            _ => [
+                action(config, &["identity", "status"], false),
+                action(config, &["identity", "create", "--help"], false),
+            ],
+        };
+        return json!({"code": code, "message": message, "details": details, "next_actions": actions});
     }
     let boundary = error.downcast_ref::<BoundaryError>();
     let lifecycle = error.downcast_ref::<agmi::lifecycle::LifecycleError>();

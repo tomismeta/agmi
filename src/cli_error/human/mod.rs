@@ -58,6 +58,54 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "logs" => epoch::render_logs(&mut out, data, ui, false),
         "logs_reverse" => epoch::render_logs(&mut out, data, ui, true),
         "agents" => epoch::render_agents(&mut out, data, ui),
+        "recovery_grants" => {
+            let grants = data["grants"].as_array().map_or(&[][..], Vec::as_slice);
+            if grants.is_empty() {
+                out.push_str("No recovery grants on this page.\n");
+            }
+            let shown = grants.len().min(20);
+            for grant in &grants[..shown] {
+                let _ = writeln!(
+                    out,
+                    "Grant {} · {:.16} · epoch {} · {:.16}",
+                    common::op_hash(grant["grant_id"].as_i64()),
+                    str_or(&grant["kind"], "unknown"),
+                    common::fmt_opt_u64(grant["epoch"].as_u64()),
+                    str_or(&grant["state"], "unknown")
+                );
+            }
+            let before = if grants.len() > shown {
+                grants[shown - 1]["grant_id"].as_i64()
+            } else {
+                data["next_before"].as_i64()
+            };
+            if let Some(id) = before {
+                let _ = writeln!(out, "Next page: rerun with --before {id}.");
+            }
+        }
+        "config_migrate_status" => {
+            let _ = writeln!(out, "Migration: {:.32}", str_or(&data["phase"], "unknown"));
+            if let Some(present) = data["journal_present"].as_bool() {
+                let _ = writeln!(out, "Journal present: {present}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Target journal format: {} · pending={} · further migration required={}",
+                    common::fmt_opt_u64(data["target_journal_format"].as_u64()),
+                    common::fmt_opt_bool(data["pending"].as_bool()),
+                    common::fmt_opt_bool(data["further_migration_required"].as_bool())
+                );
+                let _ = writeln!(
+                    out,
+                    "Recovery supported: {} · preserved history: {}",
+                    common::fmt_opt_bool(data["recovery_supported"].as_bool()),
+                    data["history"].as_array().map_or(0, Vec::len)
+                );
+                if let Some(note) = data["recovery_prerequisite"].as_str() {
+                    let _ = writeln!(out, "Recovery prerequisite: {note:.384}");
+                }
+            }
+        }
         "recovery_inspect" => recover::render_recovery_inspect(&mut out, data, ui),
         "recovery_ack" => recover::render_recovery_ack(&mut out, data, ui),
         "recovery_triage" => recover::render_recovery_triage(&mut out, data, ui),
@@ -68,7 +116,10 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "releases_list" => update::render_releases_list(&mut out, data, ui),
         "releases_prune" => update::render_releases_prune(&mut out, data, ui),
         "simulate_answer" => simulate::render_simulate_answer(&mut out, data, ui),
-        "install" | "service" => update::render_install_or_service(&mut out, kind, data, ui),
+        "install" | "service" => {
+            update::render_install_or_service(&mut out, kind, data, ui);
+            return out;
+        }
         "run" => {
             let _ = writeln!(
                 out,
@@ -212,6 +263,7 @@ pub(crate) fn human_error(error: &Value) {
     let d = &error["details"];
     for (k, lbl) in [
         ("reason", "Reason"),
+        ("cause", "Cause"),
         ("failure_code", "Failure"),
         ("stage", "Stage"),
         ("activation", "Activation"),
@@ -387,6 +439,108 @@ pub(super) fn render_actions(out: &mut String, actions: &Value, ui: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_runs_distinguish_unqueried_service_and_newer_installed_release() {
+        let ui = Ui::fixed(10_000);
+        let mut plan =
+            agmi::lifecycle::installer(&["service".into(), "status".into()], true).unwrap();
+        plan["next_actions"] = crate::cli_error::service_actions(&plan);
+        let out = render_human("service", &plan, &ui);
+        assert_eq!(
+            out,
+            "Plan only: service status was not queried; run agmi service status.\n"
+        );
+        let update = json!({
+            "update":{"status":"current","reason":"installed_version_newer","dry_run":true}
+        });
+        let out = render_human("update", &update, &ui);
+        assert!(out.contains("installed version is newer than published stable"));
+        assert!(out.contains("No activation or repair performed."));
+        assert!(!out.contains("Update: current"));
+    }
+
+    #[test]
+    fn grants_show_bounded_history_and_a_cursor_without_skipping_rows() {
+        let ui = Ui::fixed(10_000);
+        let empty = render_human(
+            "recovery_grants",
+            &json!({"grants":[],"next_before":null}),
+            &ui,
+        );
+        assert!(empty.contains("No recovery grants"));
+        let grants: Vec<_> = (1..=21)
+            .rev()
+            .map(|id| json!({"grant_id":id,"epoch":12,"kind":"answer","state":"consumed"}))
+            .collect();
+        let out = render_human(
+            "recovery_grants",
+            &json!({"grants":grants,"next_before":1}),
+            &ui,
+        );
+        assert!(out.contains("Grant #21 · answer · epoch 12 · consumed"));
+        assert!(!out.contains("Grant #1 ·"));
+        assert!(out.contains("rerun with --before 2."));
+        let out = render_human(
+            "recovery_grants",
+            &json!({"grants":[grants[0]],"next_before":21}),
+            &ui,
+        );
+        assert!(out.contains("rerun with --before 21."));
+    }
+
+    #[test]
+    fn migration_status_shows_recovery_requirements_without_sealed_material() {
+        let ui = Ui::fixed(10_000);
+        let empty = render_human(
+            "config_migrate_status",
+            &json!({"phase":"absent","journal_present":false}),
+            &ui,
+        );
+        assert!(empty.contains("Migration: absent\nJournal present: false"));
+        let data = json!({
+            "phase":"journal_ready","pending":true,"target_journal_format":4,
+            "recovery_supported":true,"recovery_prerequisite":"Verify admission authority.",
+            "further_migration_required":true,"history":[{"token":"private-token"}],
+            "token":"private-token","sealed_raw":"private-export"
+        });
+        let out = render_human("config_migrate_status", &data, &ui);
+        assert!(out.contains("Migration: journal_ready"));
+        assert!(
+            out.contains(
+                "Target journal format: 4 · pending=true · further migration required=true"
+            )
+        );
+        assert!(out.contains("Recovery supported: true · preserved history: 1"));
+        assert!(out.contains("Recovery prerequisite: Verify admission authority."));
+        assert!(!out.contains("private-"));
+    }
+
+    #[test]
+    fn unknown_controller_evidence_and_answer_advisories_are_explicit() {
+        let ui = Ui::fixed(10_000);
+        let mut data = json!({
+            "operator_decision":{"action":"monitor","scope":"controller","reason":"continuing_owner_unverified"},
+            "controller":{"state":"unknown"},
+            "work":{"answer":{"continuation":{"state":"unknown"},"lint_operation_id":17,
+                "lint":["one_word_sentence_triplet","crammed_all_words_single_sentence","high_history_overlap"]}}
+        });
+        for kind in ["health", "status"] {
+            let out = render_human(kind, &data, &ui);
+            assert!(out.contains("continuous controller not confirmed"));
+            assert!(out.contains("Process: unknown (no verified process evidence)"));
+            assert!(
+                out.contains("Answer #17 lint=[triplet,crammed,overlap] (non-gating advisory)")
+            );
+        }
+        data["work"]["answer"]["lint"] = json!(["high_history_overlap"]);
+        let out = render_human("health", &data, &ui);
+        assert!(out.contains("lint=[overlap] (non-gating advisory)"));
+        assert!(
+            out.contains("continuation=unknown (automatic progress unverified)"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn invalid_origin_policy_displaces_lane_wait_and_requires_owner_authorization() {
@@ -584,13 +738,15 @@ mod tests {
             "request_activity": {
                 "started_at": 1_700_000_000,
                 "sampled_at": 1_700_000_900,
-                "window_15m": {"logical": 1},
+                "window_15m": {"logical": 1, "restricted": 1, "usable": 1},
                 "window_1h": {"logical": 1},
                 "pressure": {"aggregate_open": false, "background_in_flight": 1, "background_limit": 3}
             }
         });
         let out = render_human("health_summary", &data, &Ui::fixed(1_700_000_900));
         assert!(out.contains("Requests · last 15m: 1 logical"));
+        assert!(out.contains("1 usable (accepted locally; 0 changed)"));
+        assert!(out.contains("1 restricted (server limits observed)"));
         assert!(out.contains(
             "Requests · last 1h (partial; 15m observed since 2023-11-14 22:13:20 UTC): 1 logical"
         ));
@@ -1291,6 +1447,7 @@ mod tests {
 
         // 7. U10: doctor origin_policy guidance with revision mismatch & opt-in trade-offs (zero URLs).
         let doctor_policy = json!({
+            "effective_runtime":{"revision":"0123456789abcdef"},
             "repair_requested": false,
             "repair_outcome": "not_requested",
             "origin_policy": {
@@ -1309,7 +1466,8 @@ mod tests {
         let doctor_out = render_human("doctor", &doctor_policy, &ui);
         assert!(
             doctor_out.contains("Origin fallback: saved enabled · 1 alternate origin (reads/pre-dispatch failover only; uncertain writes never replayed across origins)")
-                && doctor_out.contains("saved effective abcdef12 · last reported 12345678 · revisions differ; application unverified"),
+                && doctor_out.contains("saved policy revision abcdef12 · last reported 12345678 · revisions differ; application unverified")
+                && doctor_out.contains("Effective runtime revision: 0123456789ab\n"),
             "{doctor_out}"
         );
     }
@@ -1926,6 +2084,7 @@ mod tests {
                         "answer_rows": 1,
                         "dispatched_answer_rows": 1,
                         "unsent_answer_rows": 0,
+                        "graded": 1, "passed": 0, "failed": 1,
                         "usage_summary": {"coverage": "complete"},
                         "observability_highlights": ["slow_slot"]
                     }
@@ -1940,6 +2099,7 @@ mod tests {
                 && recent_out
                     .contains("agmi epoch --work-epoch 42 --before 99 --limit 1 --private")
                 && recent_out.contains("answers=1 (dispatched=1, unsent=0)")
+                && recent_out.contains("graded=1 (passed=0, failed=1)")
                 && recent_out.contains("highlights=[slow_slot]"),
             "{recent_out}"
         );

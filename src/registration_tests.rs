@@ -267,6 +267,45 @@ fn intent_without_capture_fences_reentry() {
 }
 #[cfg(unix)]
 #[test]
+fn registration_conflicts_report_only_the_mismatched_artifact() {
+    let root = private_root();
+    let paths = Paths::new(&root.path().join("config.toml")).unwrap();
+    let saved = fixture(
+        &paths,
+        json!({"ok":true,"address":format!("poa1{}", "1".repeat(32)),"api_key":"pk_registration_fixture"}),
+        200,
+        None,
+    );
+    write_saved(&paths, &saved);
+    for (path, cause) in [
+        (&paths.credential, "credential_mismatch"),
+        (&paths.metadata, "metadata_mismatch"),
+        (&paths.network, "network_mismatch"),
+        (&paths.config, "config_mismatch"),
+    ] {
+        publish(path, b"private-content").unwrap();
+        let err = resume(&paths.config, false).unwrap_err();
+        let (code, message, details) = error_details(&err).unwrap();
+        assert_eq!(code, "registration_conflict");
+        assert_eq!(details, json!({"cause":cause}));
+        assert!(!message.contains("private-content"));
+        assert!(!message.contains("pk_registration_fixture"));
+        assert!(!message.contains(root.path().to_str().unwrap()));
+        fs::remove_file(path).unwrap();
+    }
+    let mut opts = options();
+    opts.fallback_origins.push("https://invalid/private".into());
+    let err = prepare_registration_plan(&paths, &opts, None)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error_details(&err).unwrap().2,
+        json!({"cause":"invalid_origin"})
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn unsafe_files_and_conflicting_key_never_overwrite() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = private_root();
@@ -290,16 +329,17 @@ fn unsafe_files_and_conflicting_key_never_overwrite() {
 fn journal_gate_preserves_populated_roots_and_refuses_authority() {
     let root = private_root();
     let root = root.path().canonicalize().unwrap();
+    let paths = Paths::new(&root.join("config.toml")).unwrap();
     let state = root.join("agmi");
     fs::create_dir(&state).unwrap();
     fs::create_dir(state.join("releases")).unwrap();
     fs::create_dir(state.join("update-advisory")).unwrap();
     publish(&state.join("releases/retained"), b"immutable release").unwrap();
-    ensure_no_journal(&state).unwrap();
+    ensure_new_install(&paths, &state, false).unwrap();
     for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
         let artifact = state.join(name);
         publish(&artifact, b"existing authority").unwrap();
-        assert!(ensure_no_journal(&state).is_err());
+        assert!(ensure_new_install(&paths, &state, false).is_err());
         assert_eq!(fs::read(&artifact).unwrap(), b"existing authority");
         fs::remove_file(artifact).unwrap();
     }
@@ -311,10 +351,10 @@ fn journal_gate_preserves_populated_roots_and_refuses_authority() {
     {
         use std::os::unix::fs::symlink;
         symlink(root.join("missing"), state.join("state.sqlite3-wal")).unwrap();
-        assert!(ensure_no_journal(&state).is_err());
+        assert!(ensure_new_install(&paths, &state, false).is_err());
         fs::remove_file(state.join("state.sqlite3-wal")).unwrap();
         symlink(&state, root.join("state-alias")).unwrap();
-        assert!(ensure_no_journal(&root.join("state-alias")).is_err());
+        assert!(ensure_new_install(&paths, &root.join("state-alias"), false).is_err());
     }
 }
 
@@ -1151,6 +1191,10 @@ async fn w5e_r1_portable_root_registration_normalizes_state_and_preserves_root_c
     fs::write(box_state.join("state.sqlite3"), b"sqlite-placeholder").unwrap();
     let box_cfg = box_dir.join("config.toml");
     let status_err = status_with_portable_root(&box_cfg, true).unwrap_err();
+    assert_eq!(
+        error_details(&status_err).unwrap().2,
+        json!({"cause":"existing_install_without_attempt"})
+    );
     assert_eq!(
         error_details(&status_err).unwrap().0,
         "registration_conflict"

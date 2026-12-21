@@ -10,6 +10,7 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
+pub use report::ReportDestinationError;
 pub use runner::{simulate_answer, simulate_answer_batch};
 
 use crate::config::ModelConfig;

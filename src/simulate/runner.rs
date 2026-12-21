@@ -414,7 +414,8 @@ fn prepare_single_run(
             config,
             target.run_cfg.output,
             target.run_cfg.confirm,
-        )?
+        )
+        .context(super::ReportDestinationError)?
     };
     let inputs = reconstruct_inputs_pinned(
         config_path,
@@ -1680,6 +1681,16 @@ fn validate_and_pin_batch_dirs(
         requested_count <= MAX_SIMULATE_BATCH_EPOCHS as u64,
         "invalid --epochs range: {requested_count} epochs exceeds maximum batch size of {MAX_SIMULATE_BATCH_EPOCHS}"
     );
+    pin_batch_dirs(config_path, config, opts, requested_count)
+        .context(super::ReportDestinationError)
+}
+
+fn pin_batch_dirs(
+    config_path: &Path,
+    config: &Config,
+    opts: &SimulateAnswerBatchOptions,
+    requested_count: u64,
+) -> Result<PinnedBatchDirs> {
     // Validate UTF-8 path representability AND pin BOTH child (`<state_dir>/simulations`)
     // and aggregate (`--output` or `<state_dir>/simulations`) directory descriptors UPFRONT
     // before any model calls run, retaining BOTH descriptors across all child epochs.

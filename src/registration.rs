@@ -86,11 +86,15 @@ fn io_error() -> anyhow::Error {
         json!({}),
     )
 }
-fn conflict() -> anyhow::Error {
+fn conflict(cause: &'static str) -> anyhow::Error {
     error(
         "registration_conflict",
-        "Existing identity or registration evidence conflicts with this request. Keep all files; registration never replaces identity or evidence.",
-        json!({}),
+        if cause == "existing_install_without_attempt" {
+            "Existing configuration or state found without a retained registration attempt. Registration history is separate from verification of the current participation identity. Keep all files."
+        } else {
+            "Registration conflicts with the request or local evidence. Retained registration history does not verify the current participation identity. Keep all files."
+        },
+        json!({"cause":cause}),
     )
 }
 fn unknown() -> anyhow::Error {
@@ -159,7 +163,7 @@ impl Paths {
             || name.starts_with("registration")
             || name.ends_with(".origins.toml")
         {
-            return Err(conflict());
+            return Err(conflict("reserved_config_name"));
         }
         let credential = parent.join("credential");
         let metadata = parent.join("registration.json");
@@ -384,7 +388,7 @@ fn publish_derived(path: &Path, bytes: &[u8]) -> Result<()> {
             Err(crate::fs_util::AtomicWriteNewError::NotCreated(err))
                 if err.kind() == std::io::ErrorKind::AlreadyExists =>
             {
-                Err(conflict())
+                Err(conflict("publication_target_exists"))
             }
             Err(crate::fs_util::AtomicWriteNewError::NotCreated(err))
                 if err.kind() == std::io::ErrorKind::PermissionDenied =>
@@ -434,7 +438,7 @@ fn promote_pending_capture(paths: &Paths, attempt: u32) -> Result<()> {
         if let Err(err) = crate::os::files::rename_noreplace_in_dir(&dir_file, src_name, &dst_name)
         {
             return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
-                conflict()
+                conflict("capture_exists")
             } else {
                 io_error()
             });
@@ -451,20 +455,29 @@ fn promote_pending_capture(paths: &Paths, attempt: u32) -> Result<()> {
 fn publish_matching(path: &Path, bytes: &[u8]) -> Result<()> {
     match read_private(path, MAX_CAPTURE)? {
         Some(existing) if existing == bytes => sync_private(path),
-        Some(_) => Err(conflict()),
+        Some(_) => Err(conflict("publication_mismatch")),
         None => publish_derived(path, bytes),
     }
 }
-fn ensure_absent(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(conflict()),
-        Err(_) => Err(io_error()),
-    }
-}
 
-/// Inspect journal authority without opening SQLite or claiming the install root.
-fn ensure_no_journal(state: &Path) -> Result<()> {
+fn ensure_new_install(paths: &Paths, state: &Path, retained: bool) -> Result<()> {
+    let ensure_absent = |path: &Path| match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(conflict(if retained {
+            "existing_install_after_rejection"
+        } else {
+            "existing_install_without_attempt"
+        })),
+        Err(_) => Err(io_error()),
+    };
+    for path in [
+        &paths.config,
+        &paths.credential,
+        &paths.metadata,
+        &paths.network,
+    ] {
+        ensure_absent(path)?;
+    }
     for ancestor in state.ancestors() {
         let metadata = match fs::symlink_metadata(ancestor) {
             Ok(metadata) => metadata,
@@ -911,7 +924,7 @@ fn binding_with_trust(
         error(
             "registration_invalid_options",
             "Use a trusted network origin and valid finite registration limits.",
-            json!({}),
+            json!({"cause":"invalid_origin"}),
         )
     })?;
     if !safe_segment(&options.chain, 64)
@@ -1019,7 +1032,7 @@ fn prepare_registration_plan(
     let portable_state = paths.parent.join("state");
     let state_dir = if let Some(saved) = retained {
         if options.portable_root && saved.intent.binding.state_dir != portable_state {
-            return Err(conflict());
+            return Err(conflict("state_directory_mismatch"));
         }
         saved.intent.binding.state_dir.clone()
     } else if options.portable_root {
@@ -1038,7 +1051,7 @@ fn prepare_registration_plan(
     let (effective_trusted, effective_fallbacks) = resolve_effective_origins(options, retained);
     let binding = binding_with_trust(paths, options, state_dir, effective_trusted)?;
     let origin = validate_origin_with_trust(&binding.base_url, &binding.trusted_origins)
-        .map_err(|_| conflict())?;
+        .map_err(|_| conflict("invalid_origin"))?;
     let mut candidate_origins = vec![origin.clone()];
     let mut validated_fallback_strings = Vec::new();
     let mut trusted_normalized = Vec::with_capacity(binding.trusted_origins.len());
@@ -1049,27 +1062,27 @@ fn prepare_registration_plan(
     }
     for raw_fb in &effective_fallbacks {
         if candidate_origins.len() >= crate::net::origins::MAX_CANDIDATE_ORIGINS {
-            return Err(conflict());
+            return Err(conflict("invalid_origin"));
         }
-        let fb_url =
-            validate_origin_with_trust(raw_fb, &binding.trusted_origins).map_err(|_| conflict())?;
+        let fb_url = validate_origin_with_trust(raw_fb, &binding.trusted_origins)
+            .map_err(|_| conflict("invalid_origin"))?;
         let fb_norm = fb_url.origin().ascii_serialization();
         if !trusted_normalized.contains(&fb_norm) {
-            return Err(conflict());
+            return Err(conflict("invalid_origin"));
         }
         if origin.scheme() == "https" && fb_url.scheme() != "https" {
-            return Err(conflict());
+            return Err(conflict("invalid_origin"));
         }
         if origin.scheme() == "http"
             && (fb_url.scheme() != "http" || !crate::net::is_loopback(&fb_url))
         {
-            return Err(conflict());
+            return Err(conflict("invalid_origin"));
         }
         if candidate_origins
             .iter()
             .any(|existing| existing.origin().ascii_serialization() == fb_norm)
         {
-            return Err(conflict());
+            return Err(conflict("invalid_origin"));
         }
         validated_fallback_strings.push(fb_norm);
         candidate_origins.push(fb_url);
@@ -1080,16 +1093,16 @@ fn prepare_registration_plan(
         let challenge_url = binding
             .api
             .url(candidate, &binding.chain, Endpoint::JoinPow, None)
-            .map_err(|_| conflict())?;
+            .map_err(|_| conflict("invalid_route"))?;
         let register_url = binding
             .api
             .url(candidate, &binding.chain, Endpoint::Register, None)
-            .map_err(|_| conflict())?;
+            .map_err(|_| conflict("invalid_route"))?;
         let fixture_allowed = candidate.scheme() == "http";
         if !crate::net::hosted_url_allowed(&challenge_url, fixture_allowed)
             || !crate::net::hosted_url_allowed(&register_url, fixture_allowed)
         {
-            return Err(conflict());
+            return Err(conflict("invalid_origin"));
         }
         challenge_urls.push(challenge_url);
         register_urls.push(register_url);
@@ -1318,21 +1331,21 @@ fn summary(
             let credential_matches_capture =
                 existing_key.as_deref().map(|bytes| bytes == key.as_bytes());
             if publish_identity && credential_matches_capture == Some(false) {
-                return Err(conflict());
+                return Err(conflict("credential_mismatch"));
             }
             let existing_metadata = read_private(&paths.metadata, 65536)?;
             if existing_metadata
                 .as_deref()
                 .is_some_and(|bytes| bytes != metadata_bytes.as_slice())
             {
-                return Err(conflict());
+                return Err(conflict("metadata_mismatch"));
             }
             let bound = &saved.intent.binding;
-            if !safe_segment(&bound.chain, 64)
-                || bound.api.validate().is_err()
-                || validate_origin_with_trust(&bound.base_url, &bound.trusted_origins).is_err()
-            {
-                return Err(conflict());
+            if !safe_segment(&bound.chain, 64) || bound.api.validate().is_err() {
+                return Err(conflict("invalid_network"));
+            }
+            if validate_origin_with_trust(&bound.base_url, &bound.trusted_origins).is_err() {
+                return Err(conflict("invalid_origin"));
             }
             let network = NetworkConfig {
                 base_url: bound.base_url.clone(),
@@ -1350,25 +1363,25 @@ fn summary(
                 .as_deref()
                 .is_some_and(|bytes| bytes != network_bytes.as_slice())
             {
-                return Err(conflict());
+                return Err(conflict("network_mismatch"));
             }
             let config = admin::read_optional(&paths.config, false).map_err(|_| unsafe_file())?;
             if let Some(bytes) = &config {
-                let config =
-                    Config::parse_bytes(&paths.config, bytes, false).map_err(|_| conflict())?;
+                let config = Config::parse_bytes(&paths.config, bytes, false)
+                    .map_err(|_| conflict("config_mismatch"))?;
                 if config.network.address != address
                     || config.network.chain != saved.intent.binding.chain
                     || config
                         .network
                         .origin()
-                        .map_err(|_| conflict())?
+                        .map_err(|_| conflict("invalid_origin"))?
                         .as_str()
                         .trim_end_matches('/')
                         != saved.intent.binding.base_url
                     || config.network.credential_file != paths.credential
                     || config.state_dir != bound.state_dir
                 {
-                    return Err(conflict());
+                    return Err(conflict("config_mismatch"));
                 }
             }
             if publish_identity {
@@ -1422,20 +1435,12 @@ fn status_inner(config_path: &Path, portable_root: bool) -> Result<Value> {
     if !parent_exists(&paths)? {
         return Ok(json!({"stage":"clean","created":false,"credential_saved":false}));
     }
-    for path in [
-        &paths.config,
-        &paths.credential,
-        &paths.metadata,
-        &paths.network,
-    ] {
-        ensure_absent(path)?;
-    }
     let check_state = if portable_root {
         paths.parent.join("state")
     } else {
         crate::config::default_state_dir_for_config(&paths.config)
     };
-    ensure_no_journal(&check_state)?;
+    ensure_new_install(&paths, &check_state, false)?;
     Ok(json!({"stage":"clean","created":false,"credential_saved":false}))
 }
 
@@ -1469,7 +1474,7 @@ fn resume_inner(
     if !confirm {
         let status = status_inner(config_path, portable_root)?;
         if status["current_credential_matches_registration"] == false {
-            return Err(conflict());
+            return Err(conflict("credential_mismatch"));
         }
         let (resume_plan, effects) = match status["stage"].as_str() {
             Some("response_captured" | "created" | "configured") => (
@@ -1509,8 +1514,8 @@ fn resume_inner(
     let unavailable = || {
         error(
             "registration_resume_unavailable",
-            "Local resume requires a retained successful registration response; no registration was sent.",
-            json!({"retry_allowed":false}),
+            "Local resume requires a retained successful registration response. Registration history is separate from the current participation identity; no registration was sent.",
+            json!({"retry_allowed":false,"cause":"no_retained_attempt"}),
         )
     };
     if !parent_exists(&paths)? {
@@ -1608,7 +1613,7 @@ async fn create_inner(
     } = prepare_registration_plan(&paths, options, saved.as_ref())?;
     let next_attempt = if let Some(last) = saved.as_ref() {
         if last.intent.binding != binding {
-            return Err(conflict());
+            return Err(conflict("registration_binding_mismatch"));
         }
         match classify(last) {
             outcome @ Outcome::Created { .. } => {
@@ -1656,7 +1661,7 @@ async fn create_inner(
                     .attempt
                     .checked_add(1)
                     .filter(|attempt| *attempt <= MAX_ATTEMPTS)
-                    .ok_or_else(conflict)?
+                    .ok_or_else(|| conflict("attempt_limit"))?
             }
         }
     } else {
@@ -1669,15 +1674,7 @@ async fn create_inner(
         }
         1
     };
-    for path in [
-        &paths.config,
-        &paths.credential,
-        &paths.metadata,
-        &paths.network,
-    ] {
-        ensure_absent(path)?;
-    }
-    ensure_no_journal(&binding.state_dir)?;
+    ensure_new_install(&paths, &binding.state_dir, saved.is_some())?;
     if options.emit_failover_notice && !validated_fallback_strings.is_empty() {
         eprintln!(
             "MinePOA failover enabled. Registration requests may contact {} and {}. Use --no-mirror for primary-only operation.",

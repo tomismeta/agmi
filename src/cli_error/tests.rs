@@ -119,6 +119,63 @@ use super::human::{render_actions, render_wait, sanitized_step};
 use super::*;
 
 #[test]
+fn identity_errors_preserve_the_selected_install_without_recommending_creation() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "private-content").unwrap();
+    let error = agmi::registration::status(&path).unwrap_err();
+    for args in [
+        &["status"][..],
+        &["resume"],
+        &["create", "--label", "fixture"],
+    ] {
+        let args = ["agmi", "identity"].into_iter().chain(args.iter().copied());
+        let cli = crate::Cli::try_parse_from(args).unwrap();
+        let report = execution_for(&error, Some(&path), &cli.command);
+        assert_eq!(
+            report["details"],
+            json!({"cause":"existing_install_without_attempt"})
+        );
+        assert_eq!(
+            report["next_actions"],
+            json!([
+                action(Some(&path), &["status"], false),
+                action(Some(&path), &["config", "show"], false)
+            ])
+        );
+        assert!(!report.to_string().contains("private-content"));
+    }
+    let error = agmi::registration::status(&dir.path().join("credential")).unwrap_err();
+    let cmd = crate::Command::Identity {
+        command: crate::IdentityCommand::Status,
+    };
+    let report = execution_for(&error, Some(&path), &cmd);
+    assert_eq!(
+        report["next_actions"],
+        json!([action(Some(&path), &["config", "show"], false)])
+    );
+}
+
+#[test]
+fn simulation_output_errors_explain_private_storage_without_disclosing_the_path() {
+    let error = Error::new(agmi::simulate::ReportDestinationError).context("/private/report.json");
+    let report = execution(&error, None);
+    assert_eq!(report["code"], "simulation_output_invalid");
+    assert!(report["message"].as_str().unwrap().contains("0700"));
+    assert_eq!(
+        report["next_actions"][0]["argv"],
+        json!(["agmi", "simulate", "answer", "--help"])
+    );
+    assert!(!report.to_string().contains("/private/report.json"));
+}
+
+#[test]
 fn service_status_execution_error_points_to_the_prerequisite_not_itself() {
     let error = Error::new(agmi::lifecycle::InstallerError {
         evidence: json!({"failure_code":"missing_prerequisite","stage":"preflight"}),
@@ -712,6 +769,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     assert!(rendered_ops.contains("#88"));
     assert!(rendered_ops.contains("epoch=420"));
     assert!(rendered_ops.contains("[job, tx, reconcile=polling]"));
+    assert!(rendered_ops.contains("job/tx: recorded identifiers"));
     assert!(rendered_ops.contains(
         "rerun with --before 88 (preserving any --config/--kind/--state/--outstanding/--epoch/--since/--unacknowledged/--limit filters)"
     ));

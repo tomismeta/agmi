@@ -13,6 +13,17 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug)]
+pub struct ReportDestinationError;
+
+impl std::fmt::Display for ReportDestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot prepare the simulation report. Use a private, writable, non-symlink directory you own (0700). Choose a new --output file outside production state or omit --output.")
+    }
+}
+
+impl std::error::Error for ReportDestinationError {}
+
 fn reserved_target(config_path: &Path, config: &Config, target: &Path) -> bool {
     crate::fs_util::is_reserved_target(
         config_path,

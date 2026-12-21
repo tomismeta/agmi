@@ -69,6 +69,15 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     "  work={:<6} page_rows={rows:<3} answers={answers} (dispatched={dispatched}, unsent={unsent}) · usage_coverage={cov}",
                     fmt_opt_u64(ep.work_epoch)
                 );
+                if s.graded.is_some() || s.passed.is_some() || s.failed.is_some() {
+                    let _ = write!(
+                        line,
+                        " · graded={} (passed={}, failed={})",
+                        fmt_opt_u64(s.graded),
+                        fmt_opt_u64(s.passed),
+                        fmt_opt_u64(s.failed)
+                    );
+                }
                 if ep.truncated == Some(true) || ep.next_before.is_some() {
                     if let (Some(epoch), Some(nb)) = (ep.work_epoch, ep.next_before) {
                         let _ = write!(
@@ -605,7 +614,9 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
         return;
     }
     let mut has_lint = false;
+    let mut has_ids = false;
     for op in &view.operations {
+        has_ids |= op.has_job_id == Some(true) || op.has_txid == Some(true);
         let updated = op
             .updated_at
             .map_or_else(|| "unknown".to_owned(), |ts| ui.format_ts(ts));
@@ -677,6 +688,9 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
             out,
             "Next page: rerun with --before {next_before} (preserving any --config/--kind/--state/--outstanding/--epoch/--since/--unacknowledged/--limit filters)"
         );
+    }
+    if has_ids {
+        out.push_str("job/tx: recorded identifiers, not settlement.\n");
     }
     if has_lint {
         out.push_str("Lint (non-gating; not a rejection or jury score): crammed = all required words in one sentence; triplet = one-word sentence triplet; overlap = history trigram overlap.\n");

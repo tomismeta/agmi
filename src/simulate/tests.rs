@@ -725,41 +725,53 @@ async fn simulator_no_overwrite_unique_ids_reuse_chain_ties_budget_and_stdout_pr
     }
     let existing_guidance = private_dir.join("active-guidance.md");
     std::fs::write(&existing_guidance, "DO NOT OVERWRITE").unwrap();
-    let mut overwrite_calls = 0u32;
-    assert!(
-        simulate_answer_with_runner(
-            &config_path,
-            &config,
-            &SimulateAnswerOptions {
-                operation_id: loop_id,
-                pitch_count: Some(2),
-                max_sharpen_rounds: Some(0),
-                model: None,
-                pitch_model: None,
-                sharpen_model: None,
-                select_model: None,
-                user_guidance_file: None,
-                rubric_file: None,
-                sharpen_guidance_file: None,
-                select_guidance_file: None,
-                start_from: StartFrom::Fresh,
-                max_total_calls: None,
-                output: Some(existing_guidance.clone()),
-                confirm: true,
-            },
-            |_, _, _| {
-                overwrite_calls += 1;
-                async { unreachable!("must reject existing --output before launching solver") }
-            },
-        )
+    let options = |path| SimulateAnswerOptions {
+        operation_id: loop_id,
+        pitch_count: Some(2),
+        max_sharpen_rounds: Some(0),
+        model: None,
+        pitch_model: None,
+        sharpen_model: None,
+        select_model: None,
+        user_guidance_file: None,
+        rubric_file: None,
+        sharpen_guidance_file: None,
+        select_guidance_file: None,
+        start_from: StartFrom::Fresh,
+        max_total_calls: None,
+        output: Some(path),
+        confirm: true,
+    };
+    let reject = |_, _, _| -> std::future::Ready<_> {
+        panic!("invalid --output must fail before launching solver")
+    };
+    let existing = options(existing_guidance.clone());
+    let err = simulate_answer_with_runner(&config_path, &config, &existing, reject)
         .await
-        .is_err()
-    );
-    assert_eq!(overwrite_calls, 0);
+        .unwrap_err();
+    assert!(err.is::<ReportDestinationError>());
     assert_eq!(
         std::fs::read_to_string(&existing_guidance).unwrap(),
         "DO NOT OVERWRITE"
     );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = simulate_answer_with_runner(
+            &config_path,
+            &config,
+            &options(public.join("private-name.json")),
+            reject,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<ReportDestinationError>());
+        assert!(!err.to_string().contains("private-name"));
+    }
 
     // 11. H3 + M1 + M3: Two runs in the same second get unique report paths; Tie reports "tie";
     //     rationale stays inside the private 0600 report file and NEVER appears on stdout JSON!
@@ -2184,10 +2196,7 @@ async fn simulate_answer_batch_dry_run_and_confirmed_aggregates_verdicts_and_dur
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
         }
-        assert!(
-            ro_res.is_err(),
-            "read-only 0500 output parent must fail preflight before spend"
-        );
+        assert!(ro_res.unwrap_err().is::<ReportDestinationError>());
     }
 
     // 3d. Submitted-seed batch (`start_from=submitted`, 1 sharpen round) where EVERY live
