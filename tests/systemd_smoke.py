@@ -1385,9 +1385,9 @@ def managed_health_exit(binary, home):
         human_wait = subprocess.run([str(binary), 'health', '--summary'], capture_output=True,
                                     text=True, timeout=15, check=False)
         assert human_wait.returncode == 1, human_wait.stdout
-        assert ('Health summary: degraded' in human_wait.stdout
-                and 'Upstream wait' in human_wait.stdout
-                and 'no operator action' in human_wait.stdout
+        assert (human_wait.stdout.startswith('WAIT · answer · operation_backoff')
+                and 'Legacy operator_action_required=false (see decision above).' in human_wait.stdout
+                and 'Health summary: blocked · local evidence only' in human_wait.stdout
                 and 'attention required' not in human_wait.stdout), human_wait.stdout
         managed_status(3, 'success')
         service = json.loads(run([str(binary), '--json', 'service', 'status']).stdout)['data']
@@ -1401,7 +1401,9 @@ def managed_health_exit(binary, home):
         human_paused = subprocess.run([str(binary), 'health', '--summary'], capture_output=True,
                                       text=True, timeout=15, check=False)
         assert human_paused.returncode == 1, human_paused.stdout
-        assert 'Health summary: attention required' in human_paused.stdout, human_paused.stdout
+        assert (human_paused.stdout.startswith('ACT · ')
+                and 'Legacy operator_action_required=true (operator required or undetermined; see decision above).' in human_paused.stdout
+                and 'Health summary: degraded · local evidence only' in human_paused.stdout), human_paused.stdout
         managed_status(1, 'exit-code')
         service = json.loads(run([str(binary), '--json', 'service', 'status']).stdout)['data']
         assert service['manager']['controller']['active'] == 'active', service
