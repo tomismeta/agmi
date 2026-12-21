@@ -447,7 +447,11 @@ impl Store {
         let has_read_state = self.has_table("read_state")?;
         let id_keys = inspection::diagnostic_identity_keys(self);
         let snapshot_at = now();
-        let snapshot = inspection::SnapshotFacts::load(&self.db, snapshot_at).ok();
+        let (snapshot, snapshot_unavailable) =
+            match inspection::SnapshotFacts::load(&self.db, snapshot_at) {
+                Ok(snapshot) => (Some(snapshot), false),
+                Err(_) => (None, true),
+            };
         let lane_contexts = match (config, snapshot.as_ref()) {
             (Some(cfg), Some(_)) => {
                 let accounting = accounting::AccountingReadSnapshot::load(&self.db, cfg)?;
@@ -676,10 +680,14 @@ impl Store {
             }
             if private {
                 let material: Option<String> = row.get(9)?;
-                let mut history = material
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .unwrap_or(Value::Null);
-                if let Some(object) = history.as_object_mut() {
+                let (mut history, history_corrupt) = match material {
+                    Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(value) => (value, false),
+                        Err(_) => (json!({"status": "corrupt"}), true),
+                    },
+                    None => (Value::Null, false),
+                };
+                if !history_corrupt && let Some(object) = history.as_object_mut() {
                     let available = object.values().any(|v| !v.is_null());
                     object.insert(
                         "status".into(),
@@ -704,11 +712,15 @@ impl Store {
             next = Some(id);
             output.push(value);
         }
-        Ok(json!({
+        let mut page = json!({
             "rows": output,
             "next_before": if has_more { next } else { None },
             "truncated": has_more || byte_truncated,
-        }))
+        });
+        if snapshot_unavailable {
+            page["snapshot_unavailable"] = json!(true);
+        }
+        Ok(page)
     }
 
     /// Sanitized per-operation AnswerLoop telemetry for `agmi epoch` rows: slot counts
@@ -783,7 +795,10 @@ impl Store {
         else {
             return Ok(None);
         };
-        let plan: Value = serde_json::from_str(&plan_json).unwrap_or_else(|_| json!({}));
+        let (plan, plan_corrupt) = match serde_json::from_str::<Value>(&plan_json) {
+            Ok(value) => (value, false),
+            Err(_) => (json!({}), true),
+        };
         let mut stmt = self.db.prepare(
             "SELECT slot_index, stage, execution, outcome, decision, reason_code, launch_at, completed_at,
                     requested_route_json, observed_route_json
@@ -965,6 +980,9 @@ impl Store {
         });
         if let Some(usage_json) = usage_acc.to_json(finished_slots) {
             summary["usage"] = usage_json;
+        }
+        if plan_corrupt {
+            summary["plan_corrupt"] = json!(true);
         }
         if let Some(cov) = usage_coverage_label(usage_acc.reported_calls, finished_slots) {
             summary["usage_coverage"] = json!(cov);

@@ -787,14 +787,11 @@ impl AnswerLoopSlot {
             .operation(run_op_id)?
             .is_some_and(|op| op.state == "loop_active")
         {
-            let invalidated = Self::run_invalidated(host, self.run.as_ref().expect("active run"))
-                .unwrap_or(false);
+            let invalidated = Self::run_invalidated(host, self.run.as_ref().expect("active run"))?;
             let retired = invalidated
                 && host
                     .store
-                    .answerloop_run(run_op_id)
-                    .ok()
-                    .flatten()
+                    .answerloop_run(run_op_id)?
                     .is_some_and(|r| r.retired_at.is_some());
             let reason = if retired {
                 StopReason::Retired
@@ -837,20 +834,21 @@ impl AnswerLoopSlot {
         if let Some(run) = self.run.as_ref()
             && run.slot.is_none()
         {
-            if let Ok(Some(run_rec)) = host.store.answerloop_run(run.op.id)
-                && let Ok(slots) = host.store.answerloop_slots(run.op.id)
-                && let Ok(rem) = host.store.answerloop_remaining_work_budget(
-                    &host.config,
-                    run.op.id,
-                    &run.op.key,
-                )
-            {
-                match next_directive(&run_rec.plan, &slots, rem, now()) {
-                    LoopDirective::RunPitch { .. } => blocked_stage = Stage::Pitch,
-                    LoopDirective::RunSharpen { .. } => blocked_stage = Stage::Sharpen,
-                    LoopDirective::RunSelect { .. } => blocked_stage = Stage::Select,
-                    _ => {}
-                }
+            let run_rec = host
+                .store
+                .answerloop_run(run.op.id)?
+                .context("active answerloop run missing")?;
+            let slots = host.store.answerloop_slots(run.op.id)?;
+            let rem = host.store.answerloop_remaining_work_budget(
+                &host.config,
+                run.op.id,
+                &run.op.key,
+            )?;
+            match next_directive(&run_rec.plan, &slots, rem, now()) {
+                LoopDirective::RunPitch { .. } => blocked_stage = Stage::Pitch,
+                LoopDirective::RunSharpen { .. } => blocked_stage = Stage::Sharpen,
+                LoopDirective::RunSelect { .. } => blocked_stage = Stage::Select,
+                _ => {}
             }
             self.finalize_stage_blocked(host, blocked_stage)?;
         }
@@ -1029,8 +1027,9 @@ impl AnswerLoopSlot {
                 drop(account);
                 let (sender, result) = oneshot::channel();
                 let wake = Arc::clone(&host.wake);
+                let preflight = flight.collect_for_host(&host.config_path, &host.config);
                 let task = tokio::spawn(async move {
-                    let _ = sender.send(flight.collect().await);
+                    let _ = sender.send(preflight.await);
                     wake.notify_one();
                 });
                 active_slot.flight = SlotFlight::Preflight { task, result };
@@ -1280,13 +1279,8 @@ impl AnswerLoopSlot {
         match started {
             InferenceStart::Started(flight) => {
                 slot.inference_spawned_at = Some(flight.inference_spawned_at());
-                drop(lane);
-                drop(account);
                 let (sender, result) = oneshot::channel();
-                let wake = Arc::clone(&host.wake);
-                let task = tokio::spawn(async move {
-                    flight.receive_into(sender, &wake).await;
-                });
+                let task = flight.spawn_receiver(sender, Arc::clone(&host.wake), (lane, account));
                 slot.flight = SlotFlight::Running { task, result };
                 run.slot = Some(slot);
             }

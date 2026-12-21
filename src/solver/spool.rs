@@ -23,9 +23,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
-use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::io::Write as _;
 
 const MIN_WEBHOOK_SECRET_BYTES: usize = 32;
 const MAX_WEBHOOK_SECRET_BYTES: usize = 4096;
@@ -66,13 +64,16 @@ pub(super) struct ActiveSpool;
 #[cfg(unix)]
 impl Drop for ActiveSpool {
     fn drop(&mut self) {
-        if !self.terminalized {
-            // Graceful cancellation / SIGTERM: if still unclaimed, durably write
-            // Void{Withdrawn} before releasing the kernel waiter lock. If already
-            // claimed, waiter_try_void is a safe no-op.
-            let _ = self
-                .spool
-                .waiter_try_void(&self.waiter, &self.index, VoidReason::Withdrawn);
+        if !self.terminalized
+            && let Err(err) =
+                self.spool
+                    .waiter_try_void(&self.waiter, &self.index, VoidReason::Withdrawn)
+        {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Spool withdrawal unconfirmed ({}); run spool repair after waiter exit.",
+                err.reason
+            );
         }
     }
 }
@@ -194,47 +195,6 @@ fn build_request_payload(
 }
 
 #[cfg(unix)]
-fn read_webhook_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let abs = expand_spool_dir(path).map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    let parent = abs
-        .parent()
-        .ok_or(SolverNotStarted("invalid_solver_setup"))?;
-    let name = abs
-        .file_name()
-        .ok_or(SolverNotStarted("invalid_solver_setup"))?;
-    let canon_parent =
-        std::fs::canonicalize(parent).map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    let parent_fd = crate::os::files::open_dir_nofollow(&canon_parent)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    let file = crate::os::files::openat_nofollow_rdonly(&parent_fd, name, true)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    let meta = file
-        .metadata()
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    ensure!(
-        meta.file_type().is_file()
-            && meta.uid() == crate::os::account::euid()
-            && (meta.mode() & 0o077) == 0,
-        SolverNotStarted("invalid_solver_setup")
-    );
-    let mut buf = Zeroizing::new(Vec::new());
-    file.take((MAX_WEBHOOK_SECRET_BYTES as u64).saturating_add(3))
-        .read_to_end(&mut buf)
-        .map_err(|_| SolverNotStarted("invalid_solver_setup"))?;
-    if buf.ends_with(b"\r\n") {
-        let trimmed = buf.len() - 2;
-        buf.truncate(trimmed);
-    } else if buf.ends_with(b"\n") {
-        buf.pop();
-    }
-    ensure!(
-        (MIN_WEBHOOK_SECRET_BYTES..=MAX_WEBHOOK_SECRET_BYTES).contains(&buf.len()),
-        SolverNotStarted("invalid_solver_setup")
-    );
-    Ok(buf)
-}
-
-#[cfg(unix)]
 fn freeze_report_grace(budget: Duration) -> Duration {
     let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
     Duration::from_millis((budget_ms / 20).clamp(2_000, 15_000))
@@ -248,6 +208,7 @@ pub(super) fn preflight(
     prompt: &str,
     invocation_id: &str,
     deadline: ExecutionDeadline,
+    reserved: Option<&crate::fs_util::ReservedContext<'_>>,
 ) -> Result<PendingSpool> {
     let spool_cfg = model
         .spool
@@ -282,9 +243,19 @@ pub(super) fn preflight(
         SolverNotStarted("model_deadline_exceeded")
     );
 
-    let webhook_secret = match spool_cfg.webhook_secret_file.as_deref() {
-        Some(path) if spool_cfg.webhook_url.is_some() => Some(read_webhook_secret(path)?),
-        _ => None,
+    let webhook_secret = match (
+        &spool_cfg.webhook_url,
+        spool_cfg.webhook_secret_file.as_deref(),
+    ) {
+        (Some(_), Some(path)) => Some(
+            read_webhook_secret_checked(
+                reserved.ok_or(SolverNotStarted("invalid_solver_setup"))?,
+                path,
+            )
+            .map_err(|_| SolverNotStarted("invalid_solver_setup"))?,
+        ),
+        (None, None) => None,
+        _ => return Err(SolverNotStarted("invalid_solver_setup").into()),
     };
 
     // Validate worst-case serialized payload size during preflight so publish cannot
@@ -326,6 +297,7 @@ pub(super) fn preflight(
     _prompt: &str,
     _invocation_id: &str,
     _deadline: ExecutionDeadline,
+    _reserved: Option<&crate::fs_util::ReservedContext<'_>>,
 ) -> Result<PendingSpool> {
     Err(SolverNotStarted("invalid_solver_setup").into())
 }
@@ -336,6 +308,7 @@ pub(super) fn publish(
     request: &NativeRequest,
     invocation_id: &str,
     deadline: ExecutionDeadline,
+    admit_before: Option<std::time::Instant>,
 ) -> Result<ActiveSpool> {
     let PendingSpool {
         spool,
@@ -346,6 +319,7 @@ pub(super) fn publish(
         report_grace,
         webhook_secret,
     } = pending;
+    let sampled_at = Instant::now();
     let Some((remaining, deadline_unix_ms)) = deadline.remaining_before_spawn() else {
         drop(slot_guard);
         return Err(SolverNotStarted("model_deadline_exceeded").into());
@@ -363,7 +337,7 @@ pub(super) fn publish(
     let claim_window_mono = remaining
         .saturating_sub(report_grace)
         .saturating_sub(Duration::from_millis(min_claim_ms));
-    let claim_deadline_instant = Instant::now() + claim_window_mono;
+    let claim_deadline_instant = sampled_at + claim_window_mono;
 
     let payload = build_request_payload(
         request,
@@ -373,16 +347,24 @@ pub(super) fn publish(
         expires_unix_ms,
         claim_deadline_unix_ms,
     );
-    let (waiter, index) =
-        spool
-            .publish_request(slot_guard, &payload)
-            .map_err(|err| -> anyhow::Error {
-                if err.reason == "spool_publish_post_visibility_fault" {
-                    NativeFailure("spool_fault").into()
-                } else {
-                    SolverNotStarted("spool_fault").into()
+    let (waiter, index) = spool
+        .publish_request_before(
+            slot_guard,
+            &payload,
+            Some(claim_deadline_instant.into_std()),
+            admit_before,
+        )
+        .map_err(|err| -> anyhow::Error {
+            match err.reason {
+                "spool_publish_post_visibility_fault" => NativeFailure("spool_fault").into(),
+                "model_launch_no_longer_current" => {
+                    SolverNotStarted("model_launch_no_longer_current").into()
                 }
-            })?;
+                "spool_request_expired" => SolverNotStarted("model_deadline_exceeded").into(),
+                "spool_busy" => SolverNotStarted("spool_busy").into(),
+                _ => SolverNotStarted("spool_fault").into(),
+            }
+        })?;
 
     Ok(ActiveSpool {
         spool,
@@ -417,8 +399,8 @@ async fn send_webhook_attempt(
     secret: &[u8],
     request_id: &str,
     task: SpoolTask,
-) -> std::result::Result<u16, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
+) -> std::result::Result<u16, &'static str> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "request_failed")?;
     let client = {
         #[cfg(test)]
         {
@@ -433,13 +415,13 @@ async fn send_webhook_attempt(
             http_client(ClientKind::SpoolWebhook)
         }
     }
-    .map_err(|e| format!("client init: {e}"))?;
+    .map_err(|_| "request_failed")?;
 
     let body = serde_json::to_vec(&json!({
         "request_id": request_id,
         "task": task.as_str(),
     }))
-    .map_err(|e| format!("encode body: {e}"))?;
+    .map_err(|_| "request_failed")?;
     let ts = crate::fs_util::now_unix_seconds();
     let sig = sign_webhook_body(secret, ts, &body);
 
@@ -450,7 +432,7 @@ async fn send_webhook_attempt(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| classify_webhook_transport_error(&e))?;
     Ok(resp.status().as_u16())
 }
 
@@ -497,7 +479,7 @@ pub(super) async fn dispatch(
             let voided = active
                 .spool
                 .waiter_try_void(&active.waiter, &active.index, VoidReason::ExpiredUnclaimed)
-                .unwrap_or(false);
+                .map_err(|_| NativeFailure("spool_fault"))?;
             active.terminalized = true;
             if voided {
                 return Err(SolverNotStarted("model_deadline_exceeded").into());
@@ -514,7 +496,7 @@ pub(super) async fn dispatch(
             if active
                 .spool
                 .waiter_try_void(&active.waiter, &active.index, VoidReason::ExpiredUnclaimed)
-                .unwrap_or(false)
+                .map_err(|_| NativeFailure("spool_fault"))?
             {
                 active.terminalized = true;
                 return Err(SolverNotStarted("model_deadline_exceeded").into());
@@ -534,7 +516,7 @@ pub(super) async fn dispatch(
                 let claimed = active
                     .spool
                     .is_claimed(&active.index.request_id)
-                    .unwrap_or(true);
+                    .map_err(|_| NativeFailure("spool_fault"))?;
                 if claimed {
                     next_webhook_at = None;
                 } else {
@@ -581,7 +563,10 @@ pub(super) async fn dispatch(
                             "at_ms": now_unix_ms(),
                         }),
                     };
-                    active.spool.record_webhook_status(status_json);
+                    active
+                        .spool
+                        .record_webhook_status(status_json)
+                        .map_err(|_| NativeFailure("spool_fault"))?;
 
                     if !webhook_acked && webhook_attempts < active.config.webhook_max_attempts {
                         next_webhook_at = Some(Instant::now() + retry_interval);
@@ -601,7 +586,7 @@ pub(super) async fn dispatch(
                 && active
                     .spool
                     .waiter_try_void(&active.waiter, &active.index, VoidReason::Withdrawn)
-                    .unwrap_or(false)
+                    .map_err(|_| NativeFailure("spool_fault"))?
             {
                 active.terminalized = true;
                 return Err(SolverNotStarted("spool_fault").into());
@@ -638,8 +623,7 @@ fn lifecycle_err(code: &'static str, message: &'static str) -> anyhow::Error {
 
 #[cfg(unix)]
 fn read_webhook_secret_checked(
-    config_path: &Path,
-    config: &crate::config::Config,
+    reserved: &crate::fs_util::ReservedContext<'_>,
     secret_path: &Path,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let abs = expand_spool_dir(secret_path).map_err(|_| {
@@ -648,16 +632,11 @@ fn read_webhook_secret_checked(
             "Webhook secret path could not be resolved.",
         )
     })?;
-    let reserved = crate::fs_util::ReservedContext {
-        config_path,
-        credential_file: &config.network.credential_file,
-        state_dir: &config.state_dir,
-    };
     let raw = crate::fs_util::read_bounded_regular_checked(
         &abs,
         MAX_WEBHOOK_SECRET_BYTES.saturating_add(2),
         true,
-        &reserved,
+        reserved,
     )
     .map_err(|err| {
         let msg = match err {
@@ -792,7 +771,12 @@ pub(crate) async fn test_configured_webhook(
 
     #[cfg(unix)]
     {
-        let secret = read_webhook_secret_checked(config_path, config, secret_path)?;
+        let reserved = crate::fs_util::ReservedContext {
+            config_path,
+            credential_file: &config.network.credential_file,
+            state_dir: &config.state_dir,
+        };
+        let secret = read_webhook_secret_checked(&reserved, secret_path)?;
         let client = {
             #[cfg(test)]
             {
@@ -981,8 +965,14 @@ mod tests {
         budget: Duration,
     ) -> PreflightCompletion {
         let selection = ModelSelection::new(model).unwrap();
+        let root = model.spool.as_ref().unwrap().dir.parent().unwrap();
+        let reserved = crate::fs_util::ReservedContext {
+            config_path: &root.join("config.toml"),
+            credential_file: &root.join("credential"),
+            state_dir: &root.join("state"),
+        };
         match start_preflight(req, selection, budget) {
-            PreflightStart::Started(flight) => flight.collect().await,
+            PreflightStart::Started(flight) => flight.collect_with_reserved(Some(&reserved)).await,
             PreflightStart::Finished(done) => PreflightCompletion::Finished(done),
         }
     }
@@ -1478,8 +1468,53 @@ mod tests {
     }
 
     #[test]
+    fn live_preflight_rejects_reserved_signing_material_and_missing_context() {
+        let tmp = persistent_dir();
+        let dir = tmp.path().join("spool");
+        init_spool(&dir, test_settings()).unwrap();
+        let credential = tmp.path().join("custom-auth-file");
+        std::fs::write(&credential, [b'x'; 64]).unwrap();
+        std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reserved = crate::fs_util::ReservedContext {
+            config_path: &tmp.path().join("config.toml"),
+            credential_file: &credential,
+            state_dir: &tmp.path().join("state"),
+        };
+        let model = spool_model(
+            &dir,
+            Some("https:hook.invalid".into()),
+            Some(credential.clone()),
+        );
+        for context in [None, Some(&reserved)] {
+            let deadline =
+                ExecutionDeadline::from_budget_capped(Duration::from_secs(30), i64::MAX).unwrap();
+            let failure = preflight(
+                &model,
+                &answer_request(),
+                "policy",
+                "prompt",
+                "request",
+                deadline,
+                context,
+            )
+            .err()
+            .expect("reserved credential cannot sign webhook");
+            assert_eq!(
+                failure.downcast_ref::<SolverNotStarted>().unwrap().0,
+                "invalid_solver_setup"
+            );
+        }
+    }
+
+    #[test]
     fn w3_07_webhook_secret_size_and_single_newline_trim_boundaries() {
         let tmp = persistent_dir();
+        let reserved = crate::fs_util::ReservedContext {
+            config_path: &tmp.path().join("config.toml"),
+            credential_file: &tmp.path().join("credential"),
+            state_dir: &tmp.path().join("state"),
+        };
+        let read_webhook_secret = |path: &Path| read_webhook_secret_checked(&reserved, path);
         let write_secret = |name: &str, bytes: &[u8]| {
             let p = tmp.path().join(name);
             std::fs::write(&p, bytes).unwrap();

@@ -455,8 +455,16 @@ async fn committed_launch_with_stale_final_bounds_finishes_once_without_spawning
                     + Duration::from_millis(1),
             ),
         }
+        let permit_admit_before = observed.admit_before;
         slot.0
-            .start_admitted(&mut host, observed, deadline, account, lane)
+            .start_admitted(
+                &mut host,
+                observed,
+                deadline,
+                permit_admit_before,
+                account,
+                lane,
+            )
             .unwrap();
         assert!(
             !slot.occupied(),

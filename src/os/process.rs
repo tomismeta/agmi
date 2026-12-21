@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
@@ -202,47 +202,73 @@ enum ReapAttempt {
 }
 
 #[cfg(unix)]
-static RETAINED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+static PROBE_CHILDREN: ProbeChildren = ProbeChildren::new(256);
 
 #[cfg(unix)]
-fn retain_child_in_queue(guard: &mut Vec<Child>) {
-    guard.retain_mut(|existing| {
-        loop {
-            match existing.try_wait() {
-                Ok(Some(_)) => break false,
-                Ok(None) => break true,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => break false,
-                Err(_) => break true,
-            }
+struct ProbeChildren {
+    available: AtomicUsize,
+    retained: Mutex<Vec<TrackedChild>>,
+}
+
+#[cfg(unix)]
+struct ChildSlot(&'static AtomicUsize);
+
+#[cfg(unix)]
+impl Drop for ChildSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+struct TrackedChild {
+    process: Child,
+    _slot: ChildSlot,
+}
+
+#[cfg(unix)]
+impl ProbeChildren {
+    const fn new(limit: usize) -> Self {
+        Self {
+            available: AtomicUsize::new(limit),
+            retained: Mutex::new(Vec::new()),
         }
-    });
+    }
+
+    fn spawn(&'static self, cmd: &mut Command) -> io::Result<TrackedChild> {
+        self.drain_retained(None);
+        self.available
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "probe child limit reached"))?;
+        let slot = ChildSlot(&self.available);
+        Ok(TrackedChild {
+            process: cmd.spawn()?,
+            _slot: slot,
+        })
+    }
+
+    fn drain_retained(&self, incoming: Option<TrackedChild>) {
+        let mut guard = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = incoming {
+            guard.push(child);
+        }
+        guard.retain_mut(|child| match child.process.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(err) => err.raw_os_error() != Some(libc::ECHILD),
+        });
+    }
 }
 
 #[cfg(unix)]
-fn drain_retained_children() {
-    let Ok(mut guard) = RETAINED_CHILDREN.try_lock() else {
-        return;
-    };
-    retain_child_in_queue(&mut guard);
-}
-
-#[cfg(unix)]
-fn retain_unreaped_child(child: Child) {
-    let mut guard = RETAINED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
-    retain_child_in_queue(&mut guard);
-    guard.push(child);
-}
-
-#[cfg(unix)]
-fn reap_blocking_child(mut child: Child) {
+fn reap_blocking_child(mut child: TrackedChild) {
     loop {
-        match child.wait() {
+        match child.process.wait() {
             Ok(_) => break,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.raw_os_error() == Some(libc::ECHILD) => break,
             Err(_) => {
-                retain_unreaped_child(child);
+                PROBE_CHILDREN.drain_retained(Some(child));
                 break;
             }
         }
@@ -280,7 +306,7 @@ fn poll_reap_until<O: ProbeOps>(ops: &O, child: &mut Child, deadline: Instant) -
 
 #[cfg(unix)]
 struct ProbeChild {
-    child: Option<Child>,
+    child: Option<TrackedChild>,
     pgid: u32,
     ownership: ChildOwnership,
 }
@@ -288,7 +314,6 @@ struct ProbeChild {
 #[cfg(unix)]
 impl ProbeChild {
     fn spawn(mut cmd: Command, capture_stderr: bool) -> Result<Self, ProbeError> {
-        drain_retained_children();
         configure_process_group(&mut cmd);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -297,8 +322,8 @@ impl ProbeChild {
             } else {
                 Stdio::null()
             });
-        let child = cmd.spawn().map_err(ProbeError::Spawn)?;
-        let pgid = child.id();
+        let child = PROBE_CHILDREN.spawn(&mut cmd).map_err(ProbeError::Spawn)?;
+        let pgid = child.process.id();
         Ok(Self {
             child: Some(child),
             pgid,
@@ -307,11 +332,11 @@ impl ProbeChild {
     }
 
     fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
-        self.child.as_mut().and_then(|c| c.stdout.take())
+        self.child.as_mut().and_then(|c| c.process.stdout.take())
     }
 
     fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
-        self.child.as_mut().and_then(|c| c.stderr.take())
+        self.child.as_mut().and_then(|c| c.process.stderr.take())
     }
 
     fn mark_lost_ownership(&mut self) {
@@ -345,9 +370,9 @@ impl ProbeChild {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));
         };
         let res = loop {
-            match child.try_wait() {
+            match child.process.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) => break child.wait(),
+                Ok(None) => break child.process.wait(),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => break Err(err),
             }
@@ -384,7 +409,7 @@ impl ProbeChild {
         fallback_timeout: Duration,
         dropping: bool,
     ) {
-        drain_retained_children();
+        PROBE_CHILDREN.drain_retained(None);
         let mut child = match self.ownership {
             ChildOwnership::Reaped | ChildOwnership::HandedOff | ChildOwnership::LostOwnership => {
                 return;
@@ -401,7 +426,7 @@ impl ProbeChild {
                 if self.pgid > 0 && self.pgid <= i32::MAX as u32 {
                     let _ = ops.kill_pgid(self.pgid, libc::SIGKILL);
                 }
-                let _ = ops.kill_child(&mut child);
+                let _ = ops.kill_child(&mut child.process);
                 self.ownership = ChildOwnership::SignaledUnreaped;
                 child
             }
@@ -413,7 +438,7 @@ impl ProbeChild {
             }
         };
 
-        match poll_reap_until(ops, &mut child, Instant::now() + reap_timeout) {
+        match poll_reap_until(ops, &mut child.process, Instant::now() + reap_timeout) {
             ReapAttempt::Reaped => {
                 self.ownership = ChildOwnership::Reaped;
                 return;
@@ -424,7 +449,7 @@ impl ProbeChild {
             }
             ReapAttempt::Error => {
                 if dropping {
-                    retain_unreaped_child(child);
+                    PROBE_CHILDREN.drain_retained(Some(child));
                     self.ownership = ChildOwnership::HandedOff;
                 } else {
                     self.child = Some(child);
@@ -450,7 +475,7 @@ impl ProbeChild {
             self.ownership = ChildOwnership::HandedOff;
             return;
         };
-        match poll_reap_until(ops, &mut child, Instant::now() + fallback_timeout) {
+        match poll_reap_until(ops, &mut child.process, Instant::now() + fallback_timeout) {
             ReapAttempt::Reaped => {
                 self.ownership = ChildOwnership::Reaped;
             }
@@ -459,7 +484,7 @@ impl ProbeChild {
             }
             ReapAttempt::StillRunning | ReapAttempt::Error => {
                 if dropping {
-                    retain_unreaped_child(child);
+                    PROBE_CHILDREN.drain_retained(Some(child));
                     self.ownership = ChildOwnership::HandedOff;
                 } else {
                     self.child = Some(child);
@@ -801,6 +826,48 @@ mod tests {
     }
 
     #[test]
+    fn retained_child_limit_refuses_spawn_until_reaped() {
+        static CHILDREN: ProbeChildren = ProbeChildren::new(1);
+        let mut child = CHILDREN
+            .spawn(sh("read line").stdin(Stdio::piped()))
+            .unwrap();
+        let pid = child.process.id();
+        let input = child.process.stdin.take().unwrap();
+        CHILDREN.drain_retained(Some(child));
+        let refused = CHILDREN.spawn(&mut sh("exit 0"));
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wait_exited_nowait(pid).unwrap() == WaitExited::Running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut next = CHILDREN.spawn(&mut sh("exit 0")).unwrap();
+        assert!(next.process.wait().unwrap().success());
+        assert_eq!(wait_exited_nowait(pid).unwrap(), WaitExited::LostOwnership);
+        assert!(matches!(refused, Err(err) if err.kind() == io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn retained_child_drain_reaps_after_lock_contention() {
+        static CHILDREN: ProbeChildren = ProbeChildren::new(1);
+        let child = CHILDREN.spawn(&mut sh("exit 0")).unwrap();
+        let pid = child.process.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wait_exited_nowait(pid).unwrap() == WaitExited::Running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let guard = CHILDREN.retained.lock().unwrap();
+        let (started, ready) = std::sync::mpsc::sync_channel(0);
+        let drain = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            CHILDREN.drain_retained(Some(child));
+        });
+        ready.recv().unwrap();
+        drop(guard);
+        drain.join().unwrap();
+        assert_eq!(wait_exited_nowait(pid).unwrap(), WaitExited::LostOwnership);
+    }
+
+    #[test]
     fn leader_exit_with_inherited_idle_pipe_times_out_and_kills_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
@@ -1049,7 +1116,7 @@ mod tests {
         assert_eq!(wait_exited_nowait(pid).unwrap(), WaitExited::LostOwnership);
 
         let mut probe2 = ProbeChild::spawn(sh("exit 0"), false).unwrap();
-        let _ = probe2.child.as_mut().unwrap().wait();
+        let _ = probe2.child.as_mut().unwrap().process.wait();
         let err2 = probe2.leader_exited().unwrap_err();
         assert_eq!(err2.raw_os_error(), Some(libc::ECHILD));
         assert_eq!(probe2.ownership, ChildOwnership::LostOwnership);
@@ -1515,7 +1582,7 @@ mod tests {
         while wait_exited_nowait(drop_pid).unwrap() != WaitExited::LostOwnership
             && Instant::now() < deadline
         {
-            drain_retained_children();
+            PROBE_CHILDREN.drain_retained(None);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(

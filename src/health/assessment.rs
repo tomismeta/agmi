@@ -451,6 +451,12 @@ pub(super) fn attach(report: &mut Value, status: &Value) {
         );
         let work = &mut report["work"][lane];
         let observation_fresh = work["intervention"]["observation_fresh"] == true;
+        if lane == "judge"
+            && !observation_fresh
+            && let Some(obj) = work.as_object_mut()
+        {
+            obj.remove("same_assignment_unknown");
+        }
         if lane != "judge" {
             work["assessment"] = status["lane_participation"][lane]["assessment"].clone();
         }
@@ -522,6 +528,221 @@ pub(super) fn managed_controller_ready(report: &Value) -> bool {
         && controller["owner"] == "managed"
 }
 
+fn decision(action: &str, scope: &str, reason: &str, next_at: Option<i64>) -> Value {
+    let reason = if super::vocabulary::DIAGNOSTIC_REASONS.contains(&reason) {
+        reason
+    } else {
+        "evidence_unavailable"
+    };
+    json!({"action":action,"scope":scope,"reason":reason,"next_at":next_at})
+}
+
+pub(super) fn operator_decision(report: &Value) -> Value {
+    let root = &report["intervention"];
+    let reason = root["reason"].as_str().unwrap_or("evidence_unavailable");
+    let owner = root["owner"]
+        .as_str()
+        .filter(|owner| {
+            matches!(
+                *owner,
+                "controller" | "account" | "answer" | "judge" | "mine"
+            )
+        })
+        .unwrap_or("unknown");
+    let scope = if reason.starts_with("hosted_identity_") {
+        "account"
+    } else {
+        owner
+    };
+    if matches!(
+        reason,
+        "config_missing"
+            | "config_invalid"
+            | "config_location_unavailable"
+            | "config_changed_during_doctor"
+            | "lane_control_state_missing"
+            | "lane_control_continuity"
+            | "origin_policy_invalid"
+            | "doctor_repair_unavailable"
+    ) || (owner == "controller" && root["status"] == "operator_required")
+    {
+        return decision("act", scope, reason, None);
+    }
+    if let Some(
+        state @ ("authority_incomplete"
+        | "admission_unanchored"
+        | "writer_unanchored"
+        | "initialization_interrupted"
+        | "unanchored"
+        | "unbound"),
+    ) = report["writer_authority"]["state"].as_str()
+    {
+        return decision("act", "account", state, None);
+    }
+    let identity = super::hosted_identity(report);
+    if identity.rejected() {
+        return decision("act", "account", identity.reason(), None);
+    }
+    let continuous = controller_continuous(report);
+    let mut review = false;
+    let mut automatic = None;
+    let mut monitor = None;
+    let at = report["checked_at"].as_i64().unwrap_or(i64::MAX);
+    for lane in LANES {
+        let work = &report["work"][lane];
+        let iv = &work["intervention"];
+        let code = iv["reason"].as_str().unwrap_or("work_evidence_unavailable");
+        let step = &work["continuation"];
+        let admission = &work["admission"];
+        let active = report["components"][lane]["mode"] == "active";
+        let next = step["not_before"].as_i64().or(iv["next_at"].as_i64());
+        let bound = continuous
+            && step["state"] == "waiting_automatically"
+            && step["target"] == "reconciliation"
+            && step["operation_id"].is_i64()
+            && iv["resolution"] != "polling_not_guaranteed"
+            && !work["required_missing_observation"].is_object()
+            && (next.is_some_and(|ts| ts >= at)
+                || matches!(
+                    iv["next_observation"]["status"].as_str(),
+                    Some("in_flight" | "eligible")
+                ));
+        if active
+            && admission["allowed"] == false
+            && let Some(blocker) = admission["structural_blocker"]
+                .as_str()
+                .or(admission["reason"].as_str())
+            && matches!(
+                blocker,
+                "lane_unresolved_capacity"
+                    | "account_uncertainty"
+                    | "manual_authorization_required"
+            )
+            && !bound
+        {
+            return decision(
+                "act",
+                if blocker == "lane_unresolved_capacity" {
+                    lane
+                } else {
+                    "account"
+                },
+                blocker,
+                None,
+            );
+        }
+        let assignment = lane == "judge"
+            && matches!(
+                code,
+                "current_work_outcome_unresolved" | "unbound_outcome_requires_evidence"
+            );
+        if iv["status"] == "operator_required" && !assignment {
+            return decision(
+                "act",
+                if code.starts_with("hosted_identity_") {
+                    "account"
+                } else {
+                    lane
+                },
+                code,
+                None,
+            );
+        }
+        if lane == "judge"
+            && active
+            && work["same_assignment_unknown"] == true
+            && iv["observation_fresh"] == true
+        {
+            review = true;
+        } else if assignment {
+            monitor = Some((lane, "work_evidence_unavailable"));
+        }
+        let timed = continuous
+            && step["state"] == "waiting_automatically"
+            && step["condition"] == "retry_eligibility"
+            && iv["observation_fresh"] == true
+            && next.is_some_and(|ts| ts > at)
+            && matches!(
+                code,
+                "model_retry_backoff"
+                    | "uncertain_answer_retry_delay"
+                    | "operation_retry_minimum"
+                    | "operation_backoff"
+                    | "participation_grace"
+                    | "uncertainty_grace"
+                    | "retained_retry_minimum"
+                    | "retained_legacy_floor"
+            );
+        if (bound || timed) && iv["status"] == "automatic_recovery" && owner == lane {
+            automatic = Some((lane, code, next));
+        }
+        if step["state"] == "unknown" || (active && iv["status"] == "undetermined") {
+            monitor.get_or_insert((lane, step["reason"].as_str().unwrap_or(code)));
+        }
+    }
+    if review {
+        return decision("review", "judge", "current_work_outcome_unresolved", None);
+    }
+    if root["status"] == "operator_required" && owner != "judge" {
+        return decision("act", scope, reason, None);
+    }
+    if super::classify_wait(report, false) != super::WaitClass::None {
+        if identity.status == "unavailable" {
+            let deadline = report["components"]["api"]["identity"]["retry_at"]
+                .as_i64()
+                .filter(|ts| *ts > at);
+            return decision("wait", "account", identity.reason(), deadline);
+        }
+        for lane in LANES {
+            let iv = &report["work"][lane]["intervention"];
+            if !matches!(
+                report["components"][lane]["state"].as_str(),
+                Some("ok" | "disabled")
+            ) || report["participation"]["lanes"][lane]["allowed"] == false
+            {
+                return decision(
+                    "wait",
+                    lane,
+                    iv["reason"].as_str().unwrap_or(reason),
+                    iv["next_at"].as_i64().filter(|ts| *ts > at),
+                );
+            }
+        }
+    }
+    if root["unattended"] == true
+        && identity.verified() == Some(true)
+        && root["status"] == "automatic_recovery"
+        && monitor.is_none()
+        && let Some((lane, code, next)) = automatic
+    {
+        return decision("wait", lane, code, next);
+    }
+    if identity.status != "verified"
+        && LANES
+            .iter()
+            .any(|&lane| report["components"][lane]["mode"] == "active")
+        && report["paused"] != true
+    {
+        return decision("monitor", "account", identity.reason(), None);
+    }
+    if root["status"] == "undetermined" && owner == "controller" {
+        return decision("monitor", scope, reason, None);
+    }
+    if !continuous && root["unattended"] != false {
+        return decision("monitor", "controller", "continuing_owner_unverified", None);
+    }
+    if let Some((lane, code)) = monitor {
+        return decision("monitor", lane, code, None);
+    }
+    if root["status"] != "none_required"
+        || root["unattended"].is_null()
+        || report["healthy"] != true
+    {
+        return decision("monitor", scope, reason, None);
+    }
+    decision("none", scope, reason, None)
+}
+
 pub(super) fn unattended_unknown_reason(report: &Value) -> Option<&'static str> {
     if !report["intervention"]["unattended"].is_null() {
         return None;
@@ -590,6 +811,59 @@ pub(super) fn qualify_unattended(report: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn judge_review_requires_a_current_unbound_match_and_never_overrides_a_fence() {
+        let mut report = json!({
+            "healthy":false,"checked_at":100,"hosted_identity":{"status":"verified"},
+            "process_observation":{"state":"observed_match","owner":"foreground","run_mode":"continuous"},
+            "intervention":{"owner":"judge","status":"operator_required","unattended":false,
+                "reason":"current_work_outcome_unresolved","controller":{"ready":true,"evidence_fresh":true,
+                "state":"running","owner":"foreground","run_mode":"continuous"}},
+            "components":{"judge":{"mode":"active","state":"blocked"}},
+            "work":{"judge":{"admission":{"allowed":true},"same_assignment_unknown":true,
+                "intervention":{"status":"operator_required","observation_fresh":true,
+                    "reason":"current_work_outcome_unresolved"}}}
+        });
+        assert_eq!(
+            operator_decision(&report),
+            json!({"action":"review","scope":"judge",
+            "reason":"current_work_outcome_unresolved","next_at":null})
+        );
+        report["work"]["judge"]["admission"] =
+            json!({"allowed":false,"reason":"lane_unresolved_capacity"});
+        assert_eq!(operator_decision(&report)["action"], "act");
+        report["work"]["judge"]["admission"] = json!({"allowed":true});
+        report["work"]["judge"]["same_assignment_unknown"] = Value::Null;
+        assert_eq!(operator_decision(&report)["action"], "monitor");
+    }
+
+    #[test]
+    fn automatic_wait_requires_bounded_evidence_and_a_continuing_owner() {
+        let mut report = json!({
+            "checked_at":100,"hosted_identity_verified":true,"hosted_identity":{"status":"verified"},
+            "process_observation":{"state":"observed_match","owner":"foreground","run_mode":"continuous"},
+            "issues":["operation_backoff"],"healthy":false,
+            "intervention":{"owner":"mine","unattended":true,"status":"automatic_recovery",
+                "reason":"operation_backoff","controller":{"ready":true,"evidence_fresh":true,
+                    "state":"running","owner":"foreground","run_mode":"continuous"}},
+            "components":{"controller":{"state":"ok"},"answer":{"state":"disabled"},
+                "judge":{"state":"disabled"},"mine":{"state":"blocked","mode":"active","reasons":["operation_backoff"]}},
+            "work":{"mine":{"intervention":{"status":"automatic_recovery","reason":"operation_backoff",
+                "next_action":"await_retry_eligibility","observation_fresh":true,"next_at":103}}}
+        });
+        assert_eq!(
+            operator_decision(&report),
+            json!({"action":"wait","scope":"mine",
+            "reason":"operation_backoff","next_at":103})
+        );
+        assert!(!super::super::managed_health_wait(&report));
+        report["process_observation"]["state"] = json!("unavailable");
+        assert_eq!(operator_decision(&report)["action"], "monitor");
+        report["process_observation"]["state"] = json!("observed_match");
+        report["work"]["mine"]["intervention"]["next_at"] = Value::Null;
+        assert_eq!(operator_decision(&report)["action"], "monitor");
+    }
 
     #[test]
     fn a_recent_journal_is_not_a_continuing_controller() {

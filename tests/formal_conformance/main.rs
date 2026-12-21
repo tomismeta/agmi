@@ -1,5 +1,7 @@
 #[path = "../../src/decision/mod.rs"]
 mod decision;
+#[path = "../../src/journal.rs"]
+mod journal;
 
 mod answer_loop;
 mod circuit_breaker;
@@ -11,6 +13,8 @@ mod pacing;
 mod read_demand;
 mod rebind;
 mod reconciliation;
+mod spool_arbiter;
+mod store_control;
 mod update_policy;
 
 use serde_json::{Value, json};
@@ -117,6 +121,8 @@ struct BranchCoverage {
     pacing: pacing::Coverage,
     read_demand: read_demand::Coverage,
     circuit_breaker: circuit_breaker::Coverage,
+    spool_arbiter: spool_arbiter::Coverage,
+    store_control: store_control::Coverage,
 }
 
 impl BranchCoverage {
@@ -132,6 +138,8 @@ impl BranchCoverage {
         self.pacing.assert_complete();
         self.read_demand.assert_complete();
         self.circuit_breaker.assert_complete();
+        self.spool_arbiter.assert_complete();
+        self.store_control.assert_complete();
     }
 
     fn total(&self) -> usize {
@@ -146,6 +154,8 @@ impl BranchCoverage {
             + self.pacing.total()
             + self.read_demand.total()
             + self.circuit_breaker.total()
+            + self.spool_arbiter.total()
+            + self.store_control.total()
     }
 }
 
@@ -166,6 +176,8 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     pacing::push_vectors(&mut sink, &mut rng, &mut cov.pacing);
     read_demand::push_vectors(&mut sink, &mut rng, &mut cov.read_demand);
     circuit_breaker::push_vectors(&mut sink, &mut rng, &mut cov.circuit_breaker);
+    spool_arbiter::push_vectors(&mut sink, &mut rng, &mut cov.spool_arbiter);
+    store_control::push_vectors(&mut sink, &mut cov.store_control);
 
     cov.assert_complete();
     (sink.into_vec(), cov)
@@ -178,9 +190,11 @@ fn vector_manifest_covers_all_branches() {
     assert_eq!(vectors.len(), cov.total());
     assert!(vectors.len() >= 25_000);
     eprintln!(
-        "Verified {} formal conformance vectors ({} circuit breaker).",
+        "Verified {} formal conformance vectors ({} circuit breaker, {} spool arbiter, {} store control).",
         vectors.len(),
-        cov.circuit_breaker.total()
+        cov.circuit_breaker.total(),
+        cov.spool_arbiter.total(),
+        cov.store_control.total()
     );
 }
 

@@ -3621,7 +3621,10 @@ fn w5a_producer_projects_runtime_revision_heartbeat_epoch_and_unmanaged_reason()
         summary_text.contains("process unverified"),
         "{summary_text}"
     );
-    assert!(summary_text.contains("· rev fixture"), "{summary_text}");
+    assert!(
+        summary_text.contains("· effective config fixture"),
+        "{summary_text}"
+    );
 
     // W5A-05: real `agmi --json status` carries `heartbeat_age_seconds` and `current_epoch`,
     // and `agmi status --brief` renders both without leaking control tokens.
@@ -3665,5 +3668,8 @@ fn w5a_producer_projects_runtime_revision_heartbeat_epoch_and_unmanaged_reason()
         brief_text.contains("epoch "),
         "brief status should render observed epoch: {brief_text}"
     );
-    assert!(brief_text.contains("rev fixture"), "{brief_text}");
+    assert!(
+        brief_text.contains("effective config fixture"),
+        "{brief_text}"
+    );
 }

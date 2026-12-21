@@ -1,12 +1,12 @@
-use super::{render_actions, render_wait, sanitized_step};
+use super::{render_wait, sanitized_step};
 use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
     ActivityWindowTotalsView, AnswerLoopObservabilityView, AnswerLoopStripView, ComponentView,
-    CurrentEpochView, DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView,
-    OperationalDispositionView, OriginDeliveryView, OriginDeliveryWindowsView,
-    OriginLatencyHistogramView, OriginWindowSummaryView, QualityTelemetryView, ReadinessView,
-    ReleaseAdvisoryView, RequestActivityView, RouteView, TimeoutAttributionView,
+    DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView, OperationalDispositionView,
+    OriginDeliveryView, OriginDeliveryWindowsView, OriginLatencyHistogramView,
+    OriginWindowSummaryView, QualityTelemetryView, ReadinessView, ReleaseAdvisoryView,
+    RequestActivityView, RouteView, TimeoutAttributionView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
@@ -55,10 +55,6 @@ fn fmt_raw_opt_bool(v: Option<bool>) -> &'static str {
     }
 }
 
-fn fmt_raw_opt_i64(v: Option<i64>) -> String {
-    v.map_or_else(|| "null".to_owned(), |n| n.to_string())
-}
-
 pub(super) fn op_hash(v: Option<i64>) -> String {
     v.map_or_else(|| "?".to_owned(), |id| format!("#{id}"))
 }
@@ -89,17 +85,196 @@ pub(super) fn anchor_ui(checked_at: Option<i64>, ui: &Ui) -> Ui {
     checked_at.map_or(*ui, |at| ui.with_now(at))
 }
 
-pub(super) fn epoch_label(epoch: &CurrentEpochView, unknown_ans: &str) -> String {
-    match epoch.epoch {
-        Some(ep) => {
-            let ans = match epoch.answered {
-                Some(true) => "answered",
-                Some(false) => "unanswered",
-                None => unknown_ans,
-            };
-            format!(" · epoch {ep} ({ans})")
+fn axis(data: &Value, name: &str) -> &'static str {
+    match (name, data[name]["state"].as_str()) {
+        ("admission", Some("not_applicable")) => "inactive",
+        ("admission", Some("fenced" | "closed")) => "fenced",
+        ("admission", _) if data[name]["allowed"] == false => "fenced",
+        ("admission", Some("not_fenced" | "open")) if data[name]["allowed"] == true => "not fenced",
+        ("admission", _) if data[name]["allowed"] == true => "allowed",
+        ("continuation", Some("ready")) => "ready",
+        ("continuation", Some("waiting_automatically")) => "automatic",
+        ("continuation", Some("needs_operator")) => "needs review",
+        ("continuation", Some("intentionally_inactive")) => "inactive",
+        _ => "unknown",
+    }
+}
+
+pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
+    let decision = &data["operator_decision"];
+    let iv = &data["intervention"];
+    let action = match decision["action"].as_str() {
+        Some("act") => ui.err("ACT"),
+        Some("review") => ui.warn("REVIEW"),
+        Some("wait") => ui.accent("WAIT"),
+        Some("none") => ui.ok("CLEAR"),
+        Some("monitor") => ui.warn("MONITOR"),
+        _ if iv["status"] == "operator_required" => ui.err("ACT"),
+        _ if iv["status"] == "undetermined" => ui.warn("REVIEW"),
+        _ => ui.warn("MONITOR"),
+    };
+    let scope = str_or(&decision["scope"], str_or(&iv["owner"], "unknown"));
+    let reason = str_or(
+        &decision["reason"],
+        str_or(&iv["reason"], "evidence unavailable"),
+    );
+    let epoch = &data["current_epoch"];
+    let _ = write!(
+        out,
+        "{action} · {scope} · {reason} · epoch {}",
+        fmt_opt_u64(epoch["epoch"].as_u64())
+    );
+    if let Some(answered) = epoch["answered"].as_bool() {
+        let freshness = match epoch["evidence_fresh"].as_bool() {
+            Some(true) => "fresh",
+            Some(false) => "stale",
+            None => "freshness unknown",
+        };
+        let _ = write!(out, " (observed answered={answered}, {freshness})");
+    }
+    out.push('\n');
+    let summary = !data["work"].is_object() && data["participation"]["lanes"].is_object();
+    let lanes = if summary {
+        &data["participation"]["lanes"]
+    } else {
+        &data["work"]
+    };
+    let ctrl = data
+        .get("controller")
+        .filter(|v| v.is_object())
+        .unwrap_or(&iv["controller"]);
+    let process = str_or(&ctrl["state"], "unverified");
+    let identity = data["hosted_identity"]["status"]
+        .as_str()
+        .or_else(|| data["participation"]["hosted_identity"].as_str())
+        .unwrap_or(if data["hosted_identity_verified"] == true {
+            "verified"
+        } else {
+            "unknown"
+        });
+    let _ = write!(out, "Process: {process}");
+    if let Some(owner) = ctrl["owner"].as_str() {
+        let mode = str_or(&ctrl["run_mode"], "mode unknown");
+        if owner != "unknown" || mode != "unknown" {
+            let _ = write!(out, " ({owner}, {mode})");
         }
-        None => String::new(),
+    }
+    let _ = write!(out, " · identity={identity}");
+    for name in ["admission", "continuation"] {
+        let _ = write!(out, " · {name}=");
+        if LaneId::NAMES.contains(&scope) {
+            out.push_str(axis(&lanes[scope], name));
+        } else {
+            for (index, lane) in LaneId::NAMES.into_iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{lane}:{}", axis(&lanes[lane], name));
+            }
+        }
+    }
+    out.push('\n');
+    let _ = write!(out, "{}", ui.bold("Next:"));
+    let steps = &data["next_actions"];
+    if steps.as_array().is_some_and(|steps| !steps.is_empty()) {
+        out.push('\n');
+        render_action_list(out, steps, Some(ui), true);
+    } else {
+        match decision["action"].as_str() {
+            Some("none") => out.push_str(" no intervention now.\n"),
+            Some("wait") => {
+                if let Some(at) = decision["next_at"].as_i64().filter(|at| *at > ui.now_unix) {
+                    let _ = write!(out, " {scope} eligible {}", ui.format_ts(at));
+                } else if data["participation"]["wait_kind"] == "active_in_flight" {
+                    out.push_str(" Upstream request in flight; await bounded response");
+                } else {
+                    out.push_str(" await fresh local evidence");
+                }
+                out.push_str("; escalate on controller loss or missed progress. Do not replay.\n");
+            }
+            Some("monitor") => out.push_str(" inspect recorded reads and ownership; escalate on rejection or missed progress.\n"),
+            _ => out.push_str(" inspect full local evidence with --verbose. Do not replay.\n"),
+        }
+    }
+    if let Some(required) = data["operator_action_required"].as_bool() {
+        let note = if required {
+            " (operator required or undetermined; see decision above)"
+        } else {
+            " (see decision above)"
+        };
+        let _ = writeln!(out, "Legacy operator_action_required={required}{note}.");
+    }
+    if data["presentation"]["truncated"] == true {
+        out.push_str("Compact evidence truncated; some details omitted. Inspect the full report with --verbose.\n");
+    }
+    if data["request_activity"].is_null()
+        && data["presentation"]["omitted_sections"]
+            .as_array()
+            .is_some_and(|sections| {
+                sections
+                    .iter()
+                    .any(|s| s == "request_activity" || s == "extended_details")
+            })
+    {
+        out.push_str("Read pressure: omitted; inspect `agmi reads`.\n");
+    }
+    if lanes["judge"]["same_assignment_unknown"] == true {
+        out.push_str("Judge: same assignment outcome unknown; never replay.");
+        let admission = &lanes["judge"]["admission"];
+        if admission["allowed"] == true && admission["state"] == "not_fenced" {
+            out.push_str(" This attempt does not fence other assignments.");
+        }
+        out.push('\n');
+    }
+    if reason == "lane_unresolved_capacity" || reason == "account_uncertainty" {
+        let _ = writeln!(out, "{scope}: admission fenced by unresolved work.");
+    }
+    let answer = &lanes["answer"];
+    let lineage = &answer["retry_lineage"];
+    if let Some(prior) = lineage["prior_operation_id"].as_i64() {
+        let _ = write!(
+            out,
+            "Answer: #{prior} {}",
+            str_or(&lineage["prior_state"], "unknown")
+        );
+        if let Some(id) = lineage["operation_id"].as_i64() {
+            let _ = write!(
+                out,
+                " → linked #{id} {}",
+                str_or(&lineage["state"], "unknown")
+            );
+        }
+        if lineage["reason"] == "answer_already_accepted" {
+            out.push_str(" · accepted; no further linked retries, earlier uncertainty retained");
+        }
+        out.push('\n');
+    }
+    let run = if summary {
+        &data["answerloop"]
+    } else {
+        &answer["answerloop"]
+    };
+    let confirmed = |v: &Value| matches!(v.as_str(), Some("confirmed" | "final"));
+    if epoch["answered"] == false
+        && epoch["evidence_fresh"] == true
+        && (confirmed(&lineage["state"])
+            || (answer["model"]["scope"] == "current_work" && confirmed(&answer["model"]["state"]))
+            || (run["epoch"].is_u64()
+                && run["epoch"] == epoch["epoch"]
+                && (confirmed(&run["operation_state"]) || confirmed(&run["linked_retry_state"]))))
+    {
+        out.push_str("Disagreement: fresh challenge says answered=false despite a confirmed receipt. Preserve both observations; never replay.\n");
+    }
+    if answer["lint"].as_array().is_some_and(|flags| {
+        flags
+            .iter()
+            .any(|f| f == "crammed_all_words_single_sentence")
+    }) {
+        let _ = writeln!(
+            out,
+            "Answer {} lint=[crammed] (non-gating advisory): all required words occur in one sentence; not a rejection or jury score.",
+            op_hash(answer["lint_operation_id"].as_i64())
+        );
     }
 }
 
@@ -198,14 +373,11 @@ pub(super) fn format_timing_diagnostics(
 }
 
 pub(super) fn format_operational_disposition(disp: &OperationalDispositionView) -> Option<String> {
-    let total = disp.total.unwrap_or(0);
-    if total == 0 {
-        return None;
-    }
-    let in_flight = disp.in_flight.unwrap_or(0);
-    let blocker = disp.blocker.unwrap_or(0);
-    let auto_wait = disp.auto_wait.unwrap_or(0);
-    let retained_risk = disp.retained_risk.unwrap_or(0);
+    let total = disp.total?;
+    let in_flight = fmt_opt_u64(disp.in_flight);
+    let blocker = fmt_opt_u64(disp.blocker);
+    let auto_wait = fmt_opt_u64(disp.auto_wait);
+    let retained_risk = fmt_opt_u64(disp.retained_risk);
     let unassessed = disp.unassessed.unwrap_or(0);
     if unassessed > 0 {
         Some(format!(
@@ -237,12 +409,15 @@ pub(super) fn format_answerloop_observability(obs: &AnswerLoopObservabilityView)
     if obs.highlights.iter().any(|h| h == "slow_slot")
         && let Some(ms) = obs.max_slot_duration_seconds
     {
-        details.push(format!("max_slot={}", Ui::format_duration(ms)));
+        details.push(format!(
+            "max_slot={} (slow_slot >=90s)",
+            Ui::format_duration(ms)
+        ));
     }
     if obs.highlights.iter().any(|h| h == "high_output_tokens")
         && let Some(out) = obs.output_tokens
     {
-        details.push(format!("output_tokens={out}"));
+        details.push(format!("output_tokens={out} (high_output_tokens >=6,000)"));
     }
     if obs
         .highlights
@@ -457,6 +632,7 @@ pub(super) fn render_origin_delivery(out: &mut String, delivery: &OriginDelivery
     } else {
         out.push_str(" · fallback_success=unavailable (0 attempts)");
     }
+    out.push_str(" logical requests since router start");
     if let Some(ts) = delivery.last_failover_at {
         let _ = write!(out, " · last_failover {}", ui.format_ts(ts));
     }
@@ -597,7 +773,7 @@ pub(super) fn render_origin_delivery_windows(
     }
     let _ = writeln!(
         out,
-        "{} {}",
+        "{} per-origin wire attempts (latency includes failures) · {}",
         ui.bold("Network windows:"),
         segments.join(" · ")
     );
@@ -605,55 +781,84 @@ pub(super) fn render_origin_delivery_windows(
 
 fn format_activity_window_summary(w: &ActivityWindowTotalsView) -> Option<String> {
     let (logical, dispatches, attempts, joined, usable, changed, restricted, deferred) = w.summed();
-    if logical == 0 && dispatches == 0 && attempts == 0 && deferred == 0 {
+    if [
+        logical, dispatches, attempts, joined, usable, changed, restricted, deferred,
+    ] == [0; 8]
+    {
         return None;
     }
-    let mut parts = vec![format!("{dispatches} disp"), format!("{attempts} att")];
-    if logical != dispatches {
-        parts.insert(0, format!("{logical} log"));
+    let mut text = format!(
+        "{logical} logical, {dispatches} dispatches, {attempts} wire attempts, {usable} usable (of which {changed} changed)"
+    );
+    for (n, label) in [
+        (joined, "joined"),
+        (restricted, "restricted"),
+        (deferred, "deferred"),
+    ] {
+        if n > 0 {
+            let _ = write!(text, ", {n} {label}");
+        }
     }
-    if usable > 0 || changed > 0 {
-        parts.push(format!("{usable} ok/{changed} chg"));
-    }
-    if joined > 0 {
-        parts.push(format!("{joined} join"));
-    }
-    if restricted > 0 {
-        parts.push(format!("{restricted} restr"));
-    }
-    if deferred > 0 {
-        parts.push(format!("{deferred} def"));
-    }
-    Some(parts.join(", "))
+    Some(text)
 }
 
 pub(super) fn render_request_activity(out: &mut String, activity: &RequestActivityView, ui: &Ui) {
-    if !activity.has_activity() {
-        return;
+    for (span, window) in [("15m", &activity.window_15m), ("1h", &activity.window_1h)] {
+        if let Some(text) = format_activity_window_summary(window) {
+            let _ = writeln!(out, "Requests · last {span}: {text}");
+        }
     }
-    let mut segments = Vec::new();
-    if let Some(w15) = format_activity_window_summary(&activity.window_15m) {
-        segments.push(format!("15m: {w15}"));
+    if activity.saturated == Some(true) {
+        let _ = writeln!(
+            out,
+            "Warning: request counters saturated (counter overflow, not capacity)."
+        );
+    }
+    render_pressure(out, activity, ui);
+}
+
+pub(super) fn render_pressure(out: &mut String, activity: &RequestActivityView, ui: &Ui) {
+    let p = &activity.pressure;
+    let aggregate = match p.aggregate_open {
+        Some(true) => "open",
+        Some(false) => "closed",
+        None => "unknown",
+    };
+    let classes = if !p.open_classes.is_empty() {
+        p.open_classes.join(", ")
+    } else if p.aggregate_open.is_some() {
+        "none".to_owned()
     } else {
-        segments.push("15m: idle".to_owned());
-    }
-    if let Some(w1h) = format_activity_window_summary(&activity.window_1h) {
-        segments.push(format!("1h: {w1h}"));
-    }
-    if activity.pressure.aggregate_open == Some(true) {
-        segments.push(ui.warn("pressure: aggregate-open"));
-    } else if !activity.pressure.open_classes.is_empty() {
-        segments.push(ui.warn(&format!(
-            "pressure: open [{}]",
-            activity.pressure.open_classes.join(",")
-        )));
-    }
-    let _ = writeln!(
+        "unknown".to_owned()
+    };
+    let _ = write!(
         out,
-        "{} {}",
-        ui.bold("Request activity:"),
-        segments.join(" · ")
+        "Read pressure: aggregate {aggregate} · open endpoint classes: {classes} · background {}/{}",
+        opt_u64(p.background_in_flight, "?"),
+        opt_u64(p.background_limit, "?")
     );
+    if let Some(running) = p.probe_in_flight {
+        out.push_str(if running {
+            " · probe in flight"
+        } else {
+            " · no probe running"
+        });
+    }
+    if let Some(at) = p.next_probe_at {
+        let eligible = if at <= ui.now_unix {
+            "now".to_owned()
+        } else {
+            ui.format_ts(at)
+        };
+        let _ = write!(
+            out,
+            " · earliest probe eligible {eligible} (requires demand)"
+        );
+    }
+    if let Some(at) = activity.sampled_at {
+        let _ = write!(out, " · sampled {}", ui.format_datetime(at));
+    }
+    out.push('\n');
 }
 
 pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryView, ui: &Ui) {
@@ -667,7 +872,11 @@ pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryVi
     {
         return;
     }
-    let availability = notice.availability.as_deref().unwrap_or("unknown");
+    let availability = if notice.reason.as_deref() == Some("installed_version_newer") {
+        "installed newer than latest recorded"
+    } else {
+        notice.availability.as_deref().unwrap_or("unknown")
+    };
     let freshness = notice.freshness.as_deref().unwrap_or("unavailable");
     let _ = write!(out, "Release: {availability}; evidence={freshness}");
     if let Some(reason) = notice.reason.as_deref() {
@@ -681,11 +890,11 @@ pub(super) fn render_release_notice(out: &mut String, notice: &ReleaseAdvisoryVi
     }
     let hint = match notice.next_action.kind.as_deref() {
         Some("update") if availability == "available" && freshness == "fresh" => {
-            Some("; agmi update")
+            Some("; agmi update (changes installation; explicit authorization required)")
         }
         Some("inspect_service") => Some("; inspect service with agmi service status"),
         Some("use_install_owner") => Some("; use installation owner"),
-        Some("check") => Some("; agmi update --check"),
+        Some("check") => Some("; agmi update --check (network read + passive user-cache write)"),
         Some("unavailable") => Some("; release action unavailable"),
         _ => None,
     };
@@ -731,6 +940,7 @@ fn floor_label(kind: &str) -> Option<&'static str> {
         "participation_grace" => "participation grace period",
         "historical_missing_binding" => "historical job polling cadence",
         "operation_poll" => "operation polling schedule",
+        "operation_backoff" => "operation retry floor",
         "reconciliation_service" => "reconciliation service cadence",
         _ => return None,
     })
@@ -795,7 +1005,7 @@ pub(super) fn render_core_row(out: &mut String, diag: &DiagnosticView, ui: &Ui) 
     let component = &diag.components.controller;
     let c = &diag.intervention.controller;
     if let Some(state) = component.state.as_deref() {
-        let _ = write!(out, "Core: {}", ui.status_badge(state));
+        let _ = write!(out, "Core: {}", ui.status_badge(severity(state)));
         if state != "ok" {
             let _ = write!(out, " ({})", join_reasons(component));
         }
@@ -804,14 +1014,14 @@ pub(super) fn render_core_row(out: &mut String, diag: &DiagnosticView, ui: &Ui) 
         && diag.inspection_gate().is_none()
         && !has_core_issue(&diag.issues)
     {
-        let _ = write!(out, "Core: {}", ui.status_badge("ok"));
+        let _ = write!(out, "Core: {}", ui.status_badge("clear"));
     } else {
         let _ = write!(out, "Core: ready={}", fmt_opt_bool(c.ready));
     }
     if let Some(reason) = c.reason.as_deref() {
         let _ = writeln!(
             out,
-            "; {} ({reason}); {}/{}/{}",
+            "; {} ({reason}); owner={} mode={} process={}",
             intervention_label(c.status.as_deref()),
             c.owner.as_deref().unwrap_or("unknown"),
             c.run_mode.as_deref().unwrap_or("unknown"),
@@ -832,19 +1042,28 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
     let work = diag.work.lane(lane);
     let iv = &work.intervention;
     let comp = diag.components.component(lane);
+    let scoped = work.assignment_only(lane);
     let _ = write!(
         out,
         "- {}: {}; {}; {}",
         ui.bold(lane),
         lane_mode_human(diag, lane),
-        ui.status_badge(work.progress.as_deref().unwrap_or("unknown")),
-        intervention_label(iv.status.as_deref())
+        ui.status_badge(if scoped {
+            "assignment unknown"
+        } else {
+            work.progress.as_deref().unwrap_or("unknown")
+        }),
+        if scoped {
+            "review this assignment only"
+        } else {
+            intervention_label(iv.status.as_deref())
+        }
     );
-    if iv.status.as_deref() != Some("none_required") {
+    if !scoped && iv.status.as_deref() != Some("none_required") {
         let _ = write!(out, " ({})", intervention_reason(iv));
     }
-    if let Some(state) = comp.state.as_deref() {
-        let _ = write!(out, "; {}", ui.status_badge(state));
+    if !scoped && let Some(state) = comp.state.as_deref() {
+        let _ = write!(out, "; {}", ui.status_badge(severity(state)));
         if !matches!(state, "ok" | "disabled") {
             let _ = write!(out, " ({})", join_reasons(comp));
             if let Some(age) = comp.age_seconds {
@@ -1064,40 +1283,64 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
     let _ = writeln!(out);
 }
 
-pub(super) fn render_unrepresented_issues(out: &mut String, diag: &DiagnosticView) {
-    let unrep: Vec<&str> = diag
-        .issues
-        .iter()
-        .map(String::as_str)
-        .filter(|code| {
-            !(diag.intervention.reason.as_deref() == Some(*code)
-                || ["controller", "answer", "judge", "mine"]
-                    .into_iter()
-                    .any(|name| {
-                        let comp = diag.components.component(name);
-                        let shown = comp.state.as_deref().is_some_and(|s| {
-                            s != "ok" && (name == "controller" || s != "disabled")
-                        });
-                        (shown && comp.reasons.iter().any(|x| x.as_str() == *code))
-                            || (name != "controller"
-                                && diag.work.lane(name).intervention.status.as_deref()
-                                    != Some("none_required")
-                                && diag.work.lane(name).intervention.reason.as_deref()
-                                    == Some(*code))
-                    }))
-        })
-        .collect();
-    if !unrep.is_empty() {
-        let _ = writeln!(out, "Issues: {}", unrep.join(" "));
+pub(super) fn severity(state: &str) -> &str {
+    match state {
+        "ok" | "healthy" => "clear",
+        "warn" => "warning",
+        "error" | "failed" => "degraded",
+        _ => state,
     }
 }
 
-pub(super) fn render_risk_caveat(
+pub(super) fn render_findings(
     out: &mut String,
-    diag: &DiagnosticView,
+    issues: &[String],
+    warnings: &[String],
+    count: Option<u64>,
     ui: &Ui,
-    compact_risk_shown: bool,
 ) {
+    let total = count.unwrap_or(issues.len() as u64);
+    let _ = write!(out, "Issues ({total}):");
+    if total > issues.len() as u64 {
+        let _ = write!(out, " {} shown;", issues.len());
+    } else if issues.is_empty() {
+        out.push_str(" none");
+    }
+    for code in issues {
+        let _ = write!(out, " {}", ui.err(code));
+    }
+    out.push('\n');
+    for level in 0..3 {
+        for code in warnings {
+            let priority = match code.as_str() {
+                "participation_risk_admitted"
+                | "state_disk_headroom_low"
+                | "origin_policy_reload_pending" => 0,
+                "acknowledged_historical_uncertainty"
+                | "settlement_window_closed"
+                | "background_remote_work_retained" => 2,
+                _ => 1,
+            };
+            if priority == level {
+                let note = match code.as_str() {
+                    "participation_risk_admitted" => {
+                        " · fresh work admitted despite retained uncertainty; not replay authority"
+                    }
+                    "outside_repair_scope" => {
+                        " · retained evidence is not eligible for local repair"
+                    }
+                    "settlement_window_closed" => {
+                        " · receipt polling ended; confirmed is not final"
+                    }
+                    _ => "",
+                };
+                let _ = writeln!(out, "Warning: {}{note}", ui.warn(code));
+            }
+        }
+    }
+}
+
+pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &Ui) {
     let effects = diag
         .risk
         .unresolved_effects
@@ -1114,22 +1357,6 @@ pub(super) fn render_risk_caveat(
             }
         })
     });
-    if !compact_risk_shown {
-        for (label, count) in [
-            ("unresolved effects", effects),
-            ("unresolved model attempts", models),
-        ] {
-            match count {
-                Some(0) => {}
-                Some(n) => {
-                    let _ = writeln!(out, "Risk: {label}={n} (retained uncertainty).");
-                }
-                None => {
-                    let _ = writeln!(out, "Risk: {label}=unknown.");
-                }
-            }
-        }
-    }
     if let Some(n) = diag.participation.risk_admissions.filter(|n| *n > 0) {
         let _ = writeln!(
             out,
@@ -1141,18 +1368,23 @@ pub(super) fn render_risk_caveat(
             .as_ref()
             .and_then(|p| p.nonblocking_background)
     });
-    if !compact_risk_shown && let Some(n) = bg.filter(|n| *n > 0) {
-        let retired_note = diag
-            .pending_work_totals
+    super::health::render_uncertainty(
+        out,
+        diag.risk
+            .uncertainty_summary
             .as_ref()
-            .and_then(|p| p.historical_retired_404)
-            .filter(|r| *r > 0)
-            .map_or_else(String::new, |r| format!(" ({r} retired 14d 404)"));
-        let _ = writeln!(
-            out,
-            "Background follow-up: {n} retained nonblocking remote operations{retired_note} (not active polls); retained risk, not current participation blockers."
-        );
-    }
+            .or(diag.uncertainty_summary.as_ref()),
+        effects,
+        models,
+        bg,
+        diag.pending_work_totals
+            .as_ref()
+            .and_then(|p| p.settlement_window_closed),
+        diag.risk
+            .operational_disposition
+            .as_ref()
+            .or(diag.operational_disposition.as_ref()),
+    );
     if let Some(pt) = &diag.pending_work_totals
         && let Some(total) = pt.total.filter(|&t| t > 0)
         && (pt.blocker.is_some_and(|b| b > 0) || pt.current.is_some_and(|c| c > 0))
@@ -1215,26 +1447,6 @@ pub(super) fn render_risk_caveat(
             nonblocking.join(" ")
         );
     }
-    let mut visible_warnings = Vec::new();
-    for w in &diag.warnings {
-        let already_in_health_notes = compact_risk_shown
-            && matches!(
-                w.as_str(),
-                "historical_outcome_uncertain"
-                    | "acknowledged_historical_uncertainty"
-                    | "settlement_window_closed"
-            );
-        if !already_in_health_notes && !visible_warnings.contains(&w.as_str()) {
-            visible_warnings.push(w.as_str());
-        }
-    }
-    if !visible_warnings.is_empty() {
-        out.push_str("Warnings:");
-        for w in visible_warnings {
-            let _ = write!(out, " {}", ui.warn(w));
-        }
-        let _ = writeln!(out);
-    }
     if diag.origin_delivery.is_none()
         && diag
             .presentation
@@ -1289,25 +1501,7 @@ pub(super) fn linked_answer_retry_clause(
     }
 }
 
-pub(super) fn render_next(out: &mut String, diag: &DiagnosticView, ui: &Ui) {
-    let mut combined = Vec::new();
-    for step in diag.next_actions.iter().chain(
-        LaneId::NAMES
-            .into_iter()
-            .flat_map(|l| diag.work.lane(l).next_actions.iter()),
-    ) {
-        let step = sanitized_step(step);
-        if !combined.contains(&step) {
-            combined.push(step);
-        }
-    }
-    if !combined.is_empty() {
-        let _ = writeln!(out, "{}", ui.bold("Next:"));
-        render_actions(out, &Value::Array(combined), ui);
-    }
-}
-
-pub(super) fn render_lane_control(out: &mut String, control: &Value) {
+pub(super) fn render_lane_control(out: &mut String, control: &Value, ui: &Ui) {
     let desired = &control["desired"];
     let _ = writeln!(
         out,
@@ -1326,11 +1520,15 @@ pub(super) fn render_lane_control(out: &mut String, control: &Value) {
         str_or(&control["observed_admission"]["freshness"], "unobserved"),
         str_or(&control["observed_admission"]["source"], "none")
     );
+    let date = |v: &Value| {
+        v.as_i64()
+            .map_or_else(|| "unknown".to_owned(), |ts| ui.format_datetime(ts))
+    };
     let _ = writeln!(
         out,
-        "  Observation: at={}, valid_until={}, control_revision={}, accepted_config_revision={}",
-        control["observed_admission"]["observed_at"],
-        control["observed_admission"]["valid_until"],
+        "  Observation: {} · valid until {} · control revision={} · accepted lane config revision={}",
+        date(&control["observed_admission"]["observed_at"]),
+        date(&control["observed_admission"]["valid_until"]),
         control["observed_admission"]["observed_control_revision"],
         control["observed_admission"]["accepted_config_revision"]
     );
@@ -1340,7 +1538,7 @@ pub(super) fn render_lane_control(out: &mut String, control: &Value) {
             "  Local admission fence: acknowledged={}, changed={}, committed_at={}",
             control["fence_ack"]["acknowledged"],
             control["fence_ack"]["changed"],
-            control["fence_ack"]["committed_at"]
+            date(&control["fence_ack"]["committed_at"])
         );
     }
     let _ = writeln!(
@@ -1353,7 +1551,7 @@ pub(super) fn render_lane_control(out: &mut String, control: &Value) {
     );
     let _ = writeln!(
         out,
-        "  not_closed is not open; observations are not permits. A fence does not cancel or settle earlier work."
+        "  A missing closure does not grant admission. Only a live permit authorizes work; a fence does not cancel or settle earlier work."
     );
 }
 
@@ -1381,9 +1579,9 @@ pub(super) fn render_intervention(out: &mut String, readiness: &ReadinessView, u
             "  Evidence: controller_fresh={}, observation_fresh={}, next_at={}",
             fmt_raw_opt_bool(iv.evidence_fresh),
             fmt_raw_opt_bool(iv.observation_fresh),
-            fmt_raw_opt_i64(iv.next_at)
+            iv.next_at
+                .map_or_else(|| "unknown".to_owned(), |ts| ui.format_ts(ts))
         );
-        render_actions(out, &Value::Array(work.next_actions.clone()), ui);
     }
     let _ = writeln!(
         out,
@@ -1398,9 +1596,8 @@ pub(super) fn render_action_list(
     sanitize: bool,
 ) {
     let mut seen: Vec<String> = Vec::new();
-    let mut index = 0;
     for raw in actions.as_array().into_iter().flatten() {
-        let step = if sanitize {
+        let step = if sanitize && super::token_lane(&raw["argv"]).is_some() {
             Cow::Owned(sanitized_step(raw))
         } else {
             Cow::Borrowed(raw)
@@ -1413,8 +1610,7 @@ pub(super) fn render_action_list(
         if seen.contains(&desc) {
             continue;
         }
-        seen.push(desc.clone());
-        index += 1;
+        let index = seen.len() + 1;
         let _ = writeln!(
             out,
             "{index}. {desc}{}",
@@ -1424,5 +1620,6 @@ pub(super) fn render_action_list(
                 ""
             }
         );
+        seen.push(desc);
     }
 }

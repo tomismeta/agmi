@@ -233,6 +233,7 @@ enum AnchorFileState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarkerKind {
     Empty,
+    Prefix,
     Established,
     Unexpected,
     NotChecked,
@@ -345,6 +346,7 @@ fn anchor_state_json(a: &AnchorFileState) -> Value {
             "bytes_digest": bytes_digest,
             "marker": match marker_kind {
                 MarkerKind::Empty => "empty",
+                MarkerKind::Prefix => "prefix",
                 MarkerKind::Established => "established",
                 MarkerKind::Unexpected => "unexpected",
                 MarkerKind::NotChecked => "not_checked",
@@ -710,6 +712,8 @@ fn inspect_anchor_file(
                     MarkerKind::Empty
                 } else if bytes == WRITER_MARKER {
                     MarkerKind::Established
+                } else if WRITER_MARKER.starts_with(&bytes) {
+                    MarkerKind::Prefix
                 } else {
                     MarkerKind::Unexpected
                 };
@@ -1096,7 +1100,7 @@ fn evaluate_binding_state(journal: &JournalSnapshot, locks: &LockSnapshot) -> (B
                 ..
             } => (BindingState::AbsentWithEstablishedMarker, 0),
             AnchorFileState::Present {
-                marker_kind: MarkerKind::Unexpected,
+                marker_kind: MarkerKind::Prefix | MarkerKind::Unexpected,
                 ..
             }
             | AnchorFileState::Unsafe(_) => (BindingState::MalformedOrContradictory, 0),
@@ -1124,19 +1128,20 @@ fn evaluate_binding_state(journal: &JournalSnapshot, locks: &LockSnapshot) -> (B
 fn evaluate_anchor_state(
     journal: &JournalSnapshot,
     locks: &LockSnapshot,
-    just_created: Option<&std::collections::BTreeSet<PathBuf>>,
+    intent: IntentState,
 ) -> AnchorState {
-    if locks.lock_dir_unsafe {
-        return AnchorState::InvalidOrUnsafe;
-    }
-    if matches!(
-        locks.writer,
-        AnchorFileState::Unsafe(_)
-            | AnchorFileState::Present {
-                marker_kind: MarkerKind::Unexpected,
-                ..
-            }
-    ) || matches!(locks.admission, AnchorFileState::Unsafe(_))
+    let unsafe_writer = match locks.writer {
+        AnchorFileState::Unsafe(_) => true,
+        AnchorFileState::Present { marker_kind, .. } => {
+            marker_kind == MarkerKind::Unexpected
+                || marker_kind == MarkerKind::Prefix
+                    && intent != IntentState::MatchingPublishedUnmarked
+        }
+        AnchorFileState::Absent => false,
+    };
+    if locks.lock_dir_unsafe
+        || unsafe_writer
+        || matches!(locks.admission, AnchorFileState::Unsafe(_))
         || locks
             .lanes
             .iter()
@@ -1153,32 +1158,28 @@ fn evaluate_anchor_state(
         return AnchorState::InodesChangedOrMissing;
     };
 
-    let was_created = |p: &Path| just_created.is_some_and(|s| s.contains(p));
-    let writer_exact = !was_created(&locks.writer_path)
-        && matches!(
-            &locks.writer,
-            AnchorFileState::Present {
-                id,
-                marker_kind: MarkerKind::Established,
-                ..
-            } if id.device == exp_writer.device && id.inode == exp_writer.inode
-        );
-    let admission_exact = !was_created(&locks.admission_path)
-        && matches!(
-            &locks.admission,
-            AnchorFileState::Present { id, .. }
-                if id.device == exp_adm.device && id.inode == exp_adm.inode
-        );
+    let writer_exact = matches!(
+        &locks.writer,
+        AnchorFileState::Present {
+            id,
+            marker_kind: MarkerKind::Established,
+            ..
+        } if id.device == exp_writer.device && id.inode == exp_writer.inode
+    );
+    let admission_exact = matches!(
+        &locks.admission,
+        AnchorFileState::Present { id, .. }
+            if id.device == exp_adm.device && id.inode == exp_adm.inode
+    );
 
     let mut all_lanes_exact = true;
     for (idx, lane_rec) in journal.lanes.iter().enumerate() {
-        let lane_exact = !was_created(&locks.lane_paths[idx].1)
-            && matches!(
-                &locks.lanes[idx].1,
-                AnchorFileState::Present { id, .. }
-                    if i64::try_from(id.device).ok() == Some(lane_rec.gate_device)
-                        && i64::try_from(id.inode).ok() == Some(lane_rec.gate_inode)
-            );
+        let lane_exact = matches!(
+            &locks.lanes[idx].1,
+            AnchorFileState::Present { id, .. }
+                if i64::try_from(id.device).ok() == Some(lane_rec.gate_device)
+                    && i64::try_from(id.inode).ok() == Some(lane_rec.gate_inode)
+        );
         if !lane_exact {
             all_lanes_exact = false;
         }
@@ -1191,16 +1192,15 @@ fn evaluate_anchor_state(
     // Check uniform supported Linux device shift across lock dir, writer, admission, and all 3 lanes,
     // including the existing half-completed state where SQLite lane devices were already refreshed to
     // `new_dev` while `.binding` still records `old_dev` (W5C-08).
-    if just_created.is_none_or(|s| s.is_empty())
-        && let (
-            Some(dir_id),
-            AnchorFileState::Present {
-                id: w_id,
-                marker_kind: MarkerKind::Established,
-                ..
-            },
-            AnchorFileState::Present { id: a_id, .. },
-        ) = (&locks.lock_dir_id, &locks.writer, &locks.admission)
+    if let (
+        Some(dir_id),
+        AnchorFileState::Present {
+            id: w_id,
+            marker_kind: MarkerKind::Established,
+            ..
+        },
+        AnchorFileState::Present { id: a_id, .. },
+    ) = (&locks.lock_dir_id, &locks.writer, &locks.admission)
     {
         let old_dev = exp_writer.device;
         let new_dev = w_id.device;
@@ -1332,10 +1332,12 @@ fn evaluate_intent_state(
             false,
         );
     };
-    let writer_id_ok = matches!(
-        &locks.writer,
-        AnchorFileState::Present { id, .. } if id.device == exp_w.device && id.inode == exp_w.inode
-    );
+    let writer_marker = match &locks.writer {
+        AnchorFileState::Present {
+            id, marker_kind, ..
+        } if id.device == exp_w.device && id.inode == exp_w.inode => Some(*marker_kind),
+        _ => None,
+    };
     let admission_id_ok = matches!(
         &locks.admission,
         AnchorFileState::Present { id, .. } if id.device == exp_a.device && id.inode == exp_a.inode
@@ -1350,7 +1352,7 @@ fn evaluate_intent_state(
                         && i64::try_from(id.inode).ok() == Some(li.post_inode)
             )
     });
-    if !(writer_id_ok && admission_id_ok && lanes_id_ok) {
+    if writer_marker.is_none() || !admission_id_ok || !lanes_id_ok {
         return (
             IntentState::DivergentOrCorrupt,
             intent.lost_witness,
@@ -1362,15 +1364,12 @@ fn evaluate_intent_state(
 
     let binding_matches_target = matches!(
         &locks.raw_binding,
-        RawBindingObservation::Present { binding, .. } if *binding == intent.post_binding
+        RawBindingObservation::Present { binding, raw_digest }
+            if *binding == intent.post_binding
+                && (writer_marker != Some(MarkerKind::Prefix)
+                    || *raw_digest == intent.post_binding_bytes_digest)
     );
-    let writer_marked_target = matches!(
-        &locks.writer,
-        AnchorFileState::Present {
-            marker_kind: MarkerKind::Established,
-            ..
-        }
-    );
+    let writer_marked_target = writer_marker == Some(MarkerKind::Established);
 
     let pre_journal_matches = journal.generation == intent.pre_generation
         && journal.paused == intent.pre_paused
@@ -1431,6 +1430,40 @@ fn evaluate_intent_state(
     )
 }
 
+#[cfg(unix)]
+fn protocol_observation(b: &InspectionBundle, durable: Option<&RebindIntent>) -> ProtocolState {
+    let phase = match b.obs.intent {
+        IntentState::None | IntentState::DivergentOrCorrupt => ProtocolPhase::ReadyToStage,
+        IntentState::MatchingPreCommit => ProtocolPhase::IntentPreCommit,
+        IntentState::MatchingCommitted => ProtocolPhase::JournalCommitted,
+        IntentState::MatchingPublishedUnmarked => ProtocolPhase::BindingPublished,
+        IntentState::MatchingFullyPublished => ProtocolPhase::WriterMarked,
+    };
+    let observed = b
+        .locks
+        .as_ref()
+        .and_then(|locks| locks.intent_parsed.as_ref())
+        .and_then(|parsed| parsed.as_ref().ok());
+    let intent_durable = durable.is_some();
+    let journal_committed = observed.is_some_and(|intent| {
+        b.journal
+            .as_ref()
+            .is_ok_and(|journal| journal.generation == intent.post_generation)
+    });
+    let binding_published = journal_committed && b.binding_matches_target;
+    ProtocolState {
+        phase,
+        journal_paused: b.journal.as_ref().is_ok_and(|journal| journal.paused),
+        journal_committed,
+        anchors_durable: intent_durable && durable == observed && b.anchors_match_intent,
+        intent_durable,
+        binding_published,
+        writer_marked: binding_published && b.writer_marked_target,
+        verified: false,
+        lost_witness: requires_lost_witness_ack(b.obs),
+    }
+}
+
 fn check_increments_and_binding_size(journal: &JournalSnapshot) -> (bool, bool) {
     let increments_safe = journal.generation.checked_add(1).is_some()
         && journal
@@ -1466,26 +1499,13 @@ struct ApprovalPreimage<'a> {
     old_location: &'a OldLocationOutcome,
     classification: Classification,
     requires_lost_witness: bool,
-    excluded_created_anchors: Option<&'a std::collections::BTreeSet<PathBuf>>,
+    created_lock_dir: bool,
 }
 
 /// Blocker J: Complete domain-separated deterministic approval token over all mutable
 /// and immutable preimage evidence.
 fn compute_approval_token(pre: ApprovalPreimage<'_>) -> Result<String> {
-    let normalize_anchor = |path: &Path, st: &AnchorFileState| -> Value {
-        if pre
-            .excluded_created_anchors
-            .is_some_and(|set| set.contains(path))
-        {
-            json!({"state": "absent"})
-        } else {
-            anchor_state_json(st)
-        }
-    };
-    let lock_dir_json = if pre
-        .excluded_created_anchors
-        .is_some_and(|set| set.contains(&pre.locks.lock_root))
-    {
+    let lock_dir_json = if pre.created_lock_dir {
         json!({"state": "absent"})
     } else {
         match &pre.locks.lock_dir_id {
@@ -1516,13 +1536,12 @@ fn compute_approval_token(pre: ApprovalPreimage<'_>) -> Result<String> {
     };
     let lane_anchors: Vec<Value> = pre
         .locks
-        .lane_paths
+        .lanes
         .iter()
-        .zip(pre.locks.lanes.iter())
-        .map(|((lane, path), (_, st))| {
+        .map(|(lane, st)| {
             json!({
                 "lane": lane.as_str(),
-                "anchor": normalize_anchor(path, st),
+                "anchor": anchor_state_json(st),
             })
         })
         .collect();
@@ -1551,8 +1570,8 @@ fn compute_approval_token(pre: ApprovalPreimage<'_>) -> Result<String> {
         "evidence_digest": pre.journal.evidence_digest,
         "work_summary": pre.journal.work_summary,
         "previous_binding": binding_digest,
-        "writer_anchor": normalize_anchor(&pre.locks.writer_path, &pre.locks.writer),
-        "admission_anchor": normalize_anchor(&pre.locks.admission_path, &pre.locks.admission),
+        "writer_anchor": anchor_state_json(&pre.locks.writer),
+        "admission_anchor": anchor_state_json(&pre.locks.admission),
         "lane_anchors": lane_anchors,
         "old_location": old_loc_json,
         "intent_digest": pre.locks.intent_raw_digest.as_deref().unwrap_or("none"),
@@ -1565,14 +1584,14 @@ fn compute_approval_token(pre: ApprovalPreimage<'_>) -> Result<String> {
 }
 
 fn inspect_all(config_path: &Path, config: &Config, probe_busy: bool) -> Result<InspectionBundle> {
-    inspect_all_with_created(config_path, config, probe_busy, None)
+    inspect_all_with_created(config_path, config, probe_busy, false)
 }
 
 fn inspect_all_with_created(
     config_path: &Path,
     config: &Config,
     probe_busy: bool,
-    just_created: Option<&std::collections::BTreeSet<PathBuf>>,
+    created_lock_dir: bool,
 ) -> Result<InspectionBundle> {
     let config_bytes = Config::read_file_bytes(config_path)?;
     let config_revision = digest(&config_bytes);
@@ -1616,7 +1635,6 @@ fn inspect_all_with_created(
 
     let locks = inspect_locks(j, config, probe_busy)?;
     let (binding_state, binding_seq) = evaluate_binding_state(j, &locks);
-    let anchor_state = evaluate_anchor_state(j, &locks, just_created);
     let old_location = match &locks.raw_binding {
         RawBindingObservation::Present { binding, .. } => {
             verify_old_location_absent(&binding.location, &j.canonical_state_dir_str)
@@ -1637,6 +1655,7 @@ fn inspect_all_with_created(
         binding_matches_target,
         writer_marked_target,
     ) = evaluate_intent_state(&config_revision, &origins_revision, j, &locks);
+    let anchor_state = evaluate_anchor_state(j, &locks, intent_state);
     let (increments_safe, binding_size_safe) = check_increments_and_binding_size(j);
 
     let obs = RebindObservation {
@@ -1673,7 +1692,7 @@ fn inspect_all_with_created(
             old_location: &old_location,
             classification,
             requires_lost_witness: req_lw,
-            excluded_created_anchors: None,
+            created_lock_dir,
         })?)
     } else {
         None
@@ -1711,7 +1730,7 @@ fn inspect_all_with_created(
     })
 }
 
-fn format_apply_command(config_path: &Path, token: &str, requires_lost_witness: bool) -> String {
+fn selected_command(config_path: &Path) -> String {
     let is_default = dirs::home_dir()
         .map(|h| h.join(".config/agmi/config.toml"))
         .and_then(|p| std::path::absolute(p).ok())
@@ -1720,13 +1739,8 @@ fn format_apply_command(config_path: &Path, token: &str, requires_lost_witness: 
                 .ok()
                 .is_some_and(|p| p == default_path)
         });
-    let ack_flag = if requires_lost_witness {
-        " --acknowledge-lost-witness"
-    } else {
-        ""
-    };
     if is_default {
-        format!("agmi recover rebind --apply {token}{ack_flag}")
+        "agmi".to_owned()
     } else {
         let raw = config_path.display().to_string();
         let cfg_arg = if raw
@@ -1737,7 +1751,7 @@ fn format_apply_command(config_path: &Path, token: &str, requires_lost_witness: 
         } else {
             format!("'{}'", raw.replace('\'', "'\\''"))
         };
-        format!("agmi --config {cfg_arg} recover rebind --apply {token}{ack_flag}")
+        format!("agmi --config {cfg_arg}")
     }
 }
 
@@ -1748,10 +1762,16 @@ fn render_preview_json(config_path: &Path, bundle: &InspectionBundle) -> Value {
         _ => None,
     };
     let eligible = bundle.preview_token.is_some();
+    let cmd = selected_command(config_path);
+    let ack = if req_lw {
+        " --acknowledge-lost-witness"
+    } else {
+        ""
+    };
     let apply_command = bundle
         .preview_token
         .as_deref()
-        .map(|tok| format_apply_command(config_path, tok, req_lw));
+        .map(|tok| format!("{cmd} recover rebind --apply {tok}{ack}"));
     let controller_stop_basis = if bundle.managed.managed_installation {
         "managed_verified"
     } else {
@@ -1792,7 +1812,7 @@ fn render_preview_json(config_path: &Path, bundle: &InspectionBundle) -> Value {
     let mut assumptions = vec![
         "All former controllers, timers, and supervisors for this account are externally stopped and fenced.",
         "The target journal (including any WAL/SHM state) is the latest consistent copy for this account.",
-        "After rebind completes, the account remains paused until you inspect health/status and explicitly run `agmi resume`.",
+        "After rebind the account remains paused. Inspect this account's health and status before authorizing resume.",
     ];
     if req_lw {
         assumptions.push(
@@ -1801,23 +1821,21 @@ fn render_preview_json(config_path: &Path, bundle: &InspectionBundle) -> Value {
     }
     let next_hint = match bundle.classification {
         Classification::AlreadyBound => {
-            "Authority is already valid and matches this journal; no rebind is needed."
+            "Authority is already valid and matches this journal; no rebind is needed.".to_owned()
         }
         Classification::UseExistingAdopt => {
-            "Legacy unanchored authority detected; run `agmi recover adopt` while stopped instead of rebind."
+            format!("Legacy unanchored authority. Only after externally stopping and fencing all controllers and verifying the latest journal, authorize `{cmd} recover adopt` instead.")
         }
         Classification::UseExistingDeviceRefresh => {
-            "Uniform Linux block-device shift detected; normal startup refreshes device numbers automatically without rebind."
+            "Uniform Linux block-device shift detected; normal startup refreshes device numbers automatically without rebind.".to_owned()
         }
         Classification::Refuse(_) => {
-            "Rebind refused; resolve the reported condition and re-run `agmi recover rebind` preview."
+            format!("Rebind refused; resolve the reported condition and re-run `{cmd} recover rebind` preview.")
         }
-        _ if req_lw => {
-            "Pass `--apply <preview_token> --acknowledge-lost-witness` while all controllers are stopped to establish replacement authority."
-        }
-        _ => {
-            "Pass `--apply <preview_token>` while all controllers are stopped to apply this rebind."
-        }
+        _ => match &apply_command {
+            Some(apply) => format!("Externally stop and fence all controllers, timers and supervisors. Verify this is the latest consistent journal including WAL. Only then authorize `{apply}` (local write)."),
+            None => format!("Keep controllers externally stopped and verify the latest journal. Obtain a fresh `{cmd} recover rebind` preview before authorizing a write."),
+        },
     };
     json!({
         "dry_run": true,
@@ -1855,11 +1873,8 @@ fn render_preview_json(config_path: &Path, bundle: &InspectionBundle) -> Value {
 }
 
 #[cfg(unix)]
-fn ensure_private_lock_dir(
-    lock_root: &Path,
-    created: &mut std::collections::BTreeSet<PathBuf>,
-) -> Result<File> {
-    match fs::symlink_metadata(lock_root) {
+fn ensure_private_lock_dir(lock_root: &Path) -> Result<(File, bool)> {
+    let created = match fs::symlink_metadata(lock_root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
@@ -1868,11 +1883,11 @@ fn ensure_private_lock_dir(
             builder
                 .create(lock_root)
                 .context("cannot create private account lock directory")?;
-            created.insert(lock_root.to_path_buf());
+            true
         }
-        Ok(_) => {}
+        Ok(_) => false,
         Err(e) => return Err(e.into()),
-    }
+    };
     validate_private_dir(lock_root)?;
     let dir = crate::os::files::open_dir_nofollow(lock_root)
         .context("cannot open private account lock directory")?;
@@ -1890,20 +1905,16 @@ fn ensure_private_lock_dir(
             .sync_all()
             .context("cannot fsync parent of private account lock directory")?;
     }
-    Ok(dir)
+    Ok((dir, created))
 }
 
-/// W5C-01: Open an existing anchor and acquire its exclusive lock (never replacing an existing
-/// inode), OR stage a missing anchor under `<final>.rebind-new`, acquire its exclusive lock,
-/// reject any inode collision with `avoid_ino`, fsync, and atomically publish via
-/// `rename_noreplace_in_dir` + parent dir fsync BEFORE SQLite commit.
 #[cfg(unix)]
-fn create_anchor_staged(
+fn create_anchor_staged<'a>(
     dir_fd: &File,
-    path: &Path,
+    path: &'a Path,
     avoid_ino: Option<u64>,
     label: &'static str,
-    created: &mut std::collections::BTreeSet<PathBuf>,
+    staged: &mut Vec<(PathBuf, &'a Path)>,
 ) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
 
@@ -1921,8 +1932,6 @@ fn create_anchor_staged(
         Err(err) => return Err(err),
     }
 
-    // 2. Missing permanent anchor: stage at `<final>.rebind-new`, reject `avoid_ino` reuse,
-    //    and publish atomically with RENAME_NOREPLACE before SQLite commit.
     let final_name = path.file_name().context("anchor file name missing")?;
     let mut temp_os = final_name.to_os_string();
     temp_os.push(".rebind-new");
@@ -2002,28 +2011,8 @@ fn create_anchor_staged(
         }
 
         file.sync_all()?;
-        match crate::os::files::rename_noreplace_in_dir(dir_fd, &temp_os, final_name) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = crate::os::files::unlink_in_dir(dir_fd, &temp_os, false);
-                drop(held_collisions);
-                return Err(RebindError::new(
-                    "rebind_controller_active",
-                    "An anchor file appeared concurrently during staged publication; stop all controllers and rerun `agmi recover rebind`.",
-                    json!({"anchor": label}),
-                )
-                .into());
-            }
-            Err(e) => {
-                let _ = crate::os::files::unlink_in_dir(dir_fd, &temp_os, false);
-                drop(held_collisions);
-                return Err(e).context("cannot atomically publish staged account anchor file");
-            }
-        }
-        dir_fd.sync_all()?;
-        lane_control::check_opened_path(path, &file)?;
-        created.insert(path.to_path_buf());
-        drop(held_collisions);
+        lane_control::check_opened_path(&temp_path, &file)?;
+        staged.push((temp_path, path));
         return Ok(file);
     }
 }
@@ -2365,18 +2354,20 @@ fn recover_rebind_inner(
 
         // Phase 0: Pre-lock inspection & token check BEFORE creating any filesystem entry (Blocker J).
         let pre = inspect_all(config_path, &config, true)?;
-        let pre_approval_matches = pre.preview_token.as_deref() == Some(provided_token)
-            || matches!(pre.classification, Classification::InterruptedRebind)
-                && pre
-                    .locks
-                    .as_ref()
-                    .and_then(|l| l.intent_parsed.as_ref())
-                    .and_then(|r| r.as_ref().ok())
-                    .is_some_and(|intent| intent.original_approval_token == provided_token);
+        let approval_matches = |bundle: &InspectionBundle| {
+            bundle.preview_token.as_deref() == Some(provided_token)
+                || matches!(bundle.classification, Classification::InterruptedRebind)
+                    && bundle
+                        .locks
+                        .as_ref()
+                        .and_then(|l| l.intent_parsed.as_ref())
+                        .and_then(|r| r.as_ref().ok())
+                        .is_some_and(|intent| intent.original_approval_token == provided_token)
+        };
 
         let initial_step = decide_step(
             pre.obs,
-            pre_approval_matches,
+            approval_matches(&pre),
             acknowledge_lost_witness,
             pre.anchors_match_intent,
             pre.binding_matches_target,
@@ -2444,23 +2435,21 @@ fn recover_rebind_inner(
             _ => (None, None),
         };
 
-        // Ensure lock dir & open/stage anchors with collision-avoiding publication before commit,
-        // locking in strict canonical order: admission -> writer -> answer -> judge -> mine.
-        let mut created_anchors = std::collections::BTreeSet::new();
-        let lock_dir_fd = ensure_private_lock_dir(&pre_locks.lock_root, &mut created_anchors)?;
+        let mut staged = Vec::new();
+        let (lock_dir_fd, created_lock_dir) = ensure_private_lock_dir(&pre_locks.lock_root)?;
         let admission_file = create_anchor_staged(
             &lock_dir_fd,
             &pre_locks.admission_path,
             avoid_admission_ino,
             "admission",
-            &mut created_anchors,
+            &mut staged,
         )?;
         let mut writer_file = create_anchor_staged(
             &lock_dir_fd,
             &pre_locks.writer_path,
             avoid_writer_ino,
             "writer",
-            &mut created_anchors,
+            &mut staged,
         )?;
         let mut lane_files: Vec<(LaneId, PathBuf, File)> = Vec::with_capacity(LaneId::COUNT);
         for (idx, (lane, path)) in pre_locks.lane_paths.iter().enumerate() {
@@ -2473,55 +2462,13 @@ fn recover_rebind_inner(
                 path,
                 avoid_lane_ino,
                 lane.as_str(),
-                &mut created_anchors,
+                &mut staged,
             )?;
             lane_files.push((*lane, path.clone(), f));
         }
 
-        #[cfg(test)]
-        if crash_point == Some(RebindCrashPoint::AfterAnchorCreate) {
-            bail!("injected_crash_after_anchor_create");
-        }
-
-        // Re-inspect under ALL locks (without busy-probing our own held locks!).
-        // `created_anchors` normalizes the approval token preimage; pre-commit crash safety
-        // rests on `create_anchor_staged` never placing a recorded inode at a permanent name (W5C-01).
-        let locked = inspect_all_with_created(config_path, &config, false, Some(&created_anchors))?;
-        let locked_journal = locked.journal.as_ref().map_err(|e| {
-            RebindError::from_refuse(
-                RefuseReason::JournalInvalidOrUnsupported,
-                json!({"detail": e}),
-            )
-        })?;
-        let locked_locks = locked.locks.as_ref().context("locked snapshot missing")?;
-
-        // Re-verify approval token under locks, allowing ONLY our tracked anchor creations.
-        // Note (W5C-07): on fresh runs the full journal preimage is re-authenticated inside
-        // BEGIN IMMEDIATE before commit; on interrupted resumes, intent matching authenticates
-        // control, lane_control, live anchors, and postimage binding state.
-        let locked_token_matches =
-            if matches!(locked.classification, Classification::InterruptedRebind) {
-                locked.preview_token.as_deref() == Some(provided_token)
-                    || locked_locks
-                        .intent_parsed
-                        .as_ref()
-                        .and_then(|r| r.as_ref().ok())
-                        .is_some_and(|intent| intent.original_approval_token == provided_token)
-            } else {
-                let recomputed = compute_approval_token(ApprovalPreimage {
-                    config_revision: &locked.config_revision,
-                    origins_revision: &locked.origins_revision,
-                    journal: locked_journal,
-                    locks: locked_locks,
-                    old_location: &locked.old_location,
-                    classification: locked.classification,
-                    requires_lost_witness: requires_lost_witness_ack(locked.obs),
-                    excluded_created_anchors: Some(&created_anchors),
-                })?;
-                recomputed == provided_token
-            };
-
-        let mut current = locked;
+        let mut current = inspect_all_with_created(config_path, &config, false, created_lock_dir)?;
+        let locked_token_matches = approval_matches(&current);
         let mut active_intent: Option<RebindIntent> = current
             .locks
             .as_ref()
@@ -2529,8 +2476,11 @@ fn recover_rebind_inner(
             .and_then(|r| r.as_ref().ok())
             .cloned();
 
-        // Bounded deterministic 5-step execution loop driven exclusively by `decide_step`
-        // and cross-checked against Kernel 8's formally verified `protocol_step` invariants.
+        if active_intent.is_some() && locked_token_matches && current.anchors_match_intent {
+            let locks = current.locks.as_ref().context("locked snapshot missing")?;
+            lane_control::opened_file(&locks.intent_path, true, false)?.sync_all()?;
+            sync_anchor_set(&lock_dir_fd, &admission_file, &writer_file, &lane_files)?;
+        }
         let mut steps_taken = 0_u8;
         let mut verify_result: Option<bool> = None;
         let mut committed_in_run = false;
@@ -2561,64 +2511,6 @@ fn recover_rebind_inner(
             .into()
         };
 
-        // Refinement invariant (W5C-01): pre-commit phases (`ReadyToStage`, `IntentPreCommit`)
-        // never place a previously recorded inode identity at an authoritative anchor name,
-        // so both N-1 and current ordinary unpaused writers remain fenced across all crashes.
-        let project_protocol_state = |b: &InspectionBundle, verified: bool| -> ProtocolState {
-            let paused = b.journal.as_ref().is_ok_and(|j| j.paused);
-            let lw = requires_lost_witness_ack(b.obs);
-            let phase = if verified {
-                ProtocolPhase::Complete
-            } else {
-                match b.obs.intent {
-                    IntentState::None => ProtocolPhase::ReadyToStage,
-                    IntentState::MatchingPreCommit => ProtocolPhase::IntentPreCommit,
-                    IntentState::MatchingCommitted => ProtocolPhase::JournalCommitted,
-                    IntentState::MatchingPublishedUnmarked => ProtocolPhase::BindingPublished,
-                    IntentState::MatchingFullyPublished => ProtocolPhase::WriterMarked,
-                    IntentState::DivergentOrCorrupt => ProtocolPhase::ReadyToStage,
-                }
-            };
-            ProtocolState {
-                phase,
-                journal_paused: paused,
-                journal_committed: matches!(
-                    phase,
-                    ProtocolPhase::JournalCommitted
-                        | ProtocolPhase::BindingPublished
-                        | ProtocolPhase::WriterMarked
-                        | ProtocolPhase::Complete
-                ),
-                anchors_durable: matches!(
-                    phase,
-                    ProtocolPhase::IntentPreCommit
-                        | ProtocolPhase::JournalCommitted
-                        | ProtocolPhase::BindingPublished
-                        | ProtocolPhase::WriterMarked
-                        | ProtocolPhase::Complete
-                ),
-                intent_durable: matches!(
-                    phase,
-                    ProtocolPhase::IntentPreCommit
-                        | ProtocolPhase::JournalCommitted
-                        | ProtocolPhase::BindingPublished
-                        | ProtocolPhase::WriterMarked
-                ),
-                binding_published: matches!(
-                    phase,
-                    ProtocolPhase::BindingPublished
-                        | ProtocolPhase::WriterMarked
-                        | ProtocolPhase::Complete
-                ),
-                writer_marked: matches!(
-                    phase,
-                    ProtocolPhase::WriterMarked | ProtocolPhase::Complete
-                ),
-                verified,
-                lost_witness: lw,
-            }
-        };
-
         loop {
             if steps_taken > 6 {
                 let err = anyhow::anyhow!("rebind step bound exceeded");
@@ -2639,33 +2531,50 @@ fn recover_rebind_inner(
                 current.writer_marked_target,
                 verify_result,
             );
-            if matches!(
-                step,
-                RebindStep::SyncAnchorsAndStageIntent
-                    | RebindStep::CommitJournal
-                    | RebindStep::PublishBinding
-                    | RebindStep::MarkWriter
-                    | RebindStep::VerifyAndClearIntent
-            ) {
-                let proto = project_protocol_state(&current, false);
-                if !supported_state(proto) || ordinary_unpaused_writer_can_dispatch(proto) {
-                    let err = anyhow::anyhow!("rebind protocol fencing invariant violated");
-                    return Err(if mutated_authority_in_run {
-                        wrap_post_mutation(err, "protocol_invariant", committed_in_run)
-                    } else {
-                        err
-                    });
+            let expected_phase = match step {
+                RebindStep::SyncAnchorsAndStageIntent => Some(ProtocolPhase::IntentPreCommit),
+                RebindStep::CommitJournal => Some(ProtocolPhase::JournalCommitted),
+                RebindStep::PublishBinding => Some(ProtocolPhase::BindingPublished),
+                RebindStep::MarkWriter => Some(ProtocolPhase::WriterMarked),
+                RebindStep::Complete | RebindStep::OutcomeUncertain => {
+                    Some(ProtocolPhase::Complete)
                 }
-                if let ProtocolOutcome::Advanced(next_proto) = protocol_step(
+                RebindStep::VerifyAndClearIntent
+                | RebindStep::Refuse(_)
+                | RebindStep::NoOpAlreadyBound
+                | RebindStep::DelegatedToAdopt
+                | RebindStep::DelegatedToDeviceRefresh => None,
+            };
+            if let Some(expected) = expected_phase {
+                let proto = protocol_observation(&current, active_intent.as_ref());
+                let outcome = protocol_step(
                     proto,
                     locked_token_matches,
                     acknowledge_lost_witness,
-                    verify_result.unwrap_or(true),
-                ) && progress_rank(next_proto.phase) >= progress_rank(proto.phase)
-                {
-                    let err = anyhow::anyhow!("rebind protocol rank must strictly decrease");
+                    verify_result == Some(true),
+                );
+                let error = match outcome {
+                    ProtocolOutcome::Advanced(next)
+                        if supported_state(proto)
+                            && supported_state(next)
+                            && !ordinary_unpaused_writer_can_dispatch(proto)
+                            && next.phase == expected
+                            && progress_rank(next.phase) < progress_rank(proto.phase) => None,
+                    ProtocolOutcome::Advanced(_) => {
+                        Some(anyhow::anyhow!("rebind protocol transition mismatch"))
+                    }
+                    ProtocolOutcome::Refused(reason) => {
+                        Some(RebindError::from_refuse(reason, json!({"stage":"protocol"})).into())
+                    }
+                    ProtocolOutcome::OutcomeUncertain => Some(RebindError::new(
+                        "rebind_outcome_uncertain",
+                        "Post-rebind verification failed; preserve all files and inspect `agmi recover rebind` and `agmi health`.",
+                        json!({"stage":"verify_and_clear_intent","committed_in_run":committed_in_run}),
+                    ).into()),
+                };
+                if let Some(err) = error {
                     return Err(if mutated_authority_in_run {
-                        wrap_post_mutation(err, "protocol_rank", committed_in_run)
+                        wrap_post_mutation(err, "protocol_invariant", committed_in_run)
                     } else {
                         err
                     });
@@ -2738,9 +2647,6 @@ fn recover_rebind_inner(
                     let l = current.locks.as_ref().context("locks unavailable")?;
                     let lock_dir_id = l.lock_dir_id.as_ref().context("lock dir id missing")?;
 
-                    // Step 1: Fsync all 5 anchor files + lock directory BEFORE writing intent/SQLite.
-                    sync_anchor_set(&lock_dir_fd, &admission_file, &writer_file, &lane_files)?;
-
                     let w_meta = writer_file.metadata()?;
                     let a_meta = admission_file.metadata()?;
                     let post_binding = Binding {
@@ -2808,7 +2714,35 @@ fn recover_rebind_inner(
                         post_binding,
                         post_binding_bytes_digest: digest(&post_binding_bytes),
                     };
-                    write_intent_atomic(&lock_dir_fd, &l.intent_path, &intent)?;
+                    let publish = || -> Result<()> {
+                        for (temp, path) in &staged {
+                            crate::os::files::rename_noreplace_in_dir(
+                                &lock_dir_fd,
+                                temp.file_name().context("staged anchor name missing")?,
+                                path.file_name().context("anchor name missing")?,
+                            )?;
+                        }
+                        lane_control::check_opened_path(&l.admission_path, &admission_file)?;
+                        lane_control::check_opened_path(&l.writer_path, &writer_file)?;
+                        for (_, path, file) in &lane_files {
+                            lane_control::check_opened_path(path, file)?;
+                        }
+                        sync_anchor_set(&lock_dir_fd, &admission_file, &writer_file, &lane_files)
+                    };
+                    let publication_error = |error: anyhow::Error| {
+                        error.context(RebindError::new(
+                            "rebind_outcome_uncertain",
+                            "Anchor publication or intent staging failed. Preserve all files and obtain a fresh `agmi recover rebind` preview before retrying.",
+                            json!({"stage":"stage_intent","committed_in_run":false}),
+                        ))
+                    };
+                    publish().map_err(publication_error)?;
+                    #[cfg(test)]
+                    if crash_point == Some(RebindCrashPoint::AfterAnchorCreate) {
+                        bail!("injected_crash_after_anchor_create");
+                    }
+                    write_intent_atomic(&lock_dir_fd, &l.intent_path, &intent)
+                        .map_err(publication_error)?;
                     active_intent = Some(intent);
 
                     #[cfg(test)]
@@ -3020,9 +2954,12 @@ fn recover_rebind_inner(
                     }
                     let mark_res: Result<()> = (|| {
                         lane_control::check_opened_path(&l.writer_path, &writer_file)?;
-                        writer_file.set_len(0)?;
-                        writer_file.rewind()?;
-                        writer_file.write_all(WRITER_MARKER)?;
+                        let marker = writer_marker(&writer_file)?;
+                        let remaining = WRITER_MARKER
+                            .strip_prefix(marker.as_slice())
+                            .context("unrecognized writer marker")?;
+                        writer_file.write_all(remaining)?;
+                        ensure!(writer_marker(&writer_file)? == WRITER_MARKER);
                         writer_file.sync_all()?;
                         lock_dir_fd.sync_all()?;
                         Ok(())
@@ -3030,7 +2967,7 @@ fn recover_rebind_inner(
                     if mark_res.is_err() {
                         return Err(RebindError::new(
                             "rebind_outcome_uncertain",
-                            "Journal and binding updated, but permanent writer marker write failed; rerun `agmi recover rebind` to complete.",
+                            "Journal and binding updated, but permanent writer marker publication could not be verified. Preserve all files and inspect `agmi recover rebind` before retrying.",
                             json!({"stage": "mark_writer"}),
                         )
                         .into());
@@ -3191,7 +3128,7 @@ fn recover_rebind_inner(
                             "work_summary": j.work_summary,
                         },
                         "read_only_preview": false,
-                        "account_locks_created": !created_anchors.is_empty(),
+                        "account_locks_created": created_lock_dir || !staged.is_empty(),
                         "sqlite_data_mutated": committed_in_run,
                         "postconditions": {
                             "account_paused": true,
@@ -3201,7 +3138,7 @@ fn recover_rebind_inner(
                             "lane_observations_preserved": true,
                             "binding_format": "anchored_v1"
                         },
-                        "next_hint": "Authority rebound cleanly with account paused. Inspect `agmi health --summary` and `agmi status`, then start your controller and run `agmi resume` when ready.",
+                        "next_hint": format!("Account paused. Keep former controllers externally fenced and verify this is the latest journal. Inspect `{cmd} health --summary` and `{cmd} status` before authorizing startup and `{cmd} resume` (local write).", cmd = selected_command(config_path)),
                     }));
                 }
             }
@@ -3268,6 +3205,34 @@ mod tests {
                 let _ = fs::remove_file(p);
             }
         }
+    }
+
+    #[test]
+    fn later_busy_gate_leaves_missing_anchor_unpublished_and_token_reusable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, cfg) = test_config(tmp.path(), tmp.path().join("state"), "staging");
+        let (id, _) = init_paused_journal(&cfg);
+        let answer = lock_path(&cfg, &format!("lane-{id}-answer")).unwrap();
+        let mine = lock_path(&cfg, &format!("lane-{id}-mine")).unwrap();
+        fs::remove_file(&answer).unwrap();
+        let preview = recover_rebind_with_guard(&path, None, false, None).unwrap();
+        let token = preview["preview_token"].as_str().unwrap();
+        {
+            let held = lane_control::opened_file(&mine, true, false).unwrap();
+            held.try_lock().unwrap();
+            let dir = crate::os::files::open_dir_nofollow(answer.parent().unwrap()).unwrap();
+            let mut staged = Vec::new();
+            let _answer = create_anchor_staged(&dir, &answer, None, "answer", &mut staged).unwrap();
+            let error = create_anchor_staged(&dir, &mine, None, "mine", &mut staged).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RebindError>().unwrap().code,
+                "rebind_controller_active"
+            );
+            assert!(!answer.exists());
+        }
+        let result = recover_rebind_with_guard(&path, Some(token), false, None).unwrap();
+        assert_eq!(result["rebound"], true);
+        cleanup_account_locks(&cfg, &id);
     }
 
     #[test]
@@ -3352,6 +3317,69 @@ mod tests {
         assert!(!lock_path(&cfg, "rebind-intent").unwrap().exists());
 
         cleanup_account_locks(&cfg, &db_id);
+    }
+
+    #[test]
+    fn writer_prefix_requires_a_committed_intent_and_exact_published_binding() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, cfg) = test_config(tmp.path(), tmp.path().join("state"), "marker");
+        let (id, _) = init_paused_journal(&cfg);
+        cleanup_account_locks(&cfg, &id);
+        let preview = recover_rebind_with_guard(&path, None, false, None).unwrap();
+        let token = preview["preview_token"].as_str().unwrap();
+        let writer = lock_path(&cfg, "writer").unwrap();
+        let prefix = &WRITER_MARKER[..WRITER_MARKER.len() - 1];
+        for point in [
+            RebindCrashPoint::StageIntent,
+            RebindCrashPoint::CommitJournal,
+            RebindCrashPoint::PublishBinding,
+        ] {
+            let err =
+                recover_rebind_for_crash_test(&path, Some(token), true, Some(point)).unwrap_err();
+            assert!(err.to_string().contains("injected_crash_"), "{err:#}");
+            if point != RebindCrashPoint::PublishBinding {
+                fs::write(&writer, prefix).unwrap();
+                let refused = recover_rebind_with_guard(&path, None, false, None).unwrap();
+                assert_eq!(refused["refuse_reason"], "unsafe_or_corrupt_authority");
+                fs::write(&writer, []).unwrap();
+            }
+        }
+
+        let inode = fs::metadata(&writer).unwrap().ino();
+        let intent = lock_path(&cfg, "rebind-intent").unwrap();
+        let corrupt = b"agmi-wrong";
+        fs::write(&writer, corrupt).unwrap();
+        let err = recover_rebind_with_guard(&path, Some(token), true, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RebindError>().unwrap().code,
+            "rebind_unsafe_authority"
+        );
+        assert_eq!(fs::read(&writer).unwrap(), corrupt);
+        assert!(intent.exists());
+
+        fs::write(&writer, prefix).unwrap();
+        assert!(AccountLock::acquire(&cfg).is_err());
+        let binding = lock_path(&cfg, "binding").unwrap();
+        let mut bytes = fs::read(&binding).unwrap();
+        bytes.push(b' ');
+        fs::write(&binding, &bytes).unwrap();
+        let refused = recover_rebind_with_guard(&path, None, false, None).unwrap();
+        assert_eq!(refused["refuse_reason"], "unsafe_or_corrupt_authority");
+        bytes.pop();
+        fs::write(&binding, bytes).unwrap();
+        let resumed = recover_rebind_with_guard(&path, Some(token), true, None).unwrap();
+        assert_eq!(resumed["rebound"], true);
+        assert_eq!(resumed["sqlite_data_mutated"], false);
+        assert_eq!(fs::metadata(&writer).unwrap().ino(), inode);
+        assert_eq!(fs::read(&writer).unwrap(), WRITER_MARKER);
+        assert!(!intent.exists());
+
+        fs::write(&writer, prefix).unwrap();
+        let refused = recover_rebind_with_guard(&path, None, false, None).unwrap();
+        assert_eq!(refused["refuse_reason"], "unsafe_or_corrupt_authority");
+        cleanup_account_locks(&cfg, &id);
     }
 
     #[test]

@@ -1591,7 +1591,9 @@ impl EffectiveAnswerLoop {
                 if let Some((spool_id, profile_digest)) = model
                     .spool
                     .as_ref()
-                    .and_then(|s| crate::spool::read_spool_identity_if_present(&s.dir))
+                    .map(|s| crate::spool::read_spool_identity_if_present(&s.dir))
+                    .transpose()?
+                    .flatten()
                 {
                     digest.update(b"agmi.spool.identity");
                     digest.update((spool_id.len() as u64).to_le_bytes());
@@ -3070,7 +3072,9 @@ impl Config {
                     if let Some((spool_id, profile_digest)) = model
                         .spool
                         .as_ref()
-                        .and_then(|s| crate::spool::read_spool_identity_if_present(&s.dir))
+                        .map(|s| crate::spool::read_spool_identity_if_present(&s.dir))
+                        .transpose()?
+                        .flatten()
                     {
                         digest.update(b"agmi.spool.identity");
                         digest.update((spool_id.len() as u64).to_le_bytes());

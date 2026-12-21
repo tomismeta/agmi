@@ -1,8 +1,9 @@
 # agmi Architecture
 
-One Rust binary coordinates native agent harnesses (**omp**, **Hermes**, **OpenClaw**) for
-**Answer**, **Judge**, and model-free **Mine** participation on MinePOA with durable SQLite state
-and first-class uncertainty handling.
+One Rust binary coordinates native harnesses (**omp**, **Hermes**, **OpenClaw**)
+and a built-in POSIX **spool** for asynchronous workers. It runs **Answer**,
+**Judge** and model-free **Mine** on MinePOA with durable SQLite state and
+explicit uncertainty handling.
 
 ## Core invariants
 
@@ -19,6 +20,22 @@ and first-class uncertainty handling.
 - **Single transport & authenticate-before-parse updates:** one `rustls`-only HTTP/1.1 builder
   (`src/net.rs`) serves all outbound profiles, and `src/update.rs` verifies Ed25519 signatures
   before parsing release manifests.
+
+## Durable Participation Controller
+
+1. **Schedule reads.** Read demand and pacing select discovery, preflight and
+   reconciliation work. Compatible challenge reads share a dispatch, not lane
+   eligibility or retry floors. Quiet lanes may enter scheduled idle; new evidence
+   can wake them early without bypassing mandatory waits.
+2. **Admit traffic.** Aggregate, origin and endpoint-class circuit breakers gate
+   reads and probes. Additive increase and multiplicative decrease (AIMD) adjust
+   background concurrency while preserving foreground capacity. [Operator telemetry](docs/OPERATIONS.md#operator-telemetry)
+   distinguishes logical demand, wire attempts and usable observations.
+3. **Commit and hand off.** `store_control` checks authority and control decisions;
+   the store applies them under local locks. After durable admission, native
+   harnesses receive work directly; `spool_arbiter` governs claim versus withdrawal,
+   collection, replay and cleanup for asynchronous workers. Reconcile evidence
+   before treating uncertain effects as settled.
 
 ## Durable effect & uncertainty lifecycle
 
@@ -66,9 +83,9 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 
 ## Module ownership map
 
-- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): eleven pure policy kernels — `outcome`,
+- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): thirteen pure policy kernels — `outcome`,
   `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, `update_policy`, `origin_routing`,
-  `rebind`, `pacing`, `read_demand`, and `circuit_breaker`.
+  `rebind`, `pacing`, `read_demand`, `circuit_breaker`, `spool_arbiter`, and `store_control`.
 - **`src/os/`**: sole audited `unsafe` boundary (`account`, `files`, `process`, `sqlite`, `terminal`)
   owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
   process-group teardown, and terminal secrecy.
@@ -117,7 +134,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
   unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.6.0 <-> v0.7.0`
   with omitted optional `v0.7.0` overrides (`harness = "spool"` establishes a `v0.6.0` upgrade floor).
-- **Formal scope vs. runtime TCB:** formal proofs cover only the eleven pure kernels under stated bounds;
+- **Formal scope vs. runtime TCB:** formal proofs cover only the pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, and external harnesses
   are verified by direct tests, transport fixtures, rollback drills, and Linux qualification.
   Operational signing-key custody is a maintainer responsibility outside software verification.

@@ -323,7 +323,63 @@ pub(crate) fn rename_noreplace_across_dirs(
     if unsafe { libc::linkat(ffd, cfrom.as_ptr(), tfd, cto.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let _ = unsafe { libc::unlinkat(ffd, cfrom.as_ptr(), 0) };
+    finish_link_rename_fallback(from_dir, &cfrom, File::sync_all)
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct LinkedRenameError {
+    source_unlink: Option<io::Error>,
+    source_sync: Option<io::Error>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for LinkedRenameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("target linked")?;
+        if let Some(err) = &self.source_unlink {
+            write!(
+                f,
+                "; source_unlink failed, temporary name may remain: {err}"
+            )?;
+        }
+        if let Some(err) = &self.source_sync {
+            write!(f, "; source directory sync failed: {err}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for LinkedRenameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source_unlink
+            .as_ref()
+            .or(self.source_sync.as_ref())
+            .map(|err| err as &dyn std::error::Error)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn rename_target_linked(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<LinkedRenameError>())
+}
+
+#[cfg(unix)]
+fn finish_link_rename_fallback(
+    from_dir: &File,
+    from: &std::ffi::CStr,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    let source_unlink = (unsafe { libc::unlinkat(from_dir.as_raw_fd(), from.as_ptr(), 0) } != 0)
+        .then(io::Error::last_os_error);
+    let source_sync = sync(from_dir).err();
+    if source_unlink.is_some() || source_sync.is_some() {
+        return Err(io::Error::other(LinkedRenameError {
+            source_unlink,
+            source_sync,
+        }));
+    }
     Ok(())
 }
 
@@ -410,6 +466,45 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn link_rename_fallback_reports_unlink_failure_and_syncs_source() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = open_dir_nofollow(root.path()).unwrap();
+        mkdirat_mode(&dir, OsStr::new("stale"), 0o700).unwrap();
+        let mut synced = false;
+        let err = finish_link_rename_fallback(&dir, c"stale", |source| {
+            assert_eq!(source.as_raw_fd(), dir.as_raw_fd());
+            source.sync_all()?;
+            synced = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(synced);
+        assert!(rename_target_linked(&err));
+        assert!(err.to_string().contains("source_unlink"));
+        assert!(root.path().join("stale").is_dir());
+        let collision = io::Error::from_raw_os_error(libc::EEXIST);
+        assert!(!rename_target_linked(&collision));
+    }
+
+    #[test]
+    fn link_rename_fallback_preserves_target_on_source_sync_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = open_dir_nofollow(root.path()).unwrap();
+        let temp = root.path().join("temp");
+        let target = root.path().join("published");
+        std::fs::write(&temp, b"contents").unwrap();
+        std::fs::hard_link(&temp, &target).unwrap();
+        let err = finish_link_rename_fallback(&dir, c"temp", |_| {
+            assert!(!temp.exists());
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert!(rename_target_linked(&err));
+        assert!(err.to_string().contains("source directory sync"));
+        assert_eq!(std::fs::read(target).unwrap(), b"contents");
+    }
 
     #[test]
     fn directory_relative_primitives_and_noreplace_work() {

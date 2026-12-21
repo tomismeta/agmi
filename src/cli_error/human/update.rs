@@ -1,4 +1,7 @@
-use super::common::{render_intervention, render_release_notice, short_chars, update_reason_note};
+use super::common::{
+    fmt_opt_bool, fmt_opt_u64, render_intervention, render_release_notice, short_chars,
+    update_reason_note,
+};
 use super::render_actions;
 use crate::cli_error::ui::{self, Ui};
 use crate::cli_error::views::{
@@ -16,7 +19,7 @@ pub(super) fn render_update(out: &mut String, data: &Value, ui: &Ui) {
             out,
             "No activation or repair performed. Installability and readiness: not assessed."
         );
-        render_actions(out, &Value::Array(view.next_actions), ui);
+        render_actions(out, &data["next_actions"], ui);
         return;
     }
     let reason = view
@@ -58,6 +61,58 @@ pub(super) fn render_update(out: &mut String, data: &Value, ui: &Ui) {
     if let Some(reason) = view.repair.reason.as_deref() {
         let _ = writeln!(out, "Repair reason: {reason}");
     }
+    let repair = &view.repair;
+    if repair.receipt_status.is_some()
+        || repair.eligible_count.is_some()
+        || repair.applied_count.is_some()
+    {
+        let _ = writeln!(
+            out,
+            "Repair receipt: {} · execution={} · eligible={} ineligible={} applied={} skipped={}",
+            repair.receipt_status.as_deref().unwrap_or("unknown"),
+            repair.execution.as_deref().unwrap_or("unknown"),
+            fmt_opt_u64(repair.eligible_count),
+            fmt_opt_u64(repair.ineligible_count),
+            fmt_opt_u64(repair.applied_count),
+            fmt_opt_u64(repair.skipped_count)
+        );
+    }
+    if repair.details_truncated == Some(true) {
+        out.push_str("Repair details truncated");
+        if let Some(missing) = &repair.omitted {
+            let _ = write!(
+                out,
+                " · omitted: eligible={} ineligible={} applied={} skipped={}",
+                fmt_opt_u64(missing.eligible),
+                fmt_opt_u64(missing.ineligible),
+                fmt_opt_u64(missing.applied),
+                fmt_opt_u64(missing.skipped)
+            );
+        }
+        out.push('\n');
+    }
+    if let Some(rest) = &repair.restoration {
+        let _ = write!(
+            out,
+            "Restoration: runtime={} · manager={} · verified={}",
+            rest.runtime.as_deref().unwrap_or("unknown"),
+            rest.manager_action.as_deref().unwrap_or("unknown"),
+            fmt_opt_bool(rest.verified)
+        );
+        for (label, field) in [
+            ("previous runtime", &rest.prior_runtime),
+            ("health timer", &rest.health_timer),
+            ("enablement", &rest.enablement),
+            ("pause", &rest.pause_state),
+            ("reason", &rest.reason),
+            ("failure", &rest.failure_code),
+        ] {
+            if let Some(value) = field {
+                let _ = write!(out, " · {label}={value}");
+            }
+        }
+        out.push('\n');
+    }
     if let Some(status) = view.update.doctor_status.as_deref() {
         let _ = writeln!(
             out,
@@ -72,12 +127,36 @@ pub(super) fn render_update(out: &mut String, data: &Value, ui: &Ui) {
             ev.activation, ev.service, ev.failure_code
         );
     }
-    if view.update.check == Some(true) || view.update.dry_run == Some(true) {
+    if view.update.dry_run == Some(true) {
         let _ = writeln!(out, "No activation or repair performed.");
     }
     if let Some(readiness) = &view.readiness {
+        let decision = &data["readiness"]["operator_decision"];
+        if let (Some(action), Some(scope), Some(reason)) = (
+            decision["action"].as_str(),
+            decision["scope"].as_str(),
+            decision["reason"].as_str(),
+        ) {
+            let _ = writeln!(
+                out,
+                "Readiness: {} · {scope} · {reason}",
+                if action == "none" {
+                    "CLEAR".to_owned()
+                } else {
+                    action.to_ascii_uppercase()
+                }
+            );
+        }
+        if let Some(required) = data["readiness"]["operator_action_required"].as_bool() {
+            let note = if required {
+                " (operator required or undetermined; see decision above)"
+            } else {
+                " (see decision above)"
+            };
+            let _ = writeln!(out, "Legacy operator_action_required={required}{note}.");
+        }
         render_intervention(out, readiness, ui);
-        render_actions(out, &Value::Array(readiness.next_actions.clone()), ui);
+        super::common::render_action_list(out, &data["readiness"]["next_actions"], Some(ui), true);
     } else {
         let _ = writeln!(out, "Readiness: not assessed.");
     }
@@ -85,7 +164,7 @@ pub(super) fn render_update(out: &mut String, data: &Value, ui: &Ui) {
         out,
         "Update success is separate from readiness; retained uncertainty and upstream waits are not erased."
     );
-    render_actions(out, &Value::Array(view.next_actions), ui);
+    render_actions(out, &data["next_actions"], ui);
 }
 
 pub(super) fn render_commands(out: &mut String, data: &Value, ui: &Ui) {
@@ -116,6 +195,21 @@ pub(super) fn render_commands(out: &mut String, data: &Value, ui: &Ui) {
             cmd.name.as_deref().unwrap_or("?")
         );
     }
+    if let Some(legend) = data["output_contract"]["exit_codes"].as_object() {
+        let _ = writeln!(out, "{}", ui.bold("Exit codes:"));
+        for (command, codes) in legend {
+            if let Some(codes) = codes.as_object() {
+                let _ = write!(out, "  {command}:");
+                for (index, (code, meaning)) in codes.iter().enumerate() {
+                    if index > 0 {
+                        out.push(';');
+                    }
+                    let _ = write!(out, " {code}={}", meaning.as_str().unwrap_or("unknown"));
+                }
+                out.push('\n');
+            }
+        }
+    }
     let _ = writeln!(
         out,
         "Use `agmi <command> --help` for usage or `agmi --json commands` for full machine metadata."
@@ -138,6 +232,20 @@ pub(super) fn render_releases_list(out: &mut String, data: &Value, ui: &Ui) {
         );
     } else {
         let _ = writeln!(out, "{} {count} ({root})", ui.bold("Managed releases:"));
+    }
+    for (label, verified) in [
+        (
+            "unit, binary or rollback references",
+            view.references_verified,
+        ),
+        ("running process scan", view.process_scan_verified),
+    ] {
+        if verified == Some(false) {
+            let _ = writeln!(
+                out,
+                "  Protection evidence unavailable: {label}. Pruning is blocked."
+            );
+        }
     }
     if view.update_in_progress == Some(true) {
         let _ = writeln!(
@@ -208,14 +316,9 @@ pub(super) fn render_releases_prune(out: &mut String, data: &Value, ui: &Ui) {
         .or_else(|| view.kept.as_ref().map(|a| a.len() as u64))
         .unwrap_or(0);
     let pruned = view.pruned_count.unwrap_or(view.pruned.len() as u64);
-    let orphans = if dry_run {
-        view.would_sweep_orphans.or(view.orphans_swept).unwrap_or(0)
-    } else {
-        view.orphans_swept.unwrap_or(0)
-    };
     let _ = writeln!(
         out,
-        "{} keep={} · kept={kept} · {}={pruned} ({}) · {}={orphans}",
+        "{} keep={} · kept={kept} · {}={pruned} ({})",
         if dry_run {
             ui.accent("Release prune preview (dry run):")
         } else {
@@ -223,12 +326,7 @@ pub(super) fn render_releases_prune(out: &mut String, data: &Value, ui: &Ui) {
         },
         view.keep.unwrap_or(2),
         if dry_run { "would_prune" } else { "pruned" },
-        ui::format_bytes(view.reclaimed_bytes.unwrap_or(0)),
-        if dry_run {
-            "would_sweep_orphans"
-        } else {
-            "orphans_swept"
-        }
+        ui::format_bytes(view.reclaimed_bytes.unwrap_or(0))
     );
     let verb = if dry_run { "would remove" } else { "removed" };
     for row in &view.pruned {

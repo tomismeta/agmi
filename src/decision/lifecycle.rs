@@ -357,7 +357,13 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
                             && s.shift == Shift::Exact
                             && e.exact_destination
                         {
-                            if e.definitions && e.loaded {
+                            if s.decision {
+                                if e.source_unchanged {
+                                    Step::ClearSource
+                                } else {
+                                    Step::Hold
+                                }
+                            } else if e.definitions && e.loaded {
                                 Step::ClearTarget
                             } else {
                                 Step::Switch
@@ -406,6 +412,14 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
                             && e.shift_proven
                         {
                             Step::FinishShift
+                        } else if !e.compatible
+                            && e.approved
+                            && e.explicit_resume
+                            && e.stopped
+                            && s.shift == Shift::Exact
+                            && e.exact_destination
+                        {
+                            Step::Resume
                         } else if e.compatible && s.shift == Shift::Exact && e.exact_destination {
                             if e.definitions && e.loaded {
                                 Step::ClearTarget
@@ -541,6 +555,62 @@ pub(crate) fn advance(s: State, e: &Evidence) -> Step {
             }
         }
     }
+}
+
+#[test]
+fn cancelled_target_respects_reselection_and_historical_authority() {
+    let mut state = State {
+        phase: Phase::Converting,
+        selected: Selection::Target,
+        conversion: Conversion::Compatible,
+        shift: Shift::Exact,
+        init: Init::Established,
+        cancelled: true,
+        pause_pending: false,
+        decision: true,
+    };
+    let mut evidence = Evidence {
+        lease: true,
+        nonce: true,
+        pins: true,
+        compatible: true,
+        authority: true,
+        approved: false,
+        stopped: true,
+        inputs: true,
+        definitions: true,
+        loaded: true,
+        ready: false,
+        owned_pause: false,
+        source_unchanged: true,
+        no_seal: true,
+        exact_destination: true,
+        shift_proven: false,
+        explicit_resume: false,
+        absent_binding: false,
+        empty_marker: false,
+        absent_final: false,
+        active_intent_current: false,
+    };
+    for loaded in [false, true] {
+        evidence.loaded = loaded;
+        evidence.source_unchanged = true;
+        assert_eq!(advance(state, &evidence), Step::ClearSource);
+        evidence.source_unchanged = false;
+        assert_eq!(advance(state, &evidence), Step::Hold);
+    }
+    state.decision = false;
+    state.conversion = Conversion::SealedComplete;
+    evidence.compatible = false;
+    evidence.no_seal = false;
+    evidence.approved = true;
+    evidence.explicit_resume = true;
+    assert_eq!(advance(state, &evidence), Step::Resume);
+    evidence.stopped = false;
+    assert_eq!(advance(state, &evidence), Step::Hold);
+    evidence.stopped = true;
+    evidence.approved = false;
+    assert_eq!(advance(state, &evidence), Step::Hold);
 }
 
 #[cfg(kani)]
@@ -932,7 +1002,11 @@ mod kani_proofs {
                                     && ((s.shift == Shift::Exact
                                         && e.exact_destination
                                         && e.compatible
-                                        && (s.cancelled || e.inputs))
+                                        && if s.cancelled {
+                                            !s.decision || e.source_unchanged
+                                        } else {
+                                            e.inputs
+                                        })
                                         || (s.shift == Shift::Uniform && e.shift_proven))
                             }
                             Conversion::Needed | Conversion::Decision => {

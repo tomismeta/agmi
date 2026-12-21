@@ -70,8 +70,17 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                     fmt_opt_u64(ep.work_epoch)
                 );
                 if ep.truncated == Some(true) || ep.next_before.is_some() {
-                    if let Some(nb) = ep.next_before {
-                        let _ = write!(line, " · truncated (more: --before {nb})");
+                    if let (Some(epoch), Some(nb)) = (ep.work_epoch, ep.next_before) {
+                        let _ = write!(
+                            line,
+                            " · truncated · next: agmi epoch --work-epoch {epoch} --before {nb}"
+                        );
+                        if let Some(limit) = recent.per_epoch_limit {
+                            let _ = write!(line, " --limit {limit}");
+                        }
+                        if recent.private == Some(true) {
+                            line.push_str(" --private");
+                        }
                     } else {
                         let _ = write!(line, " · truncated");
                     }
@@ -88,7 +97,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
         }
         let _ = writeln!(
             out,
-            "Absence remains unknown; inspect an epoch with `agmi epoch --work-epoch <E> [--refresh]`."
+            "Keep the same account selector. Absence remains unknown; `agmi epoch --work-epoch <E> --refresh` probes up to 4 closes (public network reads + private report-cache writes)."
         );
         return;
     }
@@ -104,7 +113,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     let s = &view.summary;
     let _ = write!(
         out,
-        "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown_outcomes={}",
+        "Answers: graded={} passed={} failed={} expired={} pending_as_of_close={} unknown_outcomes={} (attempt-scoped, not unique challenges)",
         fmt_opt_u64(s.graded),
         fmt_opt_u64(s.passed),
         fmt_opt_u64(s.failed),
@@ -567,7 +576,7 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
     if view.close_epoch.is_none() && view.work_epoch.is_some() {
         let _ = writeln!(
             out,
-            "Hint: re-run with --close-epoch <published-close> --refresh to check public close-report settlement."
+            "Hint: `agmi epoch --refresh` discovers up to 4 published closes (public network reads + private report-cache writes); use --close-epoch <published-close> to select one. `agmi epoch --recent N` lists local work epochs."
         );
     }
     if has_unsettled_local_final {
@@ -582,6 +591,10 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
 pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
     let view: OperationsListView = views::from_value(data);
     let _ = writeln!(out, "{} {}", ui.bold("Operations:"), view.operations.len());
+    let _ = writeln!(
+        out,
+        "Use `agmi operations list --outstanding` for unfinished work."
+    );
     if view.operations.is_empty() {
         let _ = writeln!(out, "  no operations matched");
         return;
@@ -604,7 +617,13 @@ pub(super) fn render_operations_list(out: &mut String, data: &Value, ui: &Ui) {
             flags.push(format!("retry_of=#{retry_of}"));
         }
         if let Some(reason) = op.wait.reason.as_deref() {
-            flags.push(format!("wait={reason}"));
+            flags.push(
+                if reason == "operation_backoff" && op.state.as_deref() == Some("confirmed") {
+                    "checkpoint poll cadence (operation_backoff)".to_owned()
+                } else {
+                    format!("wait={reason}")
+                },
+            );
         }
         let rec_reason = op
             .reconciliation
@@ -758,6 +777,10 @@ pub(super) fn render_agents(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Configured agent routes:"),
         view.configuration_state.as_deref().unwrap_or("unknown"),
         view.runtime_application.as_deref().unwrap_or("unknown")
+    );
+    let _ = writeln!(
+        out,
+        "Compare saved effective_revision (`agmi config check`) with fresh effective_runtime.revision (`agmi status`); a match does not prove per-call application."
     );
     let fmt_route_line = |r: &RouteView| {
         format!(

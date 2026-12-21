@@ -281,6 +281,48 @@ pub(crate) fn invalid_selector(
     })
 }
 
+pub(crate) fn execution_for(
+    error: &Error,
+    config: Option<&Path>,
+    command: &crate::Command,
+) -> Value {
+    use crate::{Command, ConfigCommand, RecoveryCommand, ReleasesCommand};
+
+    let ctx = match command {
+        Command::Status { .. } => InvocationContext::Status,
+        Command::Health { .. } => InvocationContext::Health,
+        Command::Doctor { repair: false, .. } => InvocationContext::Doctor,
+        Command::Service { action, .. } if action == "status" => {
+            InvocationContext::Exact(&["service", "status"])
+        }
+        Command::Logs { follow: false, .. } => InvocationContext::Exact(&["logs"]),
+        Command::Config {
+            command: ConfigCommand::Show,
+        } => InvocationContext::Exact(&["config", "show"]),
+        Command::Config {
+            command: ConfigCommand::Check,
+        } => InvocationContext::Exact(&["config", "check"]),
+        Command::Releases {
+            command: ReleasesCommand::List,
+        } => InvocationContext::Exact(&["releases", "list"]),
+        Command::Recover {
+            command: RecoveryCommand::Rebind { apply: None, .. },
+        } => InvocationContext::Exact(&["recover", "rebind"]),
+        _ => InvocationContext::Other,
+    };
+    let mut report = execution(error, config);
+    if let Some(actions) = report["next_actions"].as_array_mut() {
+        actions.retain(|step| !ctx.repeats(step));
+        if actions.is_empty() {
+            actions.push(instr(
+                "Check the selected configuration, file permissions and reported prerequisites before retrying.",
+                false,
+            ));
+        }
+    }
+    report
+}
+
 pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
     if let Some(reason) = error.downcast_ref::<agmi::protocol::reports::FailureReason>() {
         return json!({
@@ -322,21 +364,10 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                     true,
                 ),
             ],
-            LaneControlError::MissingState => vec![
+            LaneControlError::MissingState | LaneControlError::Continuity => vec![
                 action(config, &["health"], false),
+                instr(REBIND_SAFETY, false),
                 action(config, &["recover", "rebind"], false),
-                instr(
-                    "Required ~/.agmi-account-locks gate or lane control state is missing (often after VM or host replacement). Preserve existing journal and lock files—never delete state or locks—and preview stopped rebinding with `agmi recover rebind`.",
-                    false,
-                ),
-            ],
-            LaneControlError::Continuity => vec![
-                action(config, &["health"], false),
-                action(config, &["recover", "rebind"], false),
-                instr(
-                    "Account, journal, witness, or lane gate continuity could not be verified (for example after relocating state_dir or replacing ~/.agmi-account-locks). Preserve existing journal and lock files—never delete state or locks—and preview stopped rebinding with `agmi recover rebind`.",
-                    false,
-                ),
             ],
             LaneControlError::Busy => vec![
                 action(config, &["status"], false),
@@ -367,16 +398,13 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             "rebind_outcome_uncertain" => vec![
                 action(config, &["recover", "rebind"], false),
                 action(config, &["health", "--summary"], false),
-                instr(
-                    "Preserve all journal and ~/.agmi-account-locks files; inspect `agmi recover rebind` and `agmi health --summary` before retrying.",
-                    false,
-                ),
+                instr(REBIND_SAFETY, false),
             ],
             "rebind_lost_witness_ack_required" => vec![
                 action(config, &["recover", "rebind"], false),
                 instr(
-                    "Confirm externally that all prior controllers are stopped and this journal+WAL is the latest copy, then re-run with `--apply <preview_token> --acknowledge-lost-witness`.",
-                    false,
+                    "Only acknowledge lost witness after externally verifying all writers stopped and the latest journal + WAL. Preserve all files; review the preview first.",
+                    true,
                 ),
             ],
             _ => vec![
@@ -585,7 +613,7 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                 "Inspect install or update help and correct the requested arguments."
             }
             "missing_prerequisite" => {
-                "Install the required Linux command dependencies before retrying."
+                "Check that systemctl is available for service commands and systemd-analyze for unit verification before retrying."
             }
             "candidate_unavailable" => "Select an accessible regular executable release candidate.",
             "candidate_execution_unavailable" => {
@@ -629,7 +657,7 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             }
         };
         let mut steps = Vec::with_capacity(3);
-        if reason != "manager_context_mismatch" {
+        if !matches!(reason, "manager_context_mismatch" | "missing_prerequisite") {
             steps.push(action(None, &["service", "status"], false));
         }
         steps.push(instr(repair, false));
@@ -761,10 +789,47 @@ fn routes_to_recover_triage(reason: &str) -> bool {
         "unbound_outcome_requires_evidence"
             | "historical_outcome_uncertain"
             | "current_work_outcome_unresolved"
+            | "lane_unresolved_capacity"
+            | "account_uncertainty"
     )
 }
 
+const REBIND_SAFETY: &str = "Authority continuity broken. Preserve all journal, WAL and lock files. Before rebind, verify externally all writers stopped and this journal + WAL is latest.";
+const RESTORE_ORIGINS: &str = "Owner only: restore or replace .origins.toml from a trusted source matching config.toml. Recheck before restart or repair.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InvocationContext {
+    Status,
+    StatusWatch,
+    Health,
+    HealthSummary,
+    Doctor,
+    Exact(&'static [&'static str]),
+    Other,
+}
+
+impl InvocationContext {
+    fn repeats(self, step: &Value) -> bool {
+        let argv = &step["argv"];
+        let index = if argv[1] == "--config" { 3 } else { 1 };
+        match self {
+            Self::Status | Self::StatusWatch => argv[index] == "status",
+            Self::Health | Self::HealthSummary => argv[index] == "health",
+            Self::Doctor => argv[index] == "doctor" && argv[index + 1].is_null(),
+            Self::Exact(command) => argv
+                .as_array()
+                .and_then(|args| args.get(index..))
+                .is_some_and(|args| args == command),
+            Self::Other => false,
+        }
+    }
+}
+
 pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
+    diagnostics_for(data, config, InvocationContext::Other);
+}
+
+pub(crate) fn diagnostics_for(data: &mut Value, config: Option<&Path>, ctx: InvocationContext) {
     let mut codes: Vec<&str> = Vec::new();
     for code in [
         data.get("issues"),
@@ -800,7 +865,9 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
         .map(|&code| {
             let (cmd, auth): (&[&str], bool) = match code {
                 "config_missing" | "config_location_unavailable" => (&["init", "--help"], false),
-                "config_invalid" | "no_active_capabilities" | "reload_blocked" => (&["config", "check"], false),
+                "config_invalid" | "origin_policy_invalid" | "multi_origin_trust_without_companion"
+                | "origin_policy_reload_pending" | "no_active_capabilities" | "reload_blocked" => (&["config", "check"], false),
+                "answer_already_accepted" => (&["epoch"], false),
                 "participation_paused" => (&["resume"], true),
                 "pending_outcome_uncertain" | "dispatch_outcome_uncertain" | "pending_work_overdue"
                 | "model_work_overdue" | "model_execution_unresolved" | "participation_risk_admitted"
@@ -817,7 +884,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                     (&["recover", "rebind"], false)
                 }
                 "not_initialized" => (&["run", "--help"], false),
-                _ => (&["status"], false),
+                _ => (&["reads"], false),
             };
             let mut acts = vec![action(config, cmd, auth)];
             let msg = match code {
@@ -825,25 +892,27 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
                 "not_initialized" => Some("A run invocation may perform real work, including with --once. Inspect controller ownership and configured modes before starting it."),
                 "assignment_access_unverified" => Some("Inspect the recorded public assignment read and its deadline. This read does not use the account credential."),
                 "local_evidence_unavailable" => Some("Inspect local state access and integrity without deleting, replacing or opening a second writer on the journal."),
-                "lane_control_state_missing" | "lane_control_continuity" => Some("Account, journal, or lane-gate continuity is broken (common after VM replacement or moving state_dir). Stop all controllers, preserve all journal and lock files (never delete state or hand-edit .binding), locate the authoritative journal if missing at state_dir, and preview recovery with `agmi recover rebind`."),
+                "lane_control_state_missing" | "lane_control_continuity" => Some(REBIND_SAFETY),
+                "origin_policy_invalid" => Some(RESTORE_ORIGINS),
+                "answer_already_accepted" => Some("Acceptance blocks further linked Answer retries. Earlier unknown attempts remain unknown; do not replay."),
                 "state_disk_space_low" | "state_disk_headroom_low" | "state_disk_space_unavailable" => Some("Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space."),
                 "clock_regressed" => Some("Inspect host clock synchronization before trusting age or deadline evidence."),
                 "identity_mismatch" => Some("Restore the configuration for this journal's existing identity. Do not replace its account or erase state."),
-                "hosted_identity_authentication_failed" => Some("Hosted identity verification recorded an authentication rejection. Review the selected credential without exposing it; any replacement requires the existing paused/stopped same-identity checks. A later timeout does not clear the rejection."),
-                "hosted_identity_mismatch" => Some("Hosted identity verification recorded a different identity. Review the bound account and network configuration; preserve the journal and do not replace identity or erase evidence to bypass the mismatch."),
-                "hosted_identity_unavailable" | "hosted_identity_invalid_response" => Some("Identity availability or response evidence is inconclusive, not a credential rejection. Follow a reported retry only when the controller has a retained automatic path; do not change credentials to bypass a timeout."),
-                "hosted_identity_legacy_unknown" | "hosted_identity_unverified" => Some("Legacy identity evidence does not establish the original failure or current verification. Doctor --repair can normalize an eligible legacy false flag while retaining uncertainty; it cannot verify identity or repair credentials."),
-                "api_routing_mismatch" => Some("Restore the bound network.api profile shown by status. Routing changes require a stopped controller and no unresolved or reusable work; never erase evidence to bypass this boundary."),
-                "model_execution_unresolved" => Some("Retained model uncertainty is risk evidence, not necessarily a current blocker. Inspect the affected lane before considering stopped-writer recover-model; never reset an unresolved network request."),
-                "background_remote_work_retained" => Some("Retained remote outcomes remain risk and reconciliation evidence, not a current participation dependency. Background follow-up does not authorize replay, clear uncertainty or require increasing budgets."),
-                "historical_outcome_uncertain" => Some("Historical uncertain operations from older closed epochs remain immutable in the ledger. Review with `agmi recover inspect --operation <id>` and acknowledge with `agmi recover ack --operation <id>` if triaged; acknowledgement never mutates state or permits replay."),
+                "hosted_identity_authentication_failed" => Some("Rejection persists across timeouts. Review credentials privately; replacement requires paused/stopped same-identity checks."),
+                "hosted_identity_mismatch" => Some("Hosted identity differs. Review account and network configuration; do not replace identity or erase evidence."),
+                "hosted_identity_unavailable" | "hosted_identity_invalid_response" => Some("Inconclusive identity evidence is not rejection. Do not change credentials to bypass a timeout."),
+                "hosted_identity_legacy_unknown" | "hosted_identity_unverified" => Some("Legacy evidence is inconclusive. Local normalization retains uncertainty; it cannot verify identity or repair credentials."),
+                "api_routing_mismatch" => Some("Restore the bound network.api profile. Routing changes require a stopped controller and no unresolved or reusable work. Never erase evidence."),
+                "model_execution_unresolved" => Some("Inspect the affected lane before considering stopped-writer recover-model. Never reset an unresolved network request."),
+                "background_remote_work_retained" => Some("Background follow-up does not block fresh work, authorize replay, clear uncertainty or require larger budgets."),
+                "historical_outcome_uncertain" => Some("Review first. With writers stopped, recover ack is an audit-only local write; outcome unchanged; no replay authorization."),
                 "acknowledged_historical_uncertainty" => Some("Operator-acknowledged historical uncertain operations remain immutable in the ledger without permitting replay."),
-                "settlement_window_closed" => Some("Confirmed transactions from closed epochs past the checkpoint settlement window stop indefinite receipt polling while remaining honestly recorded as 'confirmed' (never fabricated as 'final')."),
+                "settlement_window_closed" => Some("Receipt polling ended outside the settlement window. Confirmed is not checkpoint-final."),
                 "no_active_capabilities" => Some("Review model authentication, routes, guidance and desired capability modes before explicitly changing configuration."),
                 _ => None,
             };
             if let Some(m) = msg {
-                acts.push(instr(m, code == "identity_mismatch"));
+                acts.push(instr(m, matches!(code, "identity_mismatch" | "origin_policy_invalid" | "historical_outcome_uncertain" | "api_routing_mismatch")));
             }
             json!({"code": code, "next_actions": acts})
         })
@@ -868,6 +937,11 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             && detail["model"]["state"] == "prelaunch_failed"
             && detail["model"]["failure_category"] == "native_api_unsupported"
             && data["effective_capabilities"][lane]["model"]["harness"] == "openclaw";
+        let automatic = continuous
+            && (!data["operator_decision"].is_object()
+                || (detail["continuation"]["state"] == "waiting_automatically"
+                    && data["process_observation"]["state"] == "observed_match"
+                    && data["intervention"]["controller"]["evidence_fresh"] == true));
         let detail = &mut data["work"][lane];
         detail["next_actions"] = intervention_actions(
             &detail["intervention"],
@@ -875,7 +949,7 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             config,
             checked_at,
             managed,
-            continuous,
+            automatic,
         );
         if show_hint {
             detail["next_actions"]
@@ -930,24 +1004,83 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
             }
         }
     }
-    let mut actions = intervention_actions(
-        &data["intervention"],
-        &diagnostics,
-        config,
-        checked_at,
-        managed,
-        continuous,
-    )
-    .as_array()
-    .cloned()
-    .unwrap_or_default();
-    if data["intervention"]["reason"] == "lane_paused"
-        && data["intervention"]["next_action"] == "resume"
+    let decision = &data["operator_decision"];
+    let scope = decision["scope"].as_str().unwrap_or("unknown");
+    let lane = agmi::capability::LaneId::NAMES.contains(&scope);
+    let root = &data["intervention"];
+    let reason = decision["reason"].as_str().or(root["reason"].as_str());
+    let scoped = &data["work"][scope]["intervention"];
+    let detail = if !gated
+        && lane
+        && reason.is_some()
+        && scoped["reason"] == decision["reason"]
+        && scoped.is_object()
     {
-        actions = if let Some(lane) = data["intervention"]["owner"].as_str().filter(|l| {
-            agmi::capability::LaneId::NAMES.contains(l)
-                && data["lane_controls"][*l]["desired"]["paused"] == true
-        }) {
+        scoped
+    } else {
+        root
+    };
+    let invalid_origins =
+        data["origin_policy"]["status"] == "invalid" || reason == Some("origin_policy_invalid");
+    let mut actions = if invalid_origins {
+        vec![
+            action(config, &["config", "check"], false),
+            instr(RESTORE_ORIGINS, true),
+        ]
+    } else if !gated && decision["action"] == "none" {
+        Vec::new()
+    } else if !gated && decision["action"] == "wait" {
+        wait_actions(&decision["next_at"], checked_at, detail)
+    } else if !gated && reason == Some("answer_already_accepted") {
+        vec![
+            action(config, &["epoch"], false),
+            instr(
+                "Acceptance blocks further linked Answer retries. Earlier unknown attempts remain unknown; do not replay.",
+                false,
+            ),
+        ]
+    } else if !gated && reason.is_some_and(routes_to_recover_triage) {
+        vec![if lane {
+            action(config, &["recover", "triage", "--lane", scope], false)
+        } else {
+            action(config, &["recover", "triage"], false)
+        }]
+    } else if !gated
+        && decision.is_object()
+        && (decision["action"] == "monitor"
+            || detail["reason"] != decision["reason"]
+            || matches!(
+                detail["status"].as_str(),
+                Some("none_required" | "automatic_recovery")
+            ))
+    {
+        diagnostics
+            .iter()
+            .find(|d| d["code"] == decision["reason"])
+            .and_then(|d| d["next_actions"].as_array())
+            .cloned()
+            .unwrap_or_else(|| vec![action(config, &["reads"], false)])
+    } else {
+        intervention_actions(
+            detail,
+            &diagnostics,
+            config,
+            checked_at,
+            managed,
+            continuous,
+        )
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+    };
+    if !invalid_origins && reason == Some("lane_paused") && detail["next_action"] == "resume" {
+        actions = if let Some(lane) = lane
+            .then_some(scope)
+            .or(root["owner"].as_str())
+            .filter(|l| {
+                agmi::capability::LaneId::NAMES.contains(l)
+                    && data["lane_controls"][*l]["desired"]["paused"] == true
+            }) {
             data["work"][lane]["next_actions"]
                 .as_array()
                 .cloned()
@@ -958,63 +1091,37 @@ pub(crate) fn diagnostics(data: &mut Value, config: Option<&Path>) {
     }
     if data["repair_requested"] == false
         && !gated
+        && !invalid_origins
+        && data["repairs"]["execution_receipt_fits"] != false
         && data["repairs"]["eligible"]
             .as_array()
             .is_some_and(|r| !r.is_empty())
     {
         actions.push(action(config, &["doctor", "--repair"], true));
     }
-    if !gated
-        && (data["intervention"]["reason"]
-            .as_str()
-            .is_some_and(routes_to_recover_triage)
-            || agmi::capability::LaneId::NAMES.into_iter().any(|lane| {
-                data["work"][lane]["intervention"]["reason"]
-                    .as_str()
-                    .is_some_and(routes_to_recover_triage)
-            }))
-    {
-        let triage = action(config, &["recover", "triage"], false);
-        if !actions.contains(&triage) {
-            actions.push(triage);
+    let accepts_wait = decision["action"] == "wait";
+    if !invalid_origins && let Some(extra) = data["next_actions"].as_array_mut() {
+        for step in extra.drain(..) {
+            if !actions.contains(&step) && (!is_wait(&step) || accepts_wait) {
+                actions.push(step);
+            }
         }
     }
-    if ["eligible", "ineligible", "applied", "skipped"]
-        .iter()
-        .any(|k| {
-            data["repairs"][*k]
-                .as_array()
-                .is_some_and(|r| r.iter().any(|row| row["kind"] == "identity"))
-        })
-    {
-        actions.push(instr("Identity repair is local legacy-evidence normalization only. It retains legacy uncertainty and recorded rejection; it does not verify identity, replace credentials, change read retries or authorize work.", false));
-    }
-    for step in data["next_actions"]
-        .as_array()
-        .cloned()
-        .into_iter()
-        .flatten()
-    {
-        if !(actions.contains(&step) || gated && contradicts_inspection_gate(&step)) {
-            actions.push(step);
-        }
-    }
-    if gated {
-        actions.retain(|s| !contradicts_inspection_gate(s));
-    }
-    for step in actions.iter_mut().chain(
-        diagnostics
-            .iter_mut()
-            .flat_map(|r| r["next_actions"].as_array_mut().into_iter().flatten()),
-    ) {
+    actions.retain(|s| !(ctx.repeats(s) || gated && contradicts_inspection_gate(s)));
+    for step in &mut actions {
         set_action_disposition(step);
+    }
+    for row in &mut diagnostics {
+        if let Some(acts) = row["next_actions"].as_array_mut() {
+            acts.iter_mut().for_each(set_action_disposition);
+        }
     }
     for lane in agmi::capability::LaneId::NAMES {
         if let Some(acts) = data["work"][lane]["next_actions"].as_array_mut() {
             acts.iter_mut().for_each(set_action_disposition);
         }
     }
-    data["next_actions"] = json!(actions);
+    data["next_actions"] = Value::Array(actions);
     data["diagnostics"] = Value::Array(diagnostics);
 }
 
@@ -1056,14 +1163,13 @@ pub(super) fn inspection_gate(data: &Value) -> Option<&'static str> {
     }
 }
 
+fn is_wait(step: &Value) -> bool {
+    step["kind"] == "wait" || step["disposition"] == "wait"
+}
+
 pub(super) fn contradicts_inspection_gate(step: &Value) -> bool {
-    if step["authorization_required"] == true || step["kind"].as_str() == Some("wait") {
+    if step["authorization_required"] == true || is_wait(step) {
         return true;
-    }
-    if step["kind"].as_str() == Some("instruction") {
-        return step["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("automatic path; wait for fresh local evidence"));
     }
     step["kind"].as_str() == Some("command")
         && step["argv"].as_array().is_some_and(|parts| {
@@ -1074,6 +1180,24 @@ pub(super) fn contradicts_inspection_gate(step: &Value) -> bool {
                 )
             })
         })
+}
+
+fn wait_actions(next_at: &Value, checked_at: i64, detail: &Value) -> Vec<Value> {
+    let mut actions = Vec::new();
+    if let Some(deadline) = next_at.as_i64().filter(|at| *at > checked_at) {
+        actions.push(json!({"kind": "wait", "until": deadline, "clock": "unix_seconds", "disposition": "wait", "authorization_required": false, "evidence": "reported_local_deadline_not_a_success_guarantee"}));
+    }
+    let mut guidance = instr(
+        if detail["resolution"] == "polling_not_guaranteed" {
+            "Only re-observation is scheduled. The original outcome remains unknown; do not replay it."
+        } else {
+            "Await fresh local evidence. Escalate on rejection, controller loss or missed progress. Success is not guaranteed; never replay writes or bypass policy."
+        },
+        false,
+    );
+    guidance["disposition"] = json!("wait");
+    actions.push(guidance);
+    actions
 }
 
 fn intervention_actions(
@@ -1088,20 +1212,15 @@ fn intervention_actions(
     match detail["status"].as_str() {
         Some("none_required") => return json!([]),
         Some("automatic_recovery") if !continuous => {
-            actions.push(action(config, &["status"], false));
-            actions.push(instr("A local path is recorded, but a continuing controller was not verified. Inspect current ownership before relying on automatic recovery.", false));
+            actions.push(if managed {
+                action(None, &["service", "status"], false)
+            } else {
+                action(config, &["reads"], false)
+            });
+            actions.push(instr("A local path is recorded, but automatic progress is unverified. Check ownership and current evidence before relying on recovery.", false));
         }
         Some("automatic_recovery") => {
-            if let Some(deadline) = detail["next_at"].as_i64().filter(|at| *at > checked_at) {
-                actions.push(json!({"kind": "wait", "until": deadline, "clock": "unix_seconds", "disposition": "wait", "authorization_required": false, "evidence": "reported_local_deadline_not_a_success_guarantee"}));
-            }
-            let msg = if detail["resolution"] == "polling_not_guaranteed" {
-                "Only re-observation is scheduled. The original outcome remains unknown; do not replay it."
-            } else {
-                "The configured controller has an automatic path; wait for fresh local evidence. Retry eligibility and upstream success are not guaranteed. Do not replay writes or change policy merely to bypass the wait."
-            };
-            actions.push(instr(msg, false));
-            actions.push(action(config, &["health"], false));
+            return Value::Array(wait_actions(&detail["next_at"], checked_at, detail));
         }
         _ => {
             let next = detail["next_action"].as_str();
@@ -1119,26 +1238,30 @@ fn intervention_actions(
                         "Inspect state filesystem capacity and access. Preserve the journal, WAL, retained evidence and credentials; do not delete state to free space.",
                         false
                     ),
-                    action(config, &["status"], false)
+                    action(config, &["operations", "list", "--outstanding"], false)
                 ]);
             }
             if next == Some("inspect_model_workspace") {
                 return json!([
                     instr(
-                        "Inspect the controller's model temporary directory, its parent filesystem capacity, quota and permissions. A local workspace failure is not a model-provider or account-credential rejection. Preserve the journal, WAL, credentials and unknown outcomes. Doctor --repair does not repair model workspaces. A service restart can recreate a deleted private temporary namespace, but stops active model calls; assess in-flight work before explicitly restarting. Do not delete active service directories or reset model attempts.",
+                        "Inspect workspace capacity, quota and permissions. Preserve state, WAL, credentials and active directories. Do not reset model attempts.",
+                        false
+                    ),
+                    instr(
+                        "Doctor --repair does not repair model workspaces. A restart stops active model calls; assess in-flight work first.",
                         false
                     ),
                     action(config, &["operations", "list"], false),
                     if managed {
                         action(None, &["service", "status"], false)
                     } else {
-                        action(config, &["status"], false)
+                        action(config, &["reads"], false)
                     }
                 ]);
             }
             if matches!(next, Some("start_controller" | "inspect_managed_service")) {
                 return json!([
-                    if managed { action(None, &["service", "status"], false) } else { action(config, &["status"], false) },
+                    if managed { action(None, &["service", "status"], false) } else { action(config, &["operations", "list", "--outstanding"], false) },
                     {"kind": "instruction", "disposition": "inspect", "authorization_required": false, "message": "Verify controller ownership before starting a service or foreground writer. A stale or unavailable observation is not proof of a stopped controller."}
                 ]);
             }
@@ -1160,7 +1283,8 @@ fn intervention_actions(
                     &["recover", "triage"]
                 }
                 Some("inspect_operations" | "inspect_model_attempts") => &["operations", "list"],
-                _ => &["status"],
+                _ if detail["reason"] == "answer_already_accepted" => &["epoch"],
+                _ => &["reads"],
             };
             if command == ["recover-model"] {
                 actions.push(instr("Inspect model evidence and stop controller before model-only abandonment; no refund, regeneration may incur extra model charge, sent requests stay.", false));
@@ -1172,15 +1296,22 @@ fn intervention_actions(
             ));
         }
     }
-    json!(actions)
+    Value::Array(actions)
 }
 
 pub(crate) fn service_status_needs_enable(manager: &Value) -> bool {
+    let Some(installed) = manager["installed_release"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
     let units = ["controller", "health_timer"];
     let usable = |u: &Value| {
         u.is_object()
             && u["error"].is_null()
-            && u.get("load").is_none_or(|v| v == "loaded")
+            && u["loaded_release"] == installed
+            && u["load"] == "loaded"
             && matches!(
                 u["active"].as_str(),
                 Some(
@@ -1192,7 +1323,7 @@ pub(crate) fn service_status_needs_enable(manager: &Value) -> bool {
                 None | Some("unavailable" | "bad" | "masked" | "masked-runtime")
             )
     };
-    if !units.iter().all(|f| usable(&manager[*f])) {
+    if !usable(&manager["health_probe"]) || !units.iter().all(|f| usable(&manager[*f])) {
         return false;
     }
     units.iter().any(|f| {

@@ -278,7 +278,7 @@ def main():
     if args.group in ("all", "extended", "ext1"):
         _run_cases_14_16(cand, prior, p_lbl, c_lbl, run_tag, args)
     if args.group in ("all", "extended", "ext1", "ext2"):
-        _run_cases_17_20(
+        _run_cases_17_22(
             cand,
             prior,
             p_lbl,
@@ -286,7 +286,7 @@ def main():
             run_tag,
             args,
             run_17_18=args.group in ("all", "extended", "ext1"),
-            run_19_20=args.group in ("all", "extended", "ext2"),
+            run_19_22=args.group in ("all", "extended", "ext2"),
         )
 
 
@@ -310,7 +310,7 @@ def _init_core_cfg(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str, 
             code = (untouched_chk.get("error") or {}).get("code")
             check(code == "admin_guidance_missing", f"untouched onboarding rejected with unexpected code: {untouched_chk}")
         print(
-            f"PASS [1a/20]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
+            f"PASS [1a/22]: {p_lbl} config check handled untouched {c_lbl} onboarding config "
             f"(ok={untouched_chk['ok']})"
         )
 
@@ -339,7 +339,7 @@ def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str,
 
         chk_prior = run_json(prior, ["--config", str(cfg), "config", "check"], expect_ok=True)
         check(chk_prior["data"]["valid"] is True, f"configured fixture check invalid: {chk_prior}")
-        print(f"PASS [1b/20]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
+        print(f"PASS [1b/22]: {p_lbl} config check accepts configured operational fixture from {c_lbl}")
 
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
         db_path = state_dir / "state.sqlite3"
@@ -392,7 +392,7 @@ def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str,
         check(ack["data"]["state"] == "unknown", f"ack state changed: {ack}")
         check(ack["data"]["ledger_mutated"] is False, f"ack mutated ledger: {ack}")
         check(ack["data"]["replay_authorized"] is False, f"ack authorized replay: {ack}")
-        print(f"PASS [2/20]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
+        print(f"PASS [2/22]: {c_lbl} populated format-5 journal with pending telemetry, confirmed, and recover ack")
 
         st_prior = run_json(prior, ["--config", str(cfg), "status"], expect_ok=True)
         check(st_prior["data"]["initialized"] is True and st_prior["data"]["paused"] is True, f"prior status: {st_prior}")
@@ -404,12 +404,12 @@ def _run_core_cases(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str,
         check({row["operation_id"] for row in ops_prior["data"]["operations"]} == {10, 11, 12}, f"prior ops: {ops_prior}")
         logs_prior = run_json(prior, ["--config", str(cfg), "logs"], expect_ok=True)
         check("operator_uncertainty_acknowledged" in [row["event"] for row in logs_prior["data"]], f"prior logs: {logs_prior}")
-        print(f"PASS [3/20]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
+        print(f"PASS [3/22]: {p_lbl} status/health/doctor/operations/logs cleanly read {c_lbl} format-5 journal")
 
         st_cand = run_json(cand, ["--config", str(cfg), "status", "--verbose"], expect_ok=True)
         check("acknowledged_historical_uncertainty" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
         check("settlement_window_closed" in st_cand["data"]["warnings"], f"cand warnings: {st_cand}")
-        print(f"PASS [4/20]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
+        print(f"PASS [4/22]: {c_lbl} projects acknowledged_historical_uncertainty and settlement_window_closed")
 
         chain_live = f"test-rollback-live-{run_tag}"
         addr_live = "poa1" + ("1" * 32)
@@ -636,7 +636,7 @@ mode = "off"
             job_after_201, state_after_201 = con.execute("SELECT job_id, state FROM operations WHERE id=20").fetchone()
             con.close()
             check(op_count_201 == 1 and job_after_201 == "job-disputed-201", f"unexpected 201 state: {(op_count_201, job_after_201, state_after_201)}")
-            print(f"PASS [5/20]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
+            print(f"PASS [5/22]: {p_lbl} honored repaired->rematerialized 408 conflict via pause (retries=0)")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET next_at=? WHERE id=20", (int(time.time()) + 3600,))
@@ -721,7 +721,7 @@ mode = "off"
             pol22_after = json.loads(con.execute("SELECT policy FROM operation_evidence WHERE operation_id=22").fetchone()[0])
             con.close()
             check(pol22_after["reconciliation"]["first_observed_at"] == saved_first_observed_22, "first_observed_at drifted")
-            print(f"PASS [6/20]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
+            print(f"PASS [6/22]: {p_lbl} honored NO-PAUSE rollback + exact 8-key mirror (first_observed_at={saved_first_observed_22})")
 
             con = sqlite3.connect(live_db)
             con.execute("UPDATE operations SET state='final' WHERE id IN (20, 22)")
@@ -781,7 +781,7 @@ mode = "off"
             con.close()
             check(hits["prior_undisputed"]["expiry"] >= 1, f"clean 408 never hit server: {hits}")
             check(ev21 >= 1 and job21 is None and st21 in ("retry", "expired", "dispatching", "unknown", "discarded"), f"unexpected clean 408 op state: {(st21, job21, ev21)}")
-            print(f"PASS [7/20]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
+            print(f"PASS [7/22]: positive control confirmed {p_lbl} committed clean 408 expiry (event=queued_job_expired, state={st21}, job_id=None)")
 
             al_dir = root / "al_compat"
             al_dir.mkdir(mode=0o700)
@@ -1000,7 +1000,7 @@ mode = "off"
                 run_complete_epoch(302, "equal_grade_33", cand, prior, c_lbl, p_lbl, 3)
                 run_complete_epoch(303, "long_rationale_2000", cand, prior, c_lbl, p_lbl, 4)
                 print(
-                    f"PASS [8/20]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
+                    f"PASS [8/22]: bidirectional {p_lbl} <-> {c_lbl} completed AnswerLoop + equal-grade 2/2 & 3/3 + 2000-char rationale compat (0 replays, 0 extra launches)"
                 )
 
                 def run_interrupted_sharpen(
@@ -1219,7 +1219,7 @@ mode = "off"
                 check(count_launches() == launches_before_prelaunch, "forbidden launch on prelaunch-reserved recovery")
 
                 print(
-                    f"PASS [9/20]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
+                    f"PASS [9/22]: bidirectional interrupted launched-Sharpen (active, paused & mid-Sharpen recover rebind) + unlaunched-reserved rollback "
                     f"({c_lbl}->{p_lbl} & {p_lbl}->{c_lbl}: exact states, 0 extra POSTs, 0 extra launches)"
                 )
             finally:
@@ -1540,7 +1540,7 @@ mode = "off"
                 f"{p_lbl} bypassed materialized bare floor! hits={hits['prior_slash_floor']}",
             )
             print(
-                f"PASS [10/20]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
+                f"PASS [10/22]: {p_lbl} authenticated control={hits['prior_no_floor_control']['authenticated']}, "
                 f"real sealed-apply before/after commit auth=0/0, single writer-open before/after commit auth="
                 f"{hits['prior_writer_open_before_commit']['authenticated']}/0 (slash_preserved=1)"
             )
@@ -1552,7 +1552,7 @@ def _run_cases_11_13(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
     with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-core2-{run_tag}-") as td:
         root = Path(td)
         os.chmod(root, 0o700)
-        cfg, _, cred = _init_core_cfg(cand, prior, p_lbl, c_lbl, run_tag, root, verify_1ab=False)
+        cfg, _, cred = _init_core_cfg(cand, prior, p_lbl, c_lbl, f"{run_tag}-core2", root, verify_1ab=False)
         run_json(cand, ["--config", str(cfg), "pause"], expect_ok=True)
 
         reg_lock = threading.Lock()
@@ -1720,7 +1720,7 @@ def _run_cases_11_13(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
                 f"prior retried or mutated candidate unknown capture: res={prior_rev_retry} hits={reg_hits}",
             )
             print(
-                f"PASS [11/20]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
+                f"PASS [11/22]: bidirectional {p_lbl}<->{c_lbl} duplicate-ok canonical registration capture "
                 f"stays fenced as outcome_unknown (bytes unchanged, 0 network hits in both directions)"
             )
         finally:
@@ -2630,7 +2630,7 @@ mode = "manual"
                 f"unexpected final dispatch totals: {sched_state}",
             )
             print(
-                f"PASS [12/20]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
+                f"PASS [12/22]: bidirectional {p_lbl}<->{c_lbl} writer-produced incomplete rounds, "
                 f"simultaneous 2-lane subset reset (ep401 {winner_401}->{loser_401}, ep402 {winner_402}->{loser_402}, hidden judge=1 preserved), "
                 f"observed bidirectional revoked-grant negative controls, and exact revision/seq/grant conservation (seq=1..7)"
             )
@@ -2639,7 +2639,7 @@ mode = "manual"
 
         if args.allow_rehearsal:
             print(
-                "SKIP [13/20] (rehearsal, unqualified): requires isolated disposable UID "
+                "SKIP [13/22] (rehearsal, unqualified): requires isolated disposable UID "
                 "(AGMI_ROLLBACK_ISOLATED_UID=1 without --allow-rehearsal)"
             )
         else:
@@ -3003,7 +3003,7 @@ mode = "manual"
                 )
                 check(durable_rec.read_bytes() == durable_bytes_c, f"{p_lbl} mutated supplemental signed1-prefixed advisory record")
                 print(
-                    f"PASS [13/20]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
+                    f"PASS [13/22]: bidirectional {p_lbl}<->{c_lbl} update-advisory boundary "
                     f"(both hid unprefixed legacy Good and preserved retry_not_before + unfinished-attempt fence with 0 mutation; "
                     f"{p_lbl} cleanly read real {c_lbl}-serialized format-2 record [reason={parsed_c_real.get('reason')}] "
                     f"and enforced floor while hiding foreign-keyset signed1 Good with 0 mutation)"
@@ -3384,7 +3384,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             )
 
             print(
-                f"PASS [14/20]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
+                f"PASS [14/22]: bidirectional {c_lbl}<->{p_lbl} configured non-default .origins.toml rollback "
                 f"(canonical 429 floor enforced on zero-backoff due read, positive due-read control dispatched cleanly by {p_lbl}, companion preserved and resumed on roll-forward)"
             )
 
@@ -3554,7 +3554,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             rec15 = run_json(cand, ["--config", str(pos_cfg), "epoch", "--recent", "3"], expect_ok=True)["data"]
             check(rec15["recent"] is True and rec15["returned_epochs"] >= 1, f"epoch --recent 3 failed: {rec15}")
             print(
-                f"PASS [15/20]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
+                f"PASS [15/22]: bidirectional {c_lbl}<->{p_lbl} sibling telemetry/metadata rollback "
                 f"(origin_delivery_windows + legacy origin_delivery, binding-scoped retired_404 ack, supersession/timeout metadata, operational_disposition & --outstanding/--recent parity)"
             )
 
@@ -3697,7 +3697,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
                 f"case 16.5 retained floor not preserved: c={st16_5c['work']['mine']} p={st16_5p['work']['mine']}",
             )
             print(
-                f"PASS [16/20]: bidirectional {c_lbl}<->{p_lbl} pacing & relaxed-schedule rollback matrix "
+                f"PASS [16/22]: bidirectional {c_lbl}<->{p_lbl} pacing & relaxed-schedule rollback matrix "
                 f"(relaxed clamp, targeted advance, failure backoff dominance, missing last_success_at post-rebind, retained floor parity)"
             )
         finally:
@@ -3705,7 +3705,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             fb_srv_b.shutdown()
 
 
-def _run_cases_17_20(
+def _run_cases_17_22(
     cand: str,
     prior: str,
     p_lbl: str,
@@ -3713,7 +3713,7 @@ def _run_cases_17_20(
     run_tag: str,
     args,
     run_17_18: bool = True,
-    run_19_20: bool = True,
+    run_19_22: bool = True,
 ):
     with tempfile.TemporaryDirectory(prefix=f"agmi-rollback-drill-ext17-{run_tag}-") as td:
         root = Path(td)
@@ -4166,7 +4166,7 @@ def _run_cases_17_20(
             with c_lock:
                 check(c_state["post_hits"] == 0, f"case 17 unexpected POST: {c_state['post_hits']}")
             print(
-                f"PASS [17/20]: bidirectional {c_lbl}<->{p_lbl} controller diagnostics "
+                f"PASS [17/22]: bidirectional {c_lbl}<->{p_lbl} controller diagnostics "
                 f"(request_activity={len(ra_raw)}B<=10KiB, read_schedule={len(rs_raw)}B<=4KiB, M5 stripped, 10 prior CLIs ok, clean prior overwrite)"
             )
 
@@ -4309,7 +4309,7 @@ def _run_cases_17_20(
             with c_lock:
                 check(c_state["post_hits"] == 0, f"case 18 unexpected POST: {c_state['post_hits']}")
             print(
-                f"PASS [18/20]: bidirectional {c_lbl}<->{p_lbl} pacing & targeted rollback "
+                f"PASS [18/22]: bidirectional {c_lbl}<->{p_lbl} pacing & targeted rollback "
                 f"(single-origin request_activity, legal local_next_at, targeted bypass of ordinary failure overlay, prior->candidate conservative overlay)"
             )
 
@@ -4568,7 +4568,7 @@ def _run_cases_17_20(
                 check(c_state["post_hits"] == 0, f"case 19 unexpected POST replay: {c_state['post_hits']}")
             check(r19_after_rf > r19_before_rf, f"case 19 candidate roll-forward did not start with empty history cache ({r19_before_rf}->{r19_after_rf})")
             print(
-                f"PASS [19/20]: bidirectional {c_lbl}<->{p_lbl} historical open-receipt tier, missing-job streak 2, "
+                f"PASS [19/22]: bidirectional {c_lbl}<->{p_lbl} historical open-receipt tier, missing-job streak 2, "
                 f"strict blocker & live loop_active preservation (0 replays, empty candidate history cache on roll-forward)"
             )
 
@@ -4872,15 +4872,197 @@ def _run_cases_17_20(
             with c_lock:
                 check(c_state["post_hits"] == 0, f"case 20 unexpected POST replay: {c_state['post_hits']}")
             print(
-                f"PASS [20/20]: bidirectional {c_lbl}<->{p_lbl} crash/pressure rollback "
+                f"PASS [20/22]: bidirectional {c_lbl}<->{p_lbl} crash/pressure rollback "
                 f"(paired quiet grant SIGKILL before wake, 429 restriction + mid-flight SIGKILL recovery, {p_lbl} raw-text runtime_policy_digest fail-closed verified)"
             )
+
+        def _run_c21_22(base: Path):
+            def spool(binary, directory, command, *argv, error=None, ok=True):
+                result = run_json(
+                    binary, ["spool", command, "--spool-dir", str(directory), *argv],
+                    expect_ok=ok and error is None,
+                )
+                if error:
+                    check(result["error"]["code"] == error, f"expected {error}: {result}")
+                    return
+                check(result["type"] == f"spool_{command}", f"unexpected spool receipt: {result}")
+                return result["data"]
+
+            def hardening(directory, rid, foreign_proof):
+                secret = base / "spool-webhook.secret"
+                secret.write_text("ab" * 32 + "\n")
+                secret.chmod(0o600)
+                for path, error in (
+                    (foreign_proof, "spool_claim_file_exists"),
+                    (secret, "spool_claim_file_protected"),
+                ):
+                    original = path.read_bytes()
+                    spool(cand, directory, "claim", rid, "--claim-file", str(path), error=error)
+                    check(path.read_bytes() == original and not (directory / "claims" / rid).exists(),
+                          f"case 22: refused claim mutated {path.name} or published a claim")
+
+                missing = "11111111-1111-4111-8111-111111111111"
+                for target, error in ((missing, "spool_request_missing"), (rid, "spool_abandon_refused")):
+                    spool(cand, directory, "abandon", target, "--confirm", error=error)
+                    check(not (directory / "tombstones" / target).exists(), "case 22: spurious abandonment")
+
+                index = directory / "index" / f"{rid}.json"
+                original = index.read_bytes()
+                index.write_bytes(b"{")
+                try:
+                    for command in ("list", "poll", "health"):
+                        report = spool(cand, directory, command, ok=command != "poll")
+                        check(report["corrupt_entries"] >= 1, f"case 22: {command} hid corrupt index: {report}")
+                        if command == "poll":
+                            check(report["action"] == "corrupt", f"case 22: corrupt poll looked idle: {report}")
+                finally:
+                    index.write_bytes(original)
+
+                keep = directory / ".tmp" / "operator.tmp"
+                staged = directory / ".tmp" / ".req-1-1-0123456789abcdef.tmp"
+                for path in (keep, staged):
+                    path.write_bytes(b"old")
+                    os.utime(path, (1, 1))
+                gc = spool(cand, directory, "gc")
+                check(gc["pruned_tmp"] == 1 and not staged.exists() and keep.read_bytes() == b"old",
+                      f"case 22: GC did not distinguish staging from operator files: {gc}")
+                keep.unlink()
+
+            def publish(case, owner, worker, policy, foreign_proof=None):
+                directory = base / f"spool{case}"
+                settings = ("--preset", "polling", "--min-budget-seconds", "30",
+                            "--min-claim-seconds", "10", "--slot-on-timeout", policy)
+                meta = spool(owner, directory, "init", *settings)["meta"]
+                original = (directory / "spool.json").read_bytes()
+                check(meta["format_version"] == 1 and json.loads(original) == meta, f"case {case}: {meta}")
+                for binary in (worker, owner):
+                    check(spool(binary, directory, "init", *settings)["meta"] == meta
+                          and (directory / "spool.json").read_bytes() == original,
+                          f"case {case}: spool init changed metadata")
+
+                _, cfg, state = init_c_fixture(f"spool{case}", f"s{case}{run_tag[:8]}", {
+                    "capabilities": {
+                        "answer": {
+                            "mode": "active",
+                            "timeouts": {"model_seconds": 120},
+                            "preparation": {"max_attempts_per_work": 1},
+                            "model": {
+                                "harness": "spool", "executable": None, "provider": None,
+                                "model": "drill/answer", "reasoning": "off",
+                                "core_guidance_file": "answer-core.md",
+                                "spool": {
+                                    "dir": str(directory), "context_isolation": "procedural",
+                                    "tool_isolation": "none", "credential_separation": "none",
+                                },
+                            },
+                        },
+                        "judge": {"mode": "off"}, "mine": {"mode": "off"},
+                    },
+                })
+                selector = ["--config", str(cfg)]
+                for writer, reader, action in ((owner, worker, "pause"), (worker, owner, "resume")):
+                    run_json(writer, selector + ["config", "check"], expect_ok=True)
+                    run_json(writer, selector + [action], expect_ok=True)
+                    status = run_json(reader, selector + ["status"], expect_ok=True)["data"]
+                    check(status["initialized"] and status["paused"] == (action == "pause"),
+                          f"case {case}: journal did not preserve {action}")
+                con = sqlite3.connect(state / "state.sqlite3")
+                try:
+                    check(con.execute("SELECT version FROM control WHERE singleton=1").fetchone() == (5,),
+                          f"case {case}: journal format changed")
+                finally:
+                    con.close()
+
+                with c_lock:
+                    c_state["challenge_answered"] = False
+                proof = base / f"proof{case}"
+                with subprocess.Popen([owner, *selector, "run"], stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, text=True) as proc:
+                    try:
+                        request = wait_until(lambda: next((directory / "requests").glob("*.json"), None),
+                                             10, proc, f"case {case}: spool publication", 0.05)
+                        rid = request.stem
+                        digest = sha256_file(str(request))
+                        if foreign_proof is not None:
+                            hardening(directory, rid, foreign_proof)
+                        listing = spool(worker, directory, "list")
+                        item, = listing["requests"]
+                        poll = spool(worker, directory, "poll")
+                        health = spool(worker, directory, "health")
+                        check(item["request_id"] == poll["request_id"] == rid
+                              and item["task"] == poll["task"] == "answer"
+                              and item["payload_sha256"] == digest and poll["action"] == "wake"
+                              and health["active_requests"] == 1 and health["active_claims"] == 0
+                              and health["corrupt_entries"] == 0 and health["spool_id"] == meta["spool_id"],
+                              f"case {case}: inconsistent request discovery: {listing} {poll} {health}")
+                        claim = spool(worker, directory, "claim", rid, "--claim-file", str(proof))
+                        shown = spool(worker, directory, "show", rid, "--claim-file", str(proof))
+                        check(claim["payload_sha256"] == digest and shown == json.loads(request.read_bytes()),
+                              f"case {case}: claim did not bind the published payload")
+                        if case == 22:
+                            spool(prior, directory, "fail", rid, "--claim-file", str(proof))
+                            wait_until(lambda: (directory / "tombstones" / rid).exists() and not request.exists(),
+                                       5, proc, "case 22: candidate collection", 0.05)
+                    finally:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                return directory, original, rid, digest, proof
+
+            def verify_receipt(fixture, replay_binary, command, status, *extra):
+                directory, original, rid, digest, proof = fixture
+                response = directory / "responses" / f"{rid}.json"
+                tomb = directory / "tombstones" / rid
+                record = json.loads(response.read_bytes())
+                receipt = json.loads(tomb.read_bytes())
+                check(record["request_id"] == rid and receipt["task"] == "answer"
+                      and receipt["status"] == status and receipt["payload_sha256"] == record["payload_sha256"] == digest
+                      and receipt["response_sha256"] == record["response_sha256"],
+                      f"spool response/tombstone binding failed for {rid}: {receipt}")
+                args = (rid, "--claim-file", str(proof))
+                replay = spool(replay_binary, directory, command, *args, *extra)
+                check(replay["response_sha256"] == record["response_sha256"], f"replay digest changed: {rid}")
+                conflict = base / "conflict.txt"
+                conflict.write_text("conflicting response")
+                spool(replay_binary, directory, "respond", *args, "--response-file", str(conflict),
+                      error="spool_response_conflict")
+                listing = spool(prior, directory, "list")
+                repair = spool(prior, directory, "repair")
+                gc = spool(prior, directory, "gc")
+                health = spool(prior, directory, "health")
+                meta = json.loads(original)
+                check(not listing["requests"] and listing["active_claimed"] == 0
+                      and repair["terminalized_responses"] == 0 and gc["retained_tombstones"] == 1
+                      and health["active_requests"] == health["active_claims"] == health["corrupt_entries"] == 0
+                      and health["format_version"] == 1 and health["spool_id"] == meta["spool_id"]
+                      and health["profile_digest"] == meta["profile_digest"]
+                      and (directory / "spool.json").read_bytes() == original
+                      and json.loads(response.read_bytes()) == record and json.loads(tomb.read_bytes()) == receipt,
+                      f"prior failed to preserve terminal spool {rid}: {listing} {repair} {gc} {health}")
+
+            # Keep the first claim outstanding until the second spool refuses its proof.
+            first = publish(21, prior, cand, "free")
+            directory, _, rid, _, proof = first
+            spool(cand, directory, "repair")
+            check(spool(cand, directory, "health")["active_claims"] == 1,
+                  "case 21: repair discarded an unexpired claim after waiter SIGKILL")
+            second = publish(22, cand, prior, "hold", proof)
+            artifact = base / "answer.txt"
+            artifact.write_text("Alpha, beta and gamma form a sequence.")
+            spool(cand, directory, "respond", rid, "--claim-file", str(proof), "--response-file", str(artifact))
+            verify_receipt(first, prior, "respond", "late", "--response-file", str(artifact))
+            print(f"PASS [21/22]: {p_lbl}->{c_lbl} spool format 1, format-5 journal, dead-waiter repair and late response replay")
+            verify_receipt(second, cand, "fail", "done")
+            with c_lock:
+                check(c_state["post_hits"] == 0, "spool drill unexpectedly submitted an answer")
+            print(f"PASS [22/22]: {c_lbl}->{p_lbl} spool format 1, proof and secret protection, abandon refusal, corrupt index, safe GC and live collection")
 
         try:
             if run_17_18:
                 _run_c17_18()
-            if run_19_20:
+            if run_19_22:
                 _run_c19_20()
+                with tempfile.TemporaryDirectory(prefix=f"agmi-spool-{run_tag}-", dir=Path.home()) as spools:
+                    _run_c21_22(Path(spools))
         finally:
             c_srv_a.shutdown()
             c_srv_b.shutdown()

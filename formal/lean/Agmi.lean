@@ -8,4 +8,6 @@ import Agmi.Pacing
 import Agmi.ReadDemand
 import Agmi.Rebind
 import Agmi.Reconciliation
+import Agmi.SpoolArbiter
+import Agmi.StoreControl
 import Agmi.UpdatePolicy

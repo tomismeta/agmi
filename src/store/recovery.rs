@@ -199,6 +199,7 @@ struct TriageDiagnosticTail {
     last_outcome_reason: Option<&'static str>,
     last_outcome_source: Option<&'static str>,
     category_history: Vec<String>,
+    corrupt_evidence_count: u8,
     observations_ordered: bool,
     last_observed_at: Option<i64>,
 }
@@ -324,6 +325,11 @@ struct AckCandidate {
     binding_revision: Option<i64>,
 }
 
+fn recovery_config(path: &Path) -> Result<(Config, String)> {
+    let bytes = Config::read_file_bytes(path)?;
+    Ok((Config::parse_bytes(path, &bytes, false)?, digest(bytes)))
+}
+
 pub fn recovery_refusal_with_guard(
     config_path: &Path,
     operation: i64,
@@ -331,10 +337,9 @@ pub fn recovery_refusal_with_guard(
     guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
     let _configuration = crate::admin::lock_config_directory(config_path)?;
-    let config = Config::load_metadata(config_path)?;
+    let (config, revision) = recovery_config(config_path)?;
     let store = Store::read_only(&config)?.context("journal not initialized")?;
     store.routing_change_allowed(&config)?;
-    let revision = digest(Config::read_file_bytes(config_path)?);
     let (mut preview, audit) = {
         let snapshot = store.db.unchecked_transaction()?;
         let out = Store::refusal_preview(&snapshot, operation, &revision)?;
@@ -370,8 +375,7 @@ pub fn recovery_refusal_with_guard(
 
 pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Result<Value> {
     let _configuration = crate::admin::lock_config_directory(config_path)?;
-    let config = Config::load_metadata(config_path)?;
-    let revision = digest(Config::read_file_bytes(config_path)?);
+    let (config, revision) = recovery_config(config_path)?;
     if apply.is_some_and(|expected| expected["config_revision"].as_str() != Some(revision.as_str()))
     {
         return Err(RefusalRecoveryError("refusal_recovery_conflict").into());
@@ -407,9 +411,9 @@ pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Resul
         return Err(RefusalRecoveryError("identity_evidence_changed").into());
     }
     drop(store);
-    let (_account, mut store) = AccountLock::acquire(&config)
-        .map_err(|error| error.context(RefusalRecoveryError("doctor_account_unavailable")))?;
-    let _gate = AccountAdmissionGuard::acquire(&config)?;
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(&config)
+        .context(RefusalRecoveryError("doctor_account_unavailable"))?;
+    store.routing_change_allowed(&config)?;
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
     let mut failure = None;
@@ -740,9 +744,9 @@ impl Store {
         let mut rows = stmt.query([ep])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let Ok(Some(op)) = self.operation(id) else {
-                continue;
-            };
+            let op = self
+                .operation(id)?
+                .with_context(|| format!("answer operation #{id} missing"))?;
             let submitted_answer = op
                 .payload
                 .as_ref()
@@ -756,26 +760,25 @@ impl Store {
             {
                 continue;
             }
-            let Ok(origin_id) = self.payload_origin_operation_id(id) else {
+            let lineage = Self::payload_reuse_lineage_in(&self.db, id)?;
+            if !lineage.complete || lineage.cycle {
                 continue;
-            };
+            }
+            let origin_id = lineage.root_id;
             let origin_op = if origin_id == id {
                 None
             } else {
-                let Ok(Some(origin)) = self.operation(origin_id) else {
-                    continue;
-                };
-                Some(origin)
+                Some(
+                    self.operation(origin_id)?
+                        .with_context(|| format!("answer origin #{origin_id} missing"))?,
+                )
             };
             let is_answerloop_origin = Self::is_answerloop_operation_in(&self.db, origin_id)?;
             let effective_guidance: Option<(String, String, String, String)> =
                 if is_answerloop_origin {
-                    if !matches!(self.answerloop_run(origin_id), Ok(Some(_))) {
-                        continue;
-                    }
-                    let Ok(mats) = self.answerloop_materials_by_role(origin_id) else {
-                        continue;
-                    };
+                    self.answerloop_run(origin_id)?
+                        .with_context(|| format!("AnswerLoop run #{origin_id} missing"))?;
+                    let mats = self.answerloop_materials_by_role(origin_id)?;
                     let core = mats
                         .get("guidance_core")
                         .and_then(|v| v.as_deref())
@@ -2422,8 +2425,9 @@ impl Store {
              JOIN operation_evidence e ON e.operation_id=o.id
              WHERE o.state='prelaunch_failed'
                AND e.model_attempt IS NOT NULL
-               AND json_valid(e.model_attempt)
-               AND ({failure_ts_expr}) BETWEEN ?1 AND ?2",
+               AND CASE WHEN json_valid(e.model_attempt)
+                        THEN ({failure_ts_expr}) BETWEEN ?1 AND ?2
+                        ELSE o.updated_at BETWEEN ?1 AND ?2 END",
         ))?;
         struct Group {
             attempts: u64,
@@ -2431,6 +2435,7 @@ impl Store {
             last_at: i64,
         }
         let mut groups = std::collections::BTreeMap::<(&'static str, &'static str), Group>::new();
+        let mut corrupt = 0_u64;
         let mut rows = stmt.query(params![cutoff, checked_at])?;
         while let Some(r) = rows.next()? {
             let kind_raw: String = r.get(0)?;
@@ -2439,6 +2444,7 @@ impl Store {
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             else {
+                corrupt += 1;
                 continue;
             };
             let Some(failure_at) = model_json
@@ -2485,7 +2491,7 @@ impl Store {
                 .then_with(|| a.0.cmp(&b.0))
         });
         storms.truncate(MAX_PRELAUNCH_STORMS);
-        Ok(storms
+        let mut rows: Vec<_> = storms
             .into_iter()
             .map(|((kind, reason), g)| {
                 json!({
@@ -2497,7 +2503,11 @@ impl Store {
                     "window_seconds": PRELAUNCH_STORM_WINDOW_SECONDS,
                 })
             })
-            .collect())
+            .collect();
+        if corrupt > 0 {
+            rows.push(json!({"corrupt_evidence_count":corrupt}));
+        }
+        Ok(rows)
     }
 
     fn build_triage_diagnostic_tail(
@@ -2516,7 +2526,17 @@ impl Store {
         type UndatedEntry = (u8, Option<u16>, Option<&'static str>, Option<&'static str>);
         let mut dated: Vec<DatedEntry> = Vec::new();
         let mut undated: Vec<UndatedEntry> = Vec::new();
-        if let Some(ev) = evidence_raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) {
+        let mut corrupt_evidence_count = 0;
+        let mut parse = |raw: &str| {
+            let parsed = serde_json::from_str::<Value>(raw)
+                .ok()
+                .filter(Value::is_object);
+            if parsed.is_none() {
+                corrupt_evidence_count += 1;
+            }
+            parsed
+        };
+        if let Some(ev) = evidence_raw.and_then(&mut parse) {
             let st = ev["status"].as_u64().and_then(|s| u16::try_from(s).ok());
             let err_cat = ev["error_category"]
                 .as_str()
@@ -2547,7 +2567,7 @@ impl Store {
                 }
             }
         }
-        if let Some(ma) = model_attempt_raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        if let Some(ma) = model_attempt_raw.and_then(parse)
             && ma.pointer("/completion/outcome").and_then(Value::as_str) != Some("captured")
         {
             let ts = ma
@@ -2628,7 +2648,8 @@ impl Store {
             last_outcome_reason: last_outcome,
             last_outcome_source: last_outcome_src,
             category_history: history,
-            observations_ordered,
+            corrupt_evidence_count,
+            observations_ordered: observations_ordered && corrupt_evidence_count == 0,
             last_observed_at,
         }
     }
@@ -2882,6 +2903,9 @@ impl Store {
                         "category_history": tail.category_history,
                         "observations_ordered": tail.observations_ordered,
                     });
+                    if tail.corrupt_evidence_count != 0 {
+                        item["corrupt_evidence_count"] = json!(tail.corrupt_evidence_count);
+                    }
                     if let Some(err_source) = tail.last_error_source {
                         item["last_error_source"] = json!(err_source);
                     }
@@ -3358,11 +3382,11 @@ impl Store {
             at,
             true,
             if current_bound_retired_404 > 0 && current_bound_active == 0 {
-                "Bound job(s) retired after 14d+ HTTP 404; automatic background polling has stopped (0 automatic polls; ledger state remains immutable and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+                "Bound job(s) retired after 14d+ HTTP 404; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             } else if current_bound_retired_404 > 0 {
-                "Active bound operations remain eligible for background polling, while retired 14d+ HTTP 404 bound jobs have stopped automatic background polling (0 automatic polls; ledger state remains immutable and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+                "Active bound operations remain eligible for background polling; retired 14d+ HTTP 404 jobs have 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             } else {
-                "Bound to a remote job_id/txid; controller polls automatically or inspect with `agmi recover resolve --operation <id>`."
+                "Bound to a remote job_id/txid; controller polls automatically. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             },
         )?;
         current_bound_json["missing_job_retired_count"] = json!(current_bound_retired_404);
@@ -3379,11 +3403,11 @@ impl Store {
             at,
             true,
             if historical_bound_retired_404 > 0 && historical_bound_active == 0 {
-                "Older epoch bound operations retired after 14d+ HTTP 404; automatic background polling has stopped (0 automatic polls; ledger state remains immutable 'unknown'/'queued' and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+                "Older epoch bound jobs retired after 14d+ HTTP 404; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             } else if historical_bound_retired_404 > 0 {
-                "Older epoch bound operations: active bound jobs remain eligible for background polling, while retired 14d+ HTTP 404 bound jobs have stopped automatic background polling (0 automatic polls; ledger state remains immutable 'unknown'/'queued' and routing fence stays active). Explicit `agmi recover resolve --operation <id>` remains available on demand (never replays)."
+                "Older epoch active jobs remain eligible for background polling; retired 14d+ HTTP 404 jobs have 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             } else {
-                "Older epoch bound operation; background polling or `agmi recover resolve --operation <id>` can reconcile if upstream retains it."
+                "Older epoch bound operation; background polling may reconcile if upstream retains it. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             },
         )?;
         historical_bound_json["missing_job_retired_count"] = json!(historical_bound_retired_404);
@@ -3408,7 +3432,7 @@ impl Store {
             has_links,
             at,
             true,
-            "Historical confirmed transaction past the checkpoint settlement window; automatic receipt polling stopped while ledger state stays immutable 'confirmed'. Use `agmi recover resolve --operation <id>` for an explicit same-route receipt check (never replays).",
+            "Historical confirmed transaction past the checkpoint settlement window; automatic receipt polling stopped, ledger remains confirmed. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; same-route network read, may write the journal, never replays.",
         )?;
         settlement_window_closed_json["settlement_window_closed"] = json!(true);
         settlement_window_closed_json["automatic_eligible"] = json!(false);

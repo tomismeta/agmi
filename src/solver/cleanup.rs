@@ -5,7 +5,7 @@ enum Cleanup {
     Remove(PathBuf),
     #[cfg(test)]
     Pause(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>),
-    Drain(tokio::sync::oneshot::Sender<(tokio::time::Instant, std::io::Result<()>)>),
+    Drain(tokio::sync::oneshot::Sender<(tokio::time::Instant, std::io::Result<u64>)>),
 }
 
 // Shutdown must inspect an uninitialized worker without starting a thread on
@@ -65,7 +65,9 @@ fn worker() -> Result<&'static mpsc::Sender<Cleanup>> {
                             }
                             Cleanup::Drain(reply) => {
                                 let ack_at = tokio::time::Instant::now();
-                                let result = failure.take().map_or(Ok(()), Err);
+                                let result = failure
+                                    .take()
+                                    .map_or_else(|| Ok(OUTSTANDING.load(Ordering::Acquire)), Err);
                                 if let Err((_, Err(error))) = reply.send((ack_at, result)) {
                                     failure = Some(error);
                                 }
@@ -99,18 +101,17 @@ pub(crate) async fn drain_native_cleanup_until(deadline: tokio::time::Instant) -
         worker
             .send(Cleanup::Drain(sender))
             .map_err(|_| anyhow::anyhow!("native cleanup worker stopped"))?;
-        let ack_at = match tokio::time::timeout_at(deadline, receiver).await {
+        let (ack_at, outstanding) = match tokio::time::timeout_at(deadline, receiver).await {
             Ok(result) => {
                 let (ack_at, io_result) = result.context("native cleanup acknowledgement lost")?;
-                io_result?;
-                ack_at
+                (ack_at, io_result?)
             }
             Err(_) => return Ok(false),
         };
         if ack_at > deadline || tokio::time::Instant::now() > deadline {
             return Ok(false);
         }
-        if OUTSTANDING.load(Ordering::Acquire) == 0 {
+        if outstanding == 0 && OUTSTANDING.load(Ordering::Acquire) == 0 {
             return Ok(tokio::time::Instant::now() <= deadline);
         }
         if tokio::time::Instant::now() >= deadline {

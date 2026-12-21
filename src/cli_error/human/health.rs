@@ -1,12 +1,14 @@
 use super::common::{
-    anchor_ui, epoch_label, fmt_opt_bool, format_operational_disposition, join_slice, opt_u64,
-    render_answerloop_strip, render_origin_delivery, render_origin_delivery_windows,
-    render_request_activity,
+    anchor_ui, fmt_opt_bool, format_operational_disposition, opt_u64, render_answerloop_strip,
+    render_findings, render_origin_delivery, render_origin_delivery_windows, render_pressure,
+    render_request_activity, severity,
 };
 use super::doctor::render_diagnostic_tail;
-use super::{render_actions, sanitized_step};
 use crate::cli_error::ui::Ui;
-use crate::cli_error::views::{self, HealthSummaryView, HealthView, StatusView};
+use crate::cli_error::views::{
+    self, HealthSummaryView, HealthView, OperationalDispositionView, StatusView,
+    UncertaintySummaryView,
+};
 use agmi::capability::LaneId;
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -26,18 +28,22 @@ fn short_revision(rev: &str) -> Option<&str> {
 pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
     let view: StatusView = views::from_value(data);
     let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
-    let op_status = view.diag.operational.status.as_deref().unwrap_or("unknown");
+    let op_status = severity(
+        data["severity"]
+            .as_str()
+            .or(view.diag.operational.status.as_deref())
+            .unwrap_or("unknown"),
+    );
     let sampled_part = view.diag.sampled_at.map_or_else(String::new, |ts| {
         format!(" · sampled {}", ui.format_datetime(ts))
     });
     let _ = writeln!(
         out,
-        "{} [{}] initialized={} paused={}{}{} {}",
+        "{} [{}] initialized={} paused={}{} {}",
         ui.bold("Local status:"),
         ui.status_badge(op_status),
         fmt_opt_bool(view.initialized),
         fmt_opt_bool(view.paused),
-        epoch_label(&view.diag.current_epoch, "status unknown"),
         sampled_part,
         ui.dim("(local evidence only)")
     );
@@ -69,14 +75,6 @@ pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
         "Operational: {} ({detail}).",
         ui.status_badge(op_status)
     );
-    if let Some(disp) = view
-        .diag
-        .operational_disposition
-        .as_ref()
-        .and_then(format_operational_disposition)
-    {
-        let _ = writeln!(out, "Disposition: {disp}");
-    }
     if let Some(rev) = view
         .diag
         .effective_runtime
@@ -91,16 +89,21 @@ pub(super) fn render_status(out: &mut String, data: &Value, ui: &Ui) {
         };
         let _ = writeln!(
             out,
-            "Runtime revision: {rev} (compare with `agmi config check`; reload={reload})"
+            "Effective runtime revision: {rev} · reload={reload}. Compare full effective_runtime.revision with `agmi config check` effective_revision; per-call application unverified."
         );
     }
-    render_diagnostic_tail(out, &view.diag, ui, None, false);
+    render_diagnostic_tail(out, &view.diag, ui, None);
 }
 
 pub(super) fn render_status_brief(out: &mut String, data: &Value, ui: &Ui) {
     let view: StatusView = views::from_value(data);
     let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
-    let op_status = view.diag.operational.status.as_deref().unwrap_or("unknown");
+    let op_status = severity(
+        data["severity"]
+            .as_str()
+            .or(view.diag.operational.status.as_deref())
+            .unwrap_or("unknown"),
+    );
     let hb = view.heartbeat_age_seconds.map_or_else(
         || "unknown".to_owned(),
         |s| format!("{} ago", Ui::format_duration(s)),
@@ -111,7 +114,7 @@ pub(super) fn render_status_brief(out: &mut String, data: &Value, ui: &Ui) {
         .revision
         .as_deref()
         .and_then(short_revision)
-        .map_or_else(String::new, |r| format!(" · rev {r}"));
+        .map_or_else(String::new, |r| format!(" · effective config {r}"));
     if view.initialized == Some(false) {
         let _ = writeln!(
             out,
@@ -120,15 +123,21 @@ pub(super) fn render_status_brief(out: &mut String, data: &Value, ui: &Ui) {
             ui.status_badge(op_status),
             fmt_opt_bool(view.paused)
         );
+        render_findings(
+            out,
+            &view.diag.issues,
+            &view.diag.warnings,
+            view.diag.issue_count,
+            ui,
+        );
         return;
     }
     let _ = writeln!(
         out,
-        "{} [{}] paused={}{} · heartbeat {hb}{rev_part}",
+        "{} [{}] paused={} · heartbeat {hb}{rev_part}",
         ui.bold("Status:"),
         ui.status_badge(op_status),
         fmt_opt_bool(view.paused),
-        epoch_label(&view.diag.current_epoch, "unknown"),
     );
     for lane in LaneId::NAMES {
         let comp = view.diag.components.component(lane);
@@ -145,8 +154,14 @@ pub(super) fn render_status_brief(out: &mut String, data: &Value, ui: &Ui) {
             })
             .or(comp.mode.as_deref())
             .unwrap_or("?");
-        let state = comp.state.as_deref().unwrap_or("?");
-        let progress = work.progress.as_deref().unwrap_or("?");
+        let (state, progress) = if work.assignment_only(lane) {
+            ("warning", "review this assignment only")
+        } else {
+            (
+                comp.state.as_deref().unwrap_or("unknown"),
+                work.progress.as_deref().unwrap_or("unknown"),
+            )
+        };
         let mut detail = String::new();
         if lane == "answer"
             && let Some(al) = &work.answerloop
@@ -173,33 +188,30 @@ pub(super) fn render_status_brief(out: &mut String, data: &Value, ui: &Ui) {
         let _ = writeln!(
             out,
             "  {lane:<6} {mode:<9} {}/{progress}{detail}",
-            ui.status_badge(state)
+            ui.status_badge(severity(state))
         );
     }
-    if let Some(list) = join_slice(&view.diag.issues, ", ") {
-        let _ = writeln!(out, "Issues: {}", ui.err(&list));
+    if let Some(activity) = &view.diag.request_activity {
+        render_pressure(out, activity, ui);
     }
+    render_findings(
+        out,
+        &view.diag.issues,
+        &view.diag.warnings,
+        view.diag.issue_count,
+        ui,
+    );
 }
 
 pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     let view: HealthView = views::from_value(data);
     let ui = &anchor_ui(view.diag.sampled_at.or(view.diag.checked_at), ui);
-    let auto_wait_only = view.diag.healthy == Some(false)
-        && view.diag.components.controller.state.as_deref() == Some("ok")
-        && view.diag.intervention.status.as_deref() == Some("automatic_recovery");
-    let verdict = match view.diag.healthy {
-        Some(true) => ui.ok("healthy"),
-        Some(false)
-            if auto_wait_only
-                && view.diag.intervention.reason.as_deref()
-                    == Some("uncertain_answer_retry_delay") =>
-        {
-            ui.warn("waiting on automatic policy retry")
-        }
-        Some(false) if auto_wait_only => ui.warn("degraded (waiting automatically)"),
-        Some(false) => ui.err("attention required"),
-        None => ui.warn("unknown evidence"),
-    };
+    let verdict = ui.status_badge(severity(
+        data["severity"]
+            .as_str()
+            .or(view.diag.operational.status.as_deref())
+            .unwrap_or("unknown"),
+    ));
     let sampled_part = view.diag.sampled_at.map_or_else(String::new, |ts| {
         format!(" · sampled {}", ui.format_datetime(ts))
     });
@@ -217,11 +229,6 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
             ui.dim("(local evidence only)")
         );
     }
-    let _ = writeln!(
-        out,
-        "Operational: {}",
-        ui.status_badge(view.diag.operational.status.as_deref().unwrap_or("unknown"))
-    );
 
     let ctrl_state = view
         .diag
@@ -252,7 +259,7 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         out,
         "  {}         controller={} · disk={disk} · reload={reload}",
         ui.bold("Local:"),
-        ui.status_badge(ctrl_state)
+        ui.status_badge(severity(ctrl_state))
     );
     if let Some(rev) = view
         .diag
@@ -261,7 +268,7 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         .as_deref()
         .and_then(short_revision)
     {
-        let _ = write!(out, " · revision={rev}");
+        let _ = write!(out, " · effective config revision={rev}");
     }
     if let Some(fault) = view
         .diag
@@ -346,465 +353,82 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Upstream:"),
     );
 
-    let eff = opt_u64(
-        view.diag
-            .risk
-            .unresolved_effects
-            .or(view.diag.participation.unresolved_count),
-        "unknown",
-    );
-    let mdl = opt_u64(view.diag.risk.unresolved_model_attempts, "unknown");
-    let bg = opt_u64(
-        view.diag.risk.background_remote_work.or_else(|| {
-            view.diag
-                .pending_work_totals
-                .as_ref()
-                .and_then(|p| p.nonblocking_background)
-        }),
-        "unknown",
-    );
-    let risk_tags: Vec<&str> = [
-        "historical_outcome_uncertain",
-        "acknowledged_historical_uncertainty",
-        "settlement_window_closed",
-    ]
-    .into_iter()
-    .filter(|tag| view.diag.warnings.iter().any(|v| v.as_str() == *tag))
-    .collect();
-    let _ = write!(
+    render_diagnostic_tail(out, &view.diag, ui, None);
+}
+
+pub(super) fn render_uncertainty(
+    out: &mut String,
+    summary: Option<&UncertaintySummaryView>,
+    effects: Option<u64>,
+    models: Option<u64>,
+    background: Option<u64>,
+    closed: Option<u64>,
+    disposition: Option<&OperationalDispositionView>,
+) {
+    let effects = summary.and_then(|s| s.unresolved_effects).or(effects);
+    let models = summary.and_then(|s| s.unresolved_model_attempts).or(models);
+    let confirmed = summary.and_then(|s| s.awaiting_checkpoint_finality);
+    let total = summary
+        .and_then(|s| s.total_tracked)
+        .or_else(|| disposition?.total);
+    let count = |n| opt_u64(n, "unknown");
+    let _ = writeln!(
         out,
-        "  {} unresolved_effects={eff} · model_attempts={mdl} · retained_background={bg} (nonblocking remote ops, not active polls)",
-        ui.bold("Retained risk:")
+        "Tracked: {} = {} unresolved remote effects + {} unresolved model attempts + {} confirmed awaiting checkpoint finality",
+        count(total),
+        count(effects),
+        count(models),
+        count(confirmed)
     );
-    if !risk_tags.is_empty() {
-        let _ = write!(out, " · notes={}", risk_tags.join(","));
-    }
-    let _ = writeln!(out);
-    if let Some(disp) = view
-        .diag
-        .risk
-        .operational_disposition
-        .as_ref()
-        .or(view.diag.operational_disposition.as_ref())
-        .and_then(format_operational_disposition)
-    {
-        let _ = writeln!(out, "  {} {disp}", ui.bold("Disposition:  "));
-    }
-    if view
-        .diag
-        .warnings
-        .iter()
-        .any(|w| w == "settlement_window_closed")
-        || (view.diag.current_epoch.answered == Some(true)
-            && view.diag.risk.unresolved_effects.is_some_and(|n| n > 0))
-    {
+    if confirmed.is_some_and(|n| n > 0) || closed.is_some_and(|n| n > 0) {
+        let pollable = confirmed.zip(closed).and_then(|(n, c)| n.checked_sub(c));
         let _ = writeln!(
             out,
-            "  {}     answered != included (awaiting checkpoint) != final (checkpoint-final) != settled (close report)",
-            ui.dim("Lifecycle:")
+            "Confirmed: {} eligible for checkpoint polling · {} settlement window closed (retained, not final)",
+            count(pollable),
+            count(closed)
         );
     }
-    render_diagnostic_tail(out, &view.diag, ui, None, true);
-}
-
-fn ctrl_component_ok_or_identity_only(view: &HealthSummaryView) -> bool {
-    let comp = view
-        .controller
-        .component_state
-        .as_deref()
-        .unwrap_or("unknown");
-    if comp == "ok" {
-        return true;
+    if let Some(text) = disposition.and_then(format_operational_disposition) {
+        let _ = writeln!(
+            out,
+            "Disposition: {text} · mutually exclusive; review is not necessarily a fence"
+        );
+    } else if total.is_some_and(|n| n > 0) {
+        out.push_str("Disposition: unavailable.\n");
     }
-    if comp != "unknown" {
-        return false;
+    if total != Some(0) || background.is_some_and(|n| n > 0) {
+        let _ = writeln!(
+            out,
+            "Investigation (overlapping): reviewable vs other records in `agmi recover triage` · active reads in `agmi reads`."
+        );
+        let _ = writeln!(
+            out,
+            "Fresh-work impact (overlapping): {} nonblocking remote records, not active polls. Inspect `agmi operations list --outstanding`.",
+            count(background)
+        );
     }
-    let identity_non_rejected = matches!(
-        view.participation.hosted_identity.as_deref(),
-        Some("unavailable" | "unobserved" | "invalid_response")
-    );
-    let reasons_identity_only = view.controller.component_reasons.iter().all(|r| {
-        matches!(
-            r.as_str(),
-            "hosted_identity_unavailable"
-                | "hosted_identity_unobserved"
-                | "hosted_identity_invalid_response"
-        )
-    });
-    identity_non_rejected && reasons_identity_only
-}
-
-fn ctrl_upstream_ok(view: &HealthSummaryView) -> bool {
-    let state = view.controller.state.as_deref().unwrap_or("unknown");
-    ctrl_component_ok_or_identity_only(view)
-        && state != "stopped"
-        && state != "unknown"
-        && view
-            .controller
-            .run_mode
-            .as_deref()
-            .is_none_or(|m| m == "continuous")
-        && view.controller.owner.as_deref() != Some("unknown")
-        && view.controller.reload_blocked != Some(true)
-}
-
-fn is_automatic_policy_retry_wait(view: &HealthSummaryView) -> bool {
-    if view.healthy != Some(false) || !ctrl_upstream_ok(view) {
-        return false;
-    }
-    let has_policy_retry_lane = LaneId::NAMES.iter().any(|l| {
-        view.participation.lanes.get(*l).is_some_and(|info| {
-            info.intervention.as_deref() == Some("automatic_recovery")
-                && matches!(
-                    info.reason.as_deref(),
-                    Some("uncertain_answer_retry_delay" | "account_uncertainty_grace")
-                )
-        })
-    });
-    if !has_policy_retry_lane {
-        return false;
-    }
-    let all_non_ok_lanes_automatic = LaneId::NAMES.iter().all(|l| {
-        view.participation.lanes.get(*l).is_none_or(|info| {
-            matches!(info.state.as_deref(), Some("ok" | "disabled") | None)
-                || info.intervention.as_deref() == Some("automatic_recovery")
-        })
-    });
-    if !all_non_ok_lanes_automatic {
-        return false;
-    }
-    view.issues.iter().all(|i| {
-        matches!(
-            i.as_str(),
-            "uncertain_answer_retry_delay"
-                | "account_uncertainty_grace"
-                | "operation_retry_minimum"
-                | "operation_backoff"
-                | "admission_blocked"
-                | "current_epoch_unanswered"
-                | "shared_server_restriction"
-                | "api_dependency_unavailable"
-                | "challenge_observation_stale"
-                | "retained_legacy_floor"
-        )
-    })
-}
-
-fn is_automatic_upstream_wait(view: &HealthSummaryView) -> bool {
-    view.healthy == Some(false)
-        && ctrl_upstream_ok(view)
-        && view.participation.status.as_deref() == Some("degraded_waiting_automatically")
-}
-
-fn is_unmanaged_or_oneshot_heartbeat_ok(view: &HealthSummaryView) -> bool {
-    let unmanaged_or_oneshot = view.controller.process_reason.as_deref()
-        == Some("unmanaged_installation")
-        || view
-            .controller
-            .run_mode
-            .as_deref()
-            .is_some_and(|m| m != "continuous")
-        || (view.controller.owner.as_deref() == Some("unknown")
-            && view.controller.state.as_deref() == Some("running"));
-    unmanaged_or_oneshot
-        && ctrl_component_ok_or_identity_only(view)
-        && view.controller.heartbeat_age_seconds.is_some()
-        && view.controller.state.as_deref() != Some("stopped")
-        && view.controller.reload_blocked != Some(true)
-}
-
-fn non_continuous_process_label(view: &HealthSummaryView) -> &'static str {
-    if view.controller.run_mode.as_deref() == Some("once") {
-        "one-shot process"
-    } else {
-        "unmanaged process"
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UpstreamDegradedKind {
-    Outage,
-    Restriction,
-    StaleEvidence,
-}
-
-fn upstream_degraded_kind(view: &HealthSummaryView) -> Option<UpstreamDegradedKind> {
-    let ctrl_healthy = ctrl_upstream_ok(view) || is_unmanaged_or_oneshot_heartbeat_ok(view);
-    if view.healthy != Some(false) || is_automatic_upstream_wait(view) || !ctrl_healthy {
-        return None;
-    }
-    let has_any_blocked = LaneId::NAMES.iter().any(|l| {
-        view.participation
-            .lanes
-            .get(*l)
-            .is_some_and(|info| info.state.as_deref() == Some("blocked"))
-            || view.components.component(l).state.as_deref() == Some("blocked")
-    });
-    if LaneId::NAMES.iter().any(|l| {
-        let info = view.participation.lanes.get(*l);
-        let comp = view.components.component(l);
-        let lane_reasons: &[String] = info
-            .filter(|i| !i.reasons.is_empty())
-            .map_or(comp.reasons.as_slice(), |i| i.reasons.as_slice());
-        let lane_operator =
-            info.is_some_and(|i| i.intervention.as_deref() == Some("operator_required"));
-        let lane_upstream_blocked = info.is_some_and(|i| {
-            i.intervention.as_deref() == Some("automatic_recovery")
-                && matches!(
-                    i.reason.as_deref(),
-                    Some(
-                        "shared_server_restriction" | "api_dependency_unavailable" | "read_backoff"
-                    )
-                )
-        });
-        let comp_upstream_blocked = !lane_reasons.is_empty()
-            && lane_reasons.iter().all(|r| {
-                matches!(
-                    r.as_str(),
-                    "shared_server_restriction"
-                        | "api_dependency_unavailable"
-                        | "hosted_identity_unavailable"
-                        | "admission_blocked"
-                )
-            })
-            && lane_reasons.iter().any(|r| {
-                matches!(
-                    r.as_str(),
-                    "shared_server_restriction"
-                        | "api_dependency_unavailable"
-                        | "hosted_identity_unavailable"
-                )
-            });
-        let lane_blocked_locally = info.is_some_and(|i| {
-            i.state.as_deref() == Some("blocked")
-                && !lane_upstream_blocked
-                && !comp_upstream_blocked
-        });
-        let comp_blocked_locally =
-            comp.state.as_deref() == Some("blocked") && !comp_upstream_blocked;
-        lane_operator || lane_blocked_locally || comp_blocked_locally
-    }) {
-        return None;
-    }
-    let cold_start_challenge = view.issues.iter().any(|i| i == "challenge_unobserved");
-    if view.issues.is_empty()
-        || !view.issues.iter().all(|i| {
-            matches!(
-                i.as_str(),
-                "api_dependency_unavailable"
-                    | "shared_server_restriction"
-                    | "admission_blocked"
-                    | "challenge_observation_stale"
-                    | "challenge_unobserved"
-                    | "work_evidence_unavailable"
-                    | "hosted_identity_unavailable"
-                    | "hosted_identity_unobserved"
-                    | "hosted_identity_invalid_response"
-            ) || (cold_start_challenge && i == "answer_evidence_unavailable")
-        })
-    {
-        return None;
-    }
-    let has_outage = view.issues.iter().any(|i| {
-        matches!(
-            i.as_str(),
-            "api_dependency_unavailable" | "hosted_identity_unavailable"
-        )
-    });
-    if has_outage {
-        Some(UpstreamDegradedKind::Outage)
-    } else if view.issues.iter().any(|i| i == "shared_server_restriction") {
-        Some(UpstreamDegradedKind::Restriction)
-    } else if !has_any_blocked
-        && LaneId::NAMES.iter().all(|l| {
-            view.participation.lanes.get(*l).is_none_or(|info| {
-                matches!(
-                    info.state.as_deref(),
-                    Some("ok" | "disabled" | "unknown") | None
-                )
-            }) && matches!(
-                view.components.component(l).state.as_deref(),
-                Some("ok" | "disabled" | "unknown") | None
-            )
-        })
-        && view.issues.iter().any(|i| {
-            matches!(
-                i.as_str(),
-                "challenge_observation_stale"
-                    | "challenge_unobserved"
-                    | "hosted_identity_unobserved"
-                    | "hosted_identity_invalid_response"
-            )
-        })
-        && view.issues.iter().all(|i| {
-            matches!(
-                i.as_str(),
-                "challenge_observation_stale"
-                    | "challenge_unobserved"
-                    | "work_evidence_unavailable"
-                    | "hosted_identity_unobserved"
-                    | "hosted_identity_invalid_response"
-            ) || (cold_start_challenge && i == "answer_evidence_unavailable")
-        })
-    {
-        Some(UpstreamDegradedKind::StaleEvidence)
-    } else {
-        None
-    }
-}
-
-fn summary_wait_deadline(view: &HealthSummaryView, ui: &Ui) -> Option<i64> {
-    if let Some(until) = view
-        .next_actions
-        .iter()
-        .find(|s| s["kind"] == "wait")
-        .and_then(|s| s["until"].as_i64())
-    {
-        return Some(until);
-    }
-    LaneId::NAMES
-        .iter()
-        .filter_map(|l| {
-            let info = view.participation.lanes.get(*l)?;
-            (info.intervention.as_deref() == Some("automatic_recovery"))
-                .then_some(info.next_at)
-                .flatten()
-                .filter(|ts| *ts > ui.now_unix)
-        })
-        .min()
-        .or_else(|| {
-            LaneId::NAMES
-                .iter()
-                .filter_map(|l| {
-                    view.participation
-                        .lanes
-                        .get(*l)
-                        .and_then(|info| info.next_at)
-                })
-                .min()
-        })
-}
-
-pub(super) fn summary_binding_axis(view: &HealthSummaryView, ui: &Ui) -> String {
-    if view.healthy == Some(true) {
-        return if view.historical_reconciliation.status.as_deref() == Some("needs_triage") {
-            "Retained risk · review triage (no replay)"
-        } else if view.attention_required == Some(true) {
-            "Retained risk · no urgent operator action"
-        } else {
-            "no operator action"
-        }
-        .to_owned();
-    }
-    if view.healthy.is_none() {
-        return "Evidence unknown · inspect host".to_owned();
-    }
-    if is_automatic_policy_retry_wait(view) {
-        return match summary_wait_deadline(view, ui) {
-            Some(ts) => format!(
-                "Automatic policy retry wait · next {} · no operator action",
-                ui.format_ts(ts)
-            ),
-            None => "Automatic policy retry wait · no operator action".to_owned(),
-        };
-    }
-    if is_automatic_upstream_wait(view) {
-        return match summary_wait_deadline(view, ui) {
-            Some(ts) => format!(
-                "Upstream wait · next {} · no operator action",
-                ui.format_ts(ts)
-            ),
-            None if view.participation.wait_kind.as_deref() == Some("active_in_flight") => {
-                "Upstream request in flight · awaiting bounded response · no operator action"
-                    .to_owned()
-            }
-            None => "Upstream wait · automatic recovery · no operator action".to_owned(),
-        };
-    }
-    if view.issues.iter().any(|i| {
-        matches!(
-            i.as_str(),
-            "lane_control_state_missing" | "lane_control_continuity"
-        )
-    }) {
-        return "Authority continuity broken · preserve files and run agmi recover rebind"
-            .to_owned();
-    }
-    match upstream_degraded_kind(view) {
-        Some(UpstreamDegradedKind::Outage) => {
-            return if !ctrl_upstream_ok(view) {
-                format!(
-                    "Upstream unavailable · controller heartbeat recent ({})",
-                    non_continuous_process_label(view)
-                )
-            } else {
-                "Sustained upstream outage · automatic retry active".to_owned()
-            };
-        }
-        Some(UpstreamDegradedKind::Restriction) => {
-            return if !ctrl_upstream_ok(view) {
-                format!(
-                    "Upstream retry restriction · controller heartbeat recent ({})",
-                    non_continuous_process_label(view)
-                )
-            } else {
-                "Upstream retry restriction · automatic retry active".to_owned()
-            };
-        }
-        Some(UpstreamDegradedKind::StaleEvidence) => {
-            return "Participation evidence stale · inspect reads".to_owned();
-        }
-        None => {}
-    }
-    if view
-        .controller
-        .component_state
-        .as_deref()
-        .unwrap_or("unknown")
-        != "ok"
-        || view.controller.state.as_deref().unwrap_or("unknown") == "stopped"
-        || view.controller.reload_blocked == Some(true)
-    {
-        "Local fault · operator action required".to_owned()
-    } else {
-        "Local/lane blocker · operator action required".to_owned()
+    if confirmed.is_some_and(|n| n > 0) || effects.is_some_and(|n| n > 0) {
+        out.push_str("Lifecycle: challenge observation → local draft → submitted/receipt → checkpoint finality → public close-report settlement. No stage proves the next.\n");
     }
 }
 
 pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     let view: HealthSummaryView = views::from_value(data);
     let ui = &anchor_ui(view.sampled_at.or(view.checked_at), ui);
-    let degraded = upstream_degraded_kind(&view);
-    let verdict = match view.healthy {
-        Some(true) => ui.ok("healthy"),
-        Some(false)
-            if is_automatic_policy_retry_wait(&view) || is_automatic_upstream_wait(&view) =>
-        {
-            ui.warn("degraded")
-        }
-        Some(false) if degraded == Some(UpstreamDegradedKind::Outage) => {
-            if !ctrl_upstream_ok(&view) {
-                ui.warn("degraded (upstream)")
-            } else {
-                ui.warn("degraded (sustained upstream)")
-            }
-        }
-        Some(false) if degraded == Some(UpstreamDegradedKind::Restriction) => {
-            ui.warn("degraded (upstream restriction)")
-        }
-        Some(false) => ui.err("attention required"),
-        None => ui.warn("unknown"),
-    };
-    let sampled_part = view.sampled_at.map_or_else(String::new, |ts| {
-        format!(" · sampled {}", ui.format_datetime(ts))
-    });
-    let _ = writeln!(
+    let verdict = data["severity"]
+        .as_str()
+        .or_else(|| data["operational_now"].as_str())
+        .unwrap_or("unknown");
+    let _ = write!(
         out,
-        "{} {verdict}{} · {}{sampled_part}",
-        ui.bold("Health summary:"),
-        epoch_label(&view.current_epoch, "unknown"),
-        summary_binding_axis(&view, ui)
+        "Health summary: {} · local evidence only",
+        ui.status_badge(severity(verdict))
     );
+    if let Some(at) = view.sampled_at.or(view.checked_at) {
+        let _ = write!(out, " · sampled {}", ui.format_datetime(at));
+    }
+    out.push('\n');
     let hb = view.controller.heartbeat_age_seconds.map_or_else(
         || "unknown".to_owned(),
         |s| format!("{} ago", Ui::format_duration(s)),
@@ -814,96 +438,69 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
         .state_free_mib
         .map_or_else(|| "not_assessed".to_owned(), |m| format!("{m} MiB free"));
     let ctrl_state = view.controller.state.as_deref().unwrap_or("unknown");
-    let ctrl_badge = if ctrl_state == "unknown"
-        && ctrl_component_ok_or_identity_only(&view)
-        && view.controller.heartbeat_age_seconds.is_some()
-    {
+    let ctrl_badge = if ctrl_state == "unknown" {
         if view.controller.process_reason.as_deref() == Some("unmanaged_installation") {
             ui.warn("unmanaged installation · process unverified")
         } else {
             ui.warn("process unverified")
         }
     } else {
-        ui.status_badge(ctrl_state)
+        ui.status_badge(severity(ctrl_state))
     };
     let rev_part = view
         .controller
         .runtime_revision
         .as_deref()
         .and_then(short_revision)
-        .map_or_else(String::new, |r| format!(" · rev {r}"));
+        .map_or_else(String::new, |r| format!(" · effective config {r}"));
     let _ = writeln!(
         out,
         "  {}   {ctrl_badge} · heartbeat {hb} · disk {disk}{rev_part}",
         ui.bold("Controller:"),
     );
-    let lane_bits: Vec<String> = LaneId::NAMES
-        .iter()
-        .map(|l| {
-            let info = view.participation.lanes.get(*l);
-            format!(
-                "{l}={}/{}",
-                info.and_then(|i| i.state.as_deref()).unwrap_or("?"),
-                info.and_then(|i| i.progress.as_deref()).unwrap_or("?")
-            )
-        })
-        .collect();
-    let _ = writeln!(
-        out,
-        "  {} {} · identity={} · {}",
-        ui.bold("Participation:"),
-        ui.status_badge(view.participation.status.as_deref().unwrap_or("unknown")),
-        ui.status_badge(
-            view.participation
-                .hosted_identity
+    for lane in LaneId::NAMES {
+        if let Some(info) = view.participation.lanes.get(lane) {
+            let detail = &data["participation"]["lanes"][lane];
+            if lane == "judge"
+                && detail["same_assignment_unknown"] == true
+                && detail["admission"]["state"] == "not_fenced"
+                && detail["admission"]["allowed"] == true
+            {
+                out.push_str("  judge: warning · review this assignment only\n");
+                continue;
+            }
+            let _ = write!(
+                out,
+                "  {lane}: {} · {}",
+                severity(info.state.as_deref().unwrap_or("unknown")),
+                info.progress.as_deref().unwrap_or("unknown")
+            );
+            if let Some(reason) = info
+                .reason
                 .as_deref()
-                .unwrap_or("unknown")
-        ),
-        lane_bits.join(" ")
-    );
-
+                .filter(|_| info.intervention.as_deref() != Some("none_required"))
+            {
+                let _ = write!(out, " ({reason})");
+            }
+            out.push('\n');
+        }
+    }
     let hist = &view.historical_reconciliation;
-    let eff = opt_u64(hist.unresolved_effects, "unknown");
-    let mdl = opt_u64(hist.unresolved_model_attempts, "unknown");
-    let bg = opt_u64(hist.background_remote_work, "unknown");
-    let finality_part = if let Some(us) = &hist.uncertainty_summary {
-        format!(
-            " · awaiting_finality={} · total={}",
-            opt_u64(us.awaiting_checkpoint_finality, "unknown"),
-            opt_u64(us.total_tracked, "unknown")
-        )
-    } else {
-        String::new()
-    };
-    let _ = writeln!(
+    if let Some(status) = &hist.status {
+        let _ = writeln!(out, "Historical reconciliation: {status}");
+    }
+    render_uncertainty(
         out,
-        "  {}   {} · unresolved_effects={eff} · model_attempts={mdl}{finality_part} · retained_background={bg} (nonblocking remote ops, not active polls)",
-        ui.bold("Historical:"),
-        ui.status_badge(hist.status.as_deref().unwrap_or("unknown"))
+        hist.uncertainty_summary.as_ref(),
+        hist.unresolved_effects,
+        hist.unresolved_model_attempts,
+        hist.background_remote_work,
+        view.pending_work_totals
+            .as_ref()
+            .and_then(|p| p.settlement_window_closed),
+        hist.operational_disposition.as_ref(),
     );
-    if let Some(disp) = hist
-        .operational_disposition
-        .as_ref()
-        .and_then(format_operational_disposition)
-    {
-        let _ = writeln!(out, "  {}  {disp}", ui.bold("Disposition:"));
-    }
-    if hist
-        .uncertainty_summary
-        .as_ref()
-        .and_then(|u| u.awaiting_checkpoint_finality)
-        .is_some_and(|n| n > 0)
-        || view
-            .warnings
-            .iter()
-            .any(|w| w == "settlement_window_closed")
-    {
-        let _ = writeln!(
-            out,
-            "  {}    answered != included (awaiting checkpoint) != final (checkpoint-final) != settled (close report)",
-            ui.dim("Lifecycle:")
-        );
-    }
+    render_findings(out, &view.issues, &view.warnings, view.issue_count, ui);
     if let Some(al) = &view.answerloop {
         render_answerloop_strip(out, al, ui);
     }
@@ -915,16 +512,5 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     }
     if let Some(activity) = &view.request_activity {
         render_request_activity(out, activity, ui);
-    }
-    if let Some(list) = join_slice(&view.issues, ", ") {
-        let _ = writeln!(out, "  Issues:   {}", ui.err(&list));
-    }
-    if let Some(list) = join_slice(&view.warnings, ", ") {
-        let _ = writeln!(out, "  Warnings: {}", ui.warn(&list));
-    }
-    if !view.next_actions.is_empty() {
-        let _ = writeln!(out, "{}", ui.bold("Next:"));
-        let sanitized: Vec<Value> = view.next_actions.iter().map(sanitized_step).collect();
-        render_actions(out, &Value::Array(sanitized), ui);
     }
 }

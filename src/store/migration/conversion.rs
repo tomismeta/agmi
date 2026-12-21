@@ -152,9 +152,14 @@ pub(super) fn convert(db: &Connection, config: &Config, snapshot: &Value) -> Res
         })?;
         for row in evidence {
             let (id, text, observed) = row?;
-            if let Ok(value) = serde_json::from_str::<Value>(&text)
-                && value["stage"] == "submit"
-            {
+            let value: Value = serde_json::from_str(&text)
+                .with_context(|| format!("invalid evidence for operation #{id}"))?;
+            ensure!(value.is_object(), "invalid evidence for operation #{id}");
+            if value["stage"] == "submit" {
+                ensure!(
+                    value["retry_after_seconds"].is_null() || value["retry_after_seconds"].is_u64(),
+                    "invalid submit retry floor for operation #{id}"
+                );
                 let floor = Store::captured_retry_floor(&value, observed);
                 if floor > 0 {
                     db.execute(

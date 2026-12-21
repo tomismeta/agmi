@@ -631,18 +631,16 @@ pub(super) fn parse_reconciliation_provenance(
     revision: i64,
 ) -> Result<Option<ReconciliationProvenance>> {
     let Some(raw) = raw else { return Ok(None) };
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return Ok(None);
-    };
+    let value: Value =
+        serde_json::from_str(raw).context("invalid stored reconciliation provenance JSON")?;
     if let Some(count) = value.get("consecutive_404") {
         let Some(n) = count.as_i64() else {
             bail!("invalid stored consecutive_404 count");
         };
         let _ = reads::streak_from_i64(n)?;
     }
-    let Ok(p) = serde_json::from_value::<ReconciliationProvenance>(value) else {
-        return Ok(None);
-    };
+    let p: ReconciliationProvenance =
+        serde_json::from_value(value).context("invalid stored reconciliation provenance")?;
     let _ = reads::streak_from_i64(i64::from(p.consecutive_404))?;
     Ok((p.binding_revision == revision).then_some(p))
 }

@@ -444,23 +444,23 @@ fn proposal_transport_is_owned_private_file_never_json_argv() {
     options.expected_token = Some(&token);
     options.accept_risk_change = Some(&token);
     let mut arguments = vec!["activate".into(), format!("r-{}", "a".repeat(64))];
-    let file = migration_arguments(&options, &mut arguments)
-        .unwrap()
-        .unwrap();
+    let [file, approval] = migration_arguments(&options, &mut arguments).unwrap();
+    let file = file.unwrap();
+    let approval = approval.unwrap();
+    let approval_path = approval.path().to_owned();
     let path = file.path().to_owned();
     assert!(!arguments.join(" ").contains("private-proposal-body"));
     assert!(!arguments.iter().any(|argument| argument == "-"));
     assert!(!arguments.iter().any(|argument| argument == "--migrate"));
+    assert!(!arguments.join(" ").contains(&token));
     assert!(
-        arguments
-            .windows(2)
-            .any(|pair| pair == ["--expected-token", token.as_str()])
+        !arguments
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--expected-token" | "--accept-risk-change"))
     );
-    assert!(
-        arguments
-            .windows(2)
-            .any(|pair| pair == ["--accept-risk-change", token.as_str()])
-    );
+    let received = read_approval(&approval_path).unwrap();
+    assert_eq!(received.expected_token, token);
+    assert_eq!(received.accept_risk_change.as_ref(), Some(&token));
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), proposal);
     #[cfg(unix)]
@@ -472,13 +472,16 @@ fn proposal_transport_is_owned_private_file_never_json_argv() {
         );
     }
     drop(file);
+    drop(approval);
     assert!(!path.exists());
+    assert!(!approval_path.exists());
     options.dry_run = true;
     let mut arguments = Vec::new();
     assert!(
         migration_arguments(&options, &mut arguments)
             .unwrap()
-            .is_none()
+            .iter()
+            .all(Option::is_none)
     );
     assert!(!arguments.iter().any(|argument| argument == "--proposal"));
 }
@@ -705,6 +708,15 @@ fn changed_selection_discards_readiness_without_erasing_repair_effects() {
     };
     let initial = json!({"success":true,"update":{},"readiness":{"healthy":true},
         "repair":{"status":"applied","applied_count":1}});
+    let mut mismatch = initial.clone();
+    assert!(!diagnostic_target_matches(
+        &mut mismatch,
+        Some(&before.release),
+        &after.release
+    ));
+    assert_eq!(mismatch["success"], false);
+    assert_eq!(mismatch["update"]["status"], "conflict");
+    assert_eq!(mismatch["repair"]["applied_count"], 1);
     let mut report = initial.clone();
     qualify_diagnosis(&mut report, &before, Some(&before));
     assert_eq!(report["update"]["doctor_status"], "complete");

@@ -792,6 +792,7 @@ impl NativeReasonCode {
             "artifact_select_invalid" => Self::ArtifactSelectInvalid,
             "executable_unavailable" => Self::ExecutableUnavailable,
             "model_deadline_exceeded" => Self::ModelDeadlineExceeded,
+            "model_launch_no_longer_current" => Self::PendingRetired,
             "native_envelope_invalid" => Self::NativeEnvelopeInvalid,
             "native_provenance_mismatch" => Self::NativeProvenanceMismatch,
             "native_run_binding_mismatch" => Self::NativeRunBindingMismatch,

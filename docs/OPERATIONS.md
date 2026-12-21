@@ -4,7 +4,7 @@
 
 ## Agent administration
 
-Use `--json` for versioned responses; errors use stderr, stable codes and nonzero exit status. `commands` describes effects and private outputs. The examples below use the default configuration; commands supporting custom configuration accept `--config PATH`. Managed `update` resolves the canonical configuration itself and rejects `--config`, even when it names that same file.
+Use `--json` for versioned responses; inspect the exit status and any returned envelope. Diagnostics can return evidence on stdout even with a nonzero exit. `commands` describes effects and private outputs. The examples below use the default configuration; commands supporting custom configuration accept `--config PATH`. Managed `update` resolves the canonical configuration itself and rejects `--config`, even when it names that same file.
 
 Suggested command actions carry the selected configuration's absolute path, so an agent may change working directory without changing accounts. `authorization_required` is not permission: never execute a mutating suggestion merely because it was returned. The default CLI and installed-service path is `~/.config/agmi/config.toml`, independent of `XDG_CONFIG_HOME`; another `--config` needs separate foreground supervision.
 
@@ -28,7 +28,22 @@ agmi --json recover grants --limit 20
 
 Saved `config apply` patches also take the account admission gate. A change to strict/off therefore serializes with the final dispatch check; it may wait for an in-flight bounded request and cannot retract that request. Dry-run validates a snapshot without acquiring this gate.
 
-A saved configuration is not evidence of runtime application. Compare `effective_revision` (also reported as `revision` for existing consumers) from `config check` or `config apply` with `status.data.effective_runtime.revision`. Only `file_revision`, a digest of the actual TOML bytes, authorizes a config edit. `config check` derives both from the snapshot it validates. A conflict names the failed flag and the current token seen at comparison; reread and review the saved state before deciding whether to retry. `config show` does not read private guidance; use `config check` to validate it. Invalid edits do not partially apply. On an I/O error, reread revisions before retrying. `config state-path` uses a JSON envelope with `--json` and plain text otherwise. `build-info --manifest` is the explicit raw installer-manifest exception.
+Compare like revisions. The **build** identifies executable code. Only
+`file_revision` (the saved TOML bytes) authorizes a config edit. The **effective**
+revision covers validated inputs, including guidance. The **accepted lane config**
+revision identifies a lane snapshot, not the whole file or build. Compare
+`agmi --json config check` → `.data.effective_revision` (alias `revision`) with
+`agmi --json status` → `.data.effective_runtime.revision` for the same account.
+A mismatch or missing runtime report does not establish application. A match is
+last-reported agreement, not proof of what a particular model call consumed:
+`runtime_application=unverified`. Neither `status` nor `health` rereads private
+guidance to attest it.
+
+`config show` does not read private guidance; `config check` validates it. A
+conflict names the failed flag and current token. Reread revisions after a conflict
+or I/O error and review before retrying. Invalid edits do not partially apply.
+`config state-path` uses a JSON envelope with `--json` and plain text otherwise.
+`build-info --manifest` is the explicit raw installer-manifest exception.
 
 `status.work.<kind>.wait` and each `operations list` row expose elapsed generation, unsent-since-capture, queued and unresolved-effect ages with their retained start timestamps. Ages apply only to the current phase; missing, pruned or invalid timing evidence is `null`, never reconstructed from the latest poll time. Retry states do not report an unsent-since-capture age: that interval can include an earlier submission and queue wait. Read these alongside `status.work.reason` and `next_action`: a current cause does not explain every second of historical elapsed time.
 
@@ -44,7 +59,81 @@ Guidance commands read/write private UTF-8 content, not model instructions in ar
 
 `reads` reports current identity, lane discovery, assignment and operation-binding read state without making requests. The view is bounded to 256 rows with `reads_truncated`; identity/discovery are prioritized, and retired binding history remains durable but is not presented as current. Human output groups idle historical job/receipt reads by default (`--all` lists every row; `--json` always emits the complete bounded array). Local retry clocks, same-resource minima and `shared_not_before` remain distinct. `status.data.work` explains each lane's phase, canonical admission decision and next action; a deadline is not permission or a recovery promise. Heartbeat, useful progress and current-epoch answer evidence remain separate. `logs` prints operation-scoped events with `#<operation_id>` inline and preserves additive `operation_id` in JSON.
 
-For interrupted identity creation, inspect `identity status`. A complete retained success can provide `identity resume --confirm`, which validates and publishes only local files without the original registration options or network profile. Omit `--confirm` to inspect the plan. Missing/incomplete capture remains uncertain; resume never requests proof work or another registration.
+For interrupted registration, see [identity onboarding and recovery](#identity-onboarding-and-recovery).
+
+## Operator decision
+
+Run `agmi health --summary` for the headline. `status` (including `--brief` and
+`--watch`), `health` (including `--summary`) and `doctor` expose the same decision
+shape in `agmi.cli.v1`. Checks differ by command; use the decision on that report.
+
+| `.data.operator_decision` | Meaning |
+|---|---|
+| `action` | Highest applicable priority: `act` > `review` > `wait` > `monitor` > `none`. |
+| `scope` | `controller`, `account`, `answer`, `judge`, `mine` or `unknown`. Use the cited assignment or operation to narrow a lane finding. |
+| `reason` | Stable diagnostic code for the selected finding. |
+| `next_at` | Unix seconds for the next evidenced step, or `null` when no time is established. Not a completion promise or permission to dispatch. |
+
+- **ACT** — address a known blocker. Inspect `next_actions[].disposition` and obtain authorization for changes.
+- **REVIEW** — inspect the named risk or uncertainty. Do not assume an entire lane is down.
+- **WAIT** — a bounded automatic step is evidenced. Recheck at the stated time or after the in-flight observation; escalate if the wait outlasts its evidence.
+- **MONITOR** — watch for the indicated event. Reassess if evidence stays stale, the issue persists or a work deadline is threatened. Do not infer automatic recovery from a recent heartbeat.
+- **CLEAR** (`none`) — no operator action indicated. This does not establish remote finality or erase history.
+
+**Legacy watchers:** Prefer `operator_decision` whenever present. On older
+binaries such as `v0.6.0`, read full JSON `status` or `health`. The conservative
+`operator_action_required` predicate is `intervention.status == "operator_required" || intervention.status == "undetermined"`.
+If the boolean is absent, check **both** statuses; if neither field is available,
+treat the evidence as unknown. It is not an alias for ACT. Neither `healthy=false`
+nor an exit code alone means an operator must restart the controller.
+
+### Command exit codes
+
+`agmi --json commands` exposes `output_contract.exit_codes`. Invalid arguments
+normally exit `2`; execution failures normally exit `1`. Read the envelope even
+on an unsuccessful check.
+
+| Command | Exit contract |
+|---|---|
+| `health`, `health --summary` | `0` operationally clear under selected checks; `1` unhealthy, including degraded, blocked or missing required evidence. |
+| `health --managed-exit` | Also `3` for a proven bounded wait (`timed_wait` or `active_in_flight`) with no independent failure. The managed unit accepts `0` and `3`; this does not turn a wait into healthy evidence. |
+| `doctor` | `0` only for a verified unattended path without repair scan/application failure; otherwise `1`, even if some repairs applied. |
+| `status`, `reads`, `commands` | `0` when the requested report succeeds, not a health verdict. |
+| `epoch` | Local evidence may include unknowns and exit `0`. A failed `--refresh` exits `1` even if some evidence was retained. |
+| `spool poll` | `0` wake (including requested stuck alerts), `15` idle. [Other spool exits](SPOOL-HARNESS.md#4-agmi-spool-subcommands--exit-codes). |
+
+## Operator telemetry
+
+- **Requests (`request_activity`, rolling 15m/1h):** `log` = logical demand;
+  `join` = consumers sharing a dispatch; `disp` = dispatches; `att` = wire
+  attempts, including fallback. `ok` = usable results, **of which** `chg`
+  changed evidence. `restr` = restricted; `def` = deferred. Do not sum these
+  as disjoint outcomes. `saturated` means counter overflow, not exhausted capacity.
+- **Network windows** describe attempts and delivery per origin. `fallback_success`
+  is a [logical request ratio](#operator-glossary), not the success rate of a
+  mirror or the fraction of traffic sent there.
+- **Read pressure** separates aggregate, origin and endpoint-class breakers.
+  Closed means no breaker hold at that scope, not guaranteed admission. Background
+  `X/Y` is in use versus the current concurrency limit. `next_probe_at` is the
+  earliest probe eligibility, not a scheduled retry or promised recovery.
+- **Schedule:** Use `agmi --json reads` for `.data.read_schedule`. It is not a
+  top-level `status` field, even with `--verbose`. Scheduled-idle lanes can show
+  `work.<lane>.observation_schedule`. Empty or unavailable schedules are omitted;
+  stopped or mismatched controllers lose runtime telemetry. Compact output may
+  omit detail. Missing evidence is not a zero counter or proof of idleness.
+  Distinguish checkpoint poll cadence from `operation_backoff`, historical
+  rechecks and mandatory server floors.
+- **Counts:** Tracked work partitions into remote effects, model attempts and
+  confirmed work (still pollable or settlement window closed). Disposition is
+  a separate partition of the same population. Reviewable items, nonblocking
+  remote effects, eligible follow-ups and active reads can overlap; do not add
+  those views to either total. Samples are not totals.
+- **Answer evidence:** Challenge observation, local draft, submission, receipt,
+  checkpoint finality and published close settlement are different stages.
+  `unknown_outcomes` counts attempts, not necessarily missed epochs.
+  `lint=[crammed]` on the current/latest Answer is a non-gating naturalness
+  advisory, not a rejection or jury grade. `slow_slot` means at least 90 seconds;
+  `high_output_tokens` means at least 6,000 output tokens for a slot.
 
 ## Epoch evidence
 
@@ -59,7 +148,7 @@ agmi --json epoch --work-epoch "$WORK_EPOCH" --close-epoch "$CLOSE_EPOCH" --refr
 
 Bare `agmi epoch` defaults to the latest local work epoch; `--recent <N>` (`1..=20`) summarizes the latest distinct local work epochs without querying the network; passing both `--work-epoch` (or `--epoch`) and `--close-epoch` is useful when older work settles at a later close. The default is local-only, with 50 rows; `--limit 1..100` and `next_before`/`--before` paginate selected operation history. Counts describe that page and its coverage, not an inferred complete account history. Passed, failed, expired, pending-as-of-close and unknown remain distinct; jury alignment is not proof a local grade transaction settled.
 
-`--refresh` explicitly reads bounded public reports without credentials, guidance or models. With `--close-epoch`, it refreshes that published close directly; without `--close-epoch`, it runs bounded evidence-directed discovery against published close candidates for the selected work epoch, failing closed when discovery is ambiguous or incomplete and persisting failed probe retry floors. Unsupported/custom authorities refuse rather than query another network. Failed refreshes preserve each source's original last-good time and coverage and exit nonzero even when some positive evidence was retained. A local view may succeed with unknown outcomes. Reports never resolve journal uncertainty or authorize replay.
+`epoch --refresh` is a public network read plus a private report-cache write, without credentials, guidance or models. With `--close-epoch`, it refreshes that published close directly; without `--close-epoch`, it runs bounded evidence-directed discovery against up to four published close candidates for the selected work epoch, failing closed when discovery is ambiguous or incomplete and persisting failed probe retry floors. Unsupported/custom authorities refuse rather than query another network. Failed refreshes preserve each source's original last-good time and coverage and exit nonzero even when some positive evidence was retained. A local view may succeed with unknown outcomes. Reports never resolve journal uncertainty or authorize replay.
 
 `--raw` additionally downloads a bounded close record to a private temporary file, verifies the publisher-index length/hash, then retains relevant facts. It can read up to 65 MiB beyond compact reports and take another 60 seconds. An exact account reward is a node-reported close amount, not independently verified payment or an allocation to answers/lanes. Explicit zero differs from a missing account entry. Aggregate expiry reports and absent rows cannot prove an individual answer failed or remains pending.
 
@@ -87,7 +176,7 @@ This source tree accepts one current configuration shape, without `schema_versio
 
 Each lane's base schedule is 120-second polling, 120-second observation max age, 180-second retry, a 900-second exponential-backoff cap and 30-second deterministic staggering. Targeted preflight pacing stays clamped to half `observation_max_age_seconds`; ordinary background discovery anchors at `min(poll_seconds, max(1, observation_max_age_seconds / 2))` plus deterministic account spread within `min(jitter_seconds, observation_max_age_seconds / 4, observation_max_age_seconds - base - 2)` (60–90 seconds at defaults, re-anchored on application if a slow response overruns the launch deadline, while observation TTL remains `observation_max_age_seconds` and slow HTTP within `read_http_seconds` can still expire cached observations). New configs explicitly set discovery retry/backoff to 30/120 seconds and queued-job polling to 15 seconds initially, capped at 120 seconds. Existing files that omit these overrides retain base retry/backoff. The mining interval is 86400 seconds when `each_epoch` is false; new configs set `each_epoch = true`.
 
-`schedule.observation_max_age_seconds` independently limits usable discovery evidence (default 120 seconds). It is not the HTTP request timeout. Targeted preflight pacing stays clamped to half this age (minimum one second), while ordinary background discovery adds deterministic spread within nominal freshness headroom (`min(jitter_seconds, max_age / 4, max_age - base - 2)`) and persists its durable deadline in SQLite (re-anchoring on application if a slow response overruns the launch deadline, with bounded residual clamping across restarts). Optional hot-reloadable controls: `runtime.coalesce_discovery` (defaults to `true` when omitted) coalesces simultaneous ordinary `/challenge` polls for Answer and Mine into one physical GET when identity, origin, authority, and `read_http_seconds` match (with phase-locked cadence when poll/max_age/jitter and effective `idle_extension_seconds` also match); `capabilities.<lane>.schedule.idle_extension_seconds` (`0..=15`) controls idle discovery relaxation: omitting it (`None`) enables both the legacy `<= 15s` idle extension and the transparent runtime-only `scheduled_idle` overlay on quiet active lanes (surfaced in `status`, `reads`, and `health` via disposable `read_schedule` telemetry and revoked immediately on new work, causal wake, failure, or `now == wake_at`); explicitly setting `15` pins legacy `<= 15s` idle relaxation only (opting out of `scheduled_idle`); explicitly setting `0` disables idle relaxation live. Omitting both fields keeps `config.toml` compatible with `v0.6.0` N−1 rollback; clear any explicit overrides via JSON `null` in `agmi config apply` before downgrading to `v0.6.0`. Server restrictions and failure backoff still take precedence; slow HTTP within `read_http_seconds` or an outage can still leave evidence stale without silently extending its validity. Each page retains its original completion time and expiry.
+`schedule.observation_max_age_seconds` independently limits usable discovery evidence (default 120 seconds). It is not the HTTP request timeout. Targeted preflight pacing stays clamped to half this age (minimum one second), while ordinary background discovery adds deterministic spread within nominal freshness headroom (`min(jitter_seconds, max_age / 4, max_age - base - 2)`) and persists its durable deadline in SQLite (re-anchoring on application if a slow response overruns the launch deadline, with bounded residual clamping across restarts). Optional hot-reloadable controls: `runtime.coalesce_discovery` (defaults to `true` when omitted) coalesces simultaneous ordinary `/challenge` polls for Answer and Mine into one physical GET when identity, origin, authority, and `read_http_seconds` match (with phase-locked cadence when poll/max_age/jitter and effective `idle_extension_seconds` also match); `capabilities.<lane>.schedule.idle_extension_seconds` (`0..=15`) controls idle discovery relaxation: omitting it (`None`) enables both the legacy `<= 15s` idle extension and the transparent runtime-only `scheduled_idle` overlay on quiet active lanes (see [Operator telemetry](#operator-telemetry) for schedule visibility and revoked immediately on new work, causal wake, failure, or `now == wake_at`); explicitly setting `15` pins legacy `<= 15s` idle relaxation only (opting out of `scheduled_idle`); explicitly setting `0` disables idle relaxation live. Omitting both fields keeps `config.toml` compatible with `v0.6.0` N−1 rollback; clear any explicit overrides via JSON `null` in `agmi config apply` before downgrading to `v0.6.0`. Server restrictions and failure backoff still take precedence; slow HTTP within `read_http_seconds` or an outage can still leave evidence stale without silently extending its validity. Each page retains its original completion time and expiry.
 
 The mining interval starts with a new operation's first durable dispatch intent, not preparation. A draft discarded during fresh challenge validation does not consume the interval; a possibly-sent request does, including an unknown outcome. This local cadence survives restart, while safe retries of that same operation do not restart it. `each_epoch = true` instead limits new mining attempts to one per observed epoch; neither mode bypasses server-imposed request minima.
 
@@ -189,7 +278,16 @@ Omitted routes inherit shipped defaults. Templates are origin-relative paths, no
 
 ### Configurable origin fallback (`<config>.origins.toml`)
 
-Delivery mirrors are configured separately from canonical backend identity (`network.base_url`) and credential authorization (`network.trusted_origins`) via a strict optional companion file (`<config>.origins.toml`, e.g., `~/.config/agmi/config.toml.origins.toml`; see [`examples/config.toml.origins.toml`](../examples/config.toml.origins.toml)). Separating delivery policy into a companion keeps `config.toml` 100% compatible with bidirectional `v0.4.4` rollback even when non-default fallback settings are active.
+Delivery mirrors are configured separately from canonical backend identity (`network.base_url`) and credential authorization (`network.trusted_origins`) via a strict optional companion file (`<config>.origins.toml`, e.g., `~/.config/agmi/config.toml.origins.toml`; see [`examples/config.toml.origins.toml`](../examples/config.toml.origins.toml)). The companion keeps mirror settings out of the strict `config.toml` schema for N−1 rollback to `v0.6.0`. [Remove newer scheduling overrides](#configuration-and-reload) first.
+
+`doctor` distinguishes saved origin policy from last-reported delivery; neither
+attests current application. A mirror is optional. Invalid policy is a controller
+blocker (`origin_policy_invalid`), not a timed lane wait. Use `config check` with
+the same account selector and have the owner restore or replace the companion.
+JSON `null` on stdin to `config apply --origins` can remove even malformed bytes,
+but only with **both** previously authorized `--expected-revision` and
+`--expected-origins-revision` values. Ordinary `show`/`check` cannot supply them
+when parsing fails. Do not guess tokens or treat removal as inspection.
 
 - **Configurable fields:** `base_url` and `chain` (must match `config.toml`), `fallback_origins` (`0..=3` distinct origins explicitly present in `network.trusted_origins`), `max_attempts` (`N..=min(N+1, 5)`, default `N+1` with the extra slot strictly for stale pooled GET recovery), `connect_timeout_seconds` (`1..=15`, default `5`), `read_attempt_seconds` (`1..=60`, default `15`), and `sticky_seconds` (`0..=3600`, default `300`, `0` disables stickiness).
 - **New installs vs. existing fleets:** `defaults/network.toml` remains `https://minepoa.com`-only so upgrading an existing host never silently widens credential trust. Fresh MinePOA onboarding (`agmi init`, `agmi config init`, `agmi identity create`) authorizes both official origins (`https://minepoa.com`, `https://minepoa.org`) and creates `<config>.origins.toml` by default (pass `--no-mirror` for primary-only). Existing hosts opt in explicitly with `agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing` (or generic `agmi config apply --origins`). Back up `config.toml` and `<config>.origins.toml` together; `agmi doctor` warns if multiple trusted origins exist without a companion.
@@ -247,7 +345,22 @@ printf '%s\n' '{"capabilities":{"answer":{"participation":{"mode":"participation
 
 This does not enable capability modes, resume participation, change judge/mine risk policy or enable uncertain-answer retries. Return to bounded accounting by setting `historical_unknown_answer_capacity` to `bounded` in the same answer policy. Existing uncertainty is never erased.
 
-Same-epoch uncertain-answer retries additionally require answer's `retry_uncertain_answers = true`, its `uncertain_answer_retry_seconds` (default 600) and remaining `max_answer_attempts_per_epoch` (default 2). Distinct dispatched operations consume that budget; model failures and safe retries of positively refused work do not create new distinct dispatch attempts. Matching captured payloads are reused; changed challenges require valid fresh preparation. Included, confirmed, final or freshly reported answered work is not retried merely because finality is slow.
+#### Answer retry vs. Judge fencing
+
+A linked Answer follow-up is a **new** operation. It requires
+`retry_uncertain_answers = true`, the `uncertain_answer_retry_seconds` delay
+(default 600) and room under `max_answer_attempts_per_epoch` (default 2).
+Distinct dispatched operations consume that budget; model failures and safe
+retries of positively refused work do not. Matching captured payloads can be
+reused; changed challenges need fresh preparation. If a later linked attempt
+succeeds, the earlier unknown stays unknown. `answer_already_accepted` vetoes
+another retry: included, confirmed, final or freshly reported answered work is
+not retried just because finality is slow.
+
+Judge does not retry a possibly sent grade on the same assignment. Review that
+assignment separately. Other assignments can proceed **only** when admission
+allows; a real capacity or policy fence can still block the lane. Missing or
+partial inventory proves neither zero candidates nor a blanket failure.
 
 `work.answer.retry` distinguishes policy permission, original operation, retained floors, fresh-evidence waits and exhausted answer-attempt limits. It is not resolution or dispatch authority. Ready effects use served-in-round fairness and earliest local observation-freshness deadlines, with due-time/stable-lane ties. A continuously eligible lane waits at most `2N−1` successful dispatch opportunities for `N` registered lanes, not a wall-clock bound. No lane reserves future capacity. Every dispatch retains its captured policy and evaluated authorization evidence; omitted historical scans are marked unevaluated rather than empty.
 
@@ -259,7 +372,7 @@ agmi --json recover grants
 agmi --json recover revoke --grant "$GRANT_ID"
 ```
 
-The selected lane must be active with manual policy and resumed intent. Account pause/resume changes the shared generation; lane pause/resume changes only that lane's control revision. Either invalidates the corresponding grant authority without deleting history. Grants remain subject to lane quota, fresh evidence and answer-attempt limits. Legacy conversion revokes old grants; source-3 conversion preserves records without inventing a missing lane-control binding.
+Before issuing a grant, saved routing must match the journal binding; a mismatch does not prevent revocation. The selected lane must be active with manual policy and resumed intent. Account pause/resume changes the shared generation; lane pause/resume changes only that lane's control revision. Either invalidates the corresponding grant authority without deleting history. Grants remain subject to lane quota, fresh evidence and answer-attempt limits. Legacy conversion revokes old grants; source-3 conversion preserves records without inventing a missing lane-control binding.
 
 **Grace authorizes risk, not certainty.** A delayed old request can execute after a new one, causing duplicate effects or nonce conflicts. Lowering a cap can stop new dispatches but never clears existing work. A cap is not a lifetime-write budget. Fresh identity and eligibility remain mandatory; no timer guarantees participation during an upstream outage.
 
@@ -324,7 +437,19 @@ Plain managed `update` verifies the incoming target before maintenance, captures
 
 Automatic decisions include bounded `migration.decision_reason`: `lane_limits_required`, `authority_adoption_required` or `risk_review_required`, with specific next-step guidance and `config migrate preview --help`. No private candidate is implied when none was requested; required limits, adoption and risk approvals are not guessed.
 
-`update --migrate` retains conservative stopped, boot-disabled maintenance when conversion is needed, without automatic doctor, repair or participation resume. Already-compatible updates keep ordinary no-extra-pause/generation behavior. Explicit proposal preparation can itself stop/pause and select the incoming target to bind an exact preview; it is disruptive, **not a dry run**.
+`update --migrate` leaves the service stopped and boot activation disabled
+**only when converting**; that maintenance path skips automatic doctor, repair
+and participation resume. An already compatible target follows ordinary update
+semantics. `--stopped` requests stopped activation without changing participation
+pause intent. The distinct `--stopped --migration-only` bootstrap selects a
+binary without converting data. Explicit `--proposal` preparation can itself
+stop, pause and select the incoming target to bind a preview; **not a dry run**.
+Fresh conversion approval must match the pinned proposal and any required risk
+acknowledgement before disruption. `--force` does not waive startup validation.
+
+Standalone `config migrate preview` does not convert the journal or publish the
+candidate config. On legacy or config-only paths it can create local authority
+or admission lock artifacts. Budget for those filesystem writes.
 
 **One-time 0.1.x bootstrap:** v0.1.0 has no latest-stable updater; v0.1.1 online discovery requires journal format 2 before downloading and cannot fetch a journal-4/5 release. Old CLIs do not learn the new migration flags. Acquire the correct new executable through the publisher/operator trust path; verify origin, archive checksum, extracted executable checksum, and published manifest/build identity **before executing it**. Checksums under publisher trust are not independent signatures. Invoke that verified new executable directly; do not overwrite the managed binary by hand or install an intermediate bridge release:
 
@@ -405,7 +530,7 @@ An unsealed format-2 source without existing inode anchors can be rehearsed from
 
 Use only an explicitly authorized coherent capture in an isolated environment that demonstrably preserves the required identities. Deny network access externally, exclude credentials/provider sessions and production mounts, and expose no native execution or production service-manager path. Changing `HOME` or XDG directories is not isolation: account gates use the effective user's canonical passwd home. A snapshot alone does not prove these conditions.
 
-Preview acquires locks and may create local lock artifacts; it is not a zero-write filesystem inspection. For per-lane source-3 or current-format configuration, use `{}`; caps/adoption inputs are not accepted on that path. Policy stays unchanged while obsolete configuration markers are removed. Apply/resume require the original authority checks and a durable pause on these paths, whereas the isolated unsealed source-2 path above does not require a preexisting pause. Without an eligible capture, report the rehearsal as blocked or an expected refusal—not a successful conversion.
+For per-lane source-3 or current-format configuration, use `{}`; caps/adoption inputs are not accepted on that path. Policy stays unchanged while obsolete configuration markers are removed. Apply/resume require the original authority checks and a durable pause on these paths, whereas the isolated unsealed source-2 path above does not require a preexisting pause. Without an eligible capture, report the rehearsal as blocked or an expected refusal—not a successful conversion.
 
 Offline rehearsal ends with local migration/evidence inspection. Do not run participation, enable/start services, install/update, invoke credentials commands or return copied state to production. The activation instructions above apply only to a separately approved live cutover.
 
@@ -453,7 +578,19 @@ agmi identity create --label my-agent --expected-pow-algo VERIFIED_ALGORITHM_TAG
 
 Follow the returned `next_actions` to initialize and verify the account; account creation never authorizes participation. `--json` provides structured evidence and actions, and `identity create --help` describes proof-of-work budgets. Both onboarding paths accept `--network-config FILE`; see [network profiles](#network-profiles).
 
-The hosted API credential is returned once. A crash after remote creation but before durable capture can permanently lose it; retained intent prevents replay, not that loss. Inspect `agmi identity status --json` after any interruption instead of repeating registration. When captured success needs local publication, status supplies `identity resume --confirm`; resume is local-only and needs no original registration options. Uncertain registration is never resent. Preserve its evidence and never delete it to retry. Public registration has not yet been live-validated; admission remains controlled by MinePOA.
+The hosted credential is returned once; a crash after remote creation but before
+durable capture can permanently lose it. Inspect `agmi identity status --json`,
+then `agmi identity resume` for the local plan. `--confirm` never repeats proof
+work or registration and needs no original registration options. Distinguish:
+
+- **Captured success:** validate and finish local publication.
+- **Captured rejection:** finish recording the rejection; exit `0` can mean
+  successful recovery of the rejection **without an identity**.
+- **Unavailable:** no attempt means nothing to resume. Missing or incomplete
+  evidence after an attempt can leave creation uncertain. Preserve the evidence;
+  never delete it to retry.
+
+Public registration has not yet been live-validated; admission remains controlled by MinePOA.
 
 Derived credential, identity metadata and network-profile files are published individually from synced private temporary files using atomic no-replace rename. A crash between these publications leaves complete files that local `identity resume --confirm` can reuse and finish from the successful capture; different existing contents are never overwritten. This is not a multi-file transaction. Intent and response-capture fences deliberately retain incomplete writes; atomic derived publication does not repair an incomplete capture or close the remote lost-key window.
 
@@ -571,6 +708,14 @@ run_timeout_seconds = 1200
 - Inspect executed stage routes, per-slot timings, deadline headroom estimates, naturalness lint flags, and local Select grades (clearly separated from official jury verdicts) via `agmi epoch` and `agmi operations list`.
 - Because bundled AnswerLoop default prompt text participates in `producer_revision`, upgrade active AnswerLoop hosts between epochs using drain-aware updates (`agmi update --drain-seconds 300`).
 
+**Confirmed batch exit:** `simulate answer --confirm` spends real model calls.
+For `.data.batch == true` the success predicate is `all_failed != true`,
+`halted_after_unknown != true`, `aggregate_report_published != false` and
+`aggregate_durability_confirmed != false` **together**. A `partial=true` batch
+can therefore exit `0`. For complete coverage also require `partial == false`,
+compare `epochs_simulated` with `epochs_requested` and review skipped epochs
+and per-epoch errors. An exit code alone is not a quality verdict.
+
 ## Reliability boundaries
 
 - SQLite persists intent before model execution or network submission. Local submission validation completes before dispatch intent; invalid payloads are not uncertain network writes.
@@ -586,9 +731,46 @@ run_timeout_seconds = 1200
 
 Before live activation, stop other client writers for the account. Preserve unresolved legacy records; never call them resolved without evidence. agmi-managed uncertainty can be bypassed only under explicit participation policy, not by deleting history. There is no legacy-bot importer or state-reset command. Existing journals require intact stopped-writer adoption where applicable. Preserve the state directory and canonical account binding; never restore an older database to regain availability.
 
-`model_unknown` means no MinePOA request was dispatched for that attempt. Omitted `preparation.retry_uncertain` defaults to `false`; onboarding explicitly enables bounded uncertain-model retries on Answer and Judge. With the runtime stopped, `agmi --config ./config.local.toml recover-model` can abandon uncertain local preparation so policy may reconsider it; this is not proof that native inference stopped. It preserves pause, never clears an unknown network request, and does not refund the attempt or uncertain-replacement allowance. Current policy may still prohibit regeneration. Inspect model evidence and deliberately change the relevant policy rather than repeatedly abandoning attempts to bypass spending limits.
+`model_unknown` means no MinePOA request was dispatched for that attempt. Omitted `preparation.retry_uncertain` defaults to `false`; onboarding explicitly enables bounded uncertain-model retries on Answer and Judge. With the runtime stopped, `agmi --config ./config.local.toml recover-model` can abandon uncertain local preparation so policy may reconsider it; this is not proof that native inference stopped. This stopped recovery path can also reconcile interrupted work and cancel pending managed restoration. It preserves pause, never clears an unknown network request, and does not refund the attempt or uncertain-replacement allowance. Current policy may still prohibit regeneration. Inspect model evidence and deliberately change the relevant policy rather than repeatedly abandoning attempts to bypass spending limits.
 
-`recover inspect --operation N` exposes **private** captured payloads, admission evidence and identifiers; do not forward it. With the writer stopped, `recover resolve --operation N` performs authenticated read-only reconciliation of an already-bound job/transaction. Optional `--job-id` or `--txid` must match the existing binding, never a guessed identifier. Identifier-less outcomes can remain unknown indefinitely without upstream attribution. A classifier upgrade, nonce snapshot, timeout, assignment disappearance, model opinion or risk grant cannot supply terminal proof.
+### Triage and acknowledgement
+
+**While live:** `agmi operations list --outstanding` lists nonterminal work.
+Run `agmi recover triage` for the full breakdown; `--unacknowledged` and
+`--hide-retired` narrow the view, not the journal. No journal is not a clean
+journal, and an empty filter does not prove no other uncertainty exists.
+`agmi recover inspect --operation ID` is read-only but **private**: do not
+forward the captured payload, admission evidence or identifiers.
+
+| Evidence | Safe next step |
+|---|---|
+| In flight or bound to a job/transaction | Let active reads reconcile; inspect `agmi reads` and retry floors. A past epoch alone is not terminal. |
+| Current unbound, including retry-eligible or unassessed past work | Inspect the operation and lane policy. No identifier means no safe job lookup; do not guess one or resend. |
+| Model uncertainty | Inspect the attempt and regeneration policy. `recover-model` is separate stopped maintenance, not a submission repair. |
+| Historical unbound, unacknowledged | Review privately; preview the matching audit bucket below. |
+| Retired 404 | No automatic polls. Retain the fence, review for acknowledgement or use stopped on-demand resolution if new evidence warrants it. |
+| Acknowledged history or closed settlement window | Retain for audit; no cleanup required. A closed window is not checkpoint finality. |
+
+For `ack`, only a bulk **preview** can run alongside the writer. Optionally
+narrow either bucket with `--lane` or `--older-than` (at most 500 per run):
+
+```sh
+agmi recover ack --bucket historical_unbound_unacknowledged --dry-run
+agmi recover ack --bucket retired_404 --dry-run
+```
+
+**During authorized maintenance:** Stop the writer (pause alone is insufficient).
+Recheck the scope, then remove `--dry-run` from the reviewed bucket command, or
+acknowledge one inspected item with `agmi recover ack --operation ID`. A preview
+is not a reservation. `ack` is an **audit-only local write**: it does not change
+the outcome, waive a fence, refund an attempt or authorize replay. Unbound
+unknowns never auto-expire by age. Restart only according to prior operator intent.
+
+**Resolution is not inspection.** With the writer stopped, `agmi recover resolve --operation ID` can make an authenticated network read and write reconciliation
+evidence to the journal. Check attempted versus skipped, the evidence source and
+any restriction or retry deadline. Optional `--job-id` or `--txid` must match the
+existing binding. A timeout, missing assignment or later policy grant cannot
+supply terminal proof.
 
 Historical refusal recovery is a separate, local-only operator action with the
 writer stopped:
@@ -616,7 +798,21 @@ cannot be rechecked; this is an explicit recovery-policy decision, not newly
 observed upstream execution evidence. Any retained acceptance or contradiction
 evidence still excludes recovery.
 
-Preflight and inference start synchronously under account and selected-lane gates. Pending work retains its original deadline; waiting across pause, revalidation or SQLite contention consumes that budget rather than renewing it. Owning-lane revalidation must match unchanged task/config inputs and fresh observations. Store rechecks freshness after acquiring its transaction, and the host checks final bounds and continuity before native spawn. A pause ACK therefore fences subsequent starts, without claiming that already-started remote inference stopped.
+### Inference and dispatch boundaries
+
+Admission and actual handoff are distinct. Account and lane gates fence new
+starts through native spawn, the `omp` request write or spool publication.
+Waiting for locks or revalidation consumes the original budget; handoff checks
+do not renew it. The initial HTTP attempt also rechecks its cutoff. Pause
+acknowledgement cannot cancel inference or a request already sent.
+
+AnswerLoop admits the **run** against the participation permit, not a new run
+per slot. A brief permit outage mid-run need not abort later slots. Each slot
+still has its own guarded handoff and deadline; submitting the winner is a
+separate admission decision. For spool work a visible request can still be
+`NotStarted` when a winning `Void` proves it was **never claimed**. A claimed
+or indeterminate start is not refunded on timeout. See the [spool arbitration
+rules](SPOOL-HARNESS.md#1-five-noun-mental-model).
 
 Models return only task payloads: an answer, or a score and reasoning. agmi generates the native invocation identity outside the prompt and validates the returned native run against it. Hermes additionally binds the session, task, turn and exact current user/terminal assistant boundary; OpenClaw must return the invocation's native run ID. Unsupported native APIs fail preflight; mismatched completion evidence remains unknown and charged, not a valid artifact or permission to submit. Historical binding failures are not repaired by this cutover. Existing harness installations and authentication are untouched.
 
@@ -674,10 +870,8 @@ minima, local delays, and conservative legacy floors.
 `unattributed_shared_floor_at` reports a later shared floor without reliable
 source evidence. This does not change when the controller retries.
 Accepted/included work awaiting finality is also background follow-up when the canonical policy permits fresh participation. Its age alone does not make an open lane unhealthy. Same-work uncertainty, unavailable fresh evidence and actual admission fences still do. Model-failure diagnostics come from immutable model completion, not a later receipt or protocol error.
-Exit codes retain distinct purposes: `status` succeeds when its snapshot is read;
-`health` succeeds when its selected operational checks pass; `doctor` succeeds
-when an unattended path exists and repair did not fail. A scheduled automatic
-retry can coexist with degraded health. None is proof of remote finality.
+Use the [decision and exit table](#operator-decision) rather than treating a
+successful snapshot or scheduled retry as proof of remote finality.
 `status.assessment_scope` makes its local snapshot scope explicit; it does not
 probe filesystem headroom. `health`/`doctor` include their configured disk check.
 Each `work.<lane>.operational` describes current lane health;
@@ -719,29 +913,39 @@ inactivity; `null` preserves insufficient evidence. A heartbeat, `run --once`,
 or a matched process without current journal evidence does not establish
 continuation. Completion is scoped to fresh local evidence, not rewards.
 
-The default `health` exit contract is unchanged: admission waits can still
-fail health even when recovery is automatic. The installed `agmi-health.service`
-opts into `--managed-exit`: exit 0 is clear (possibly with warnings), exit 3 is a
-proven timed admission wait with no independently failing check, and exit 1
-remains a health failure. The unit accepts 0 and 3. This does not change `ok`,
-`healthy`, readiness issues or authority. Agents should use `intervention`, not
-`attention_required` or the exit code alone, to decide whether to ask a human.
-A concurrent current discovery failure still fails the managed check even
-when an independent retry has a known deadline.
+The installed `agmi-health.service` uses [managed exit codes](#command-exit-codes).
+A qualified wait does not change `ok`, `healthy`, readiness issues or authority.
+An independently failing check is not excused by another lane's retry deadline.
 The read-only probe runs without a private `/tmp` mount so its Linux user
 namespace can verify the controller executable in `/proc`. The controller
 and its native model workspace remain isolated; if process attribution is
 unavailable, the probe does not claim a proven wait.
-`doctor` exits successfully only when `unattended` is true and its repair scan/
-application has no failure. A repair can therefore be `applied` while the command
-still exits nonzero because participation is paused or other blockers remain.
+Doctor probes user-systemd autostart and linger only for the installation it can
+attribute to the selected configuration. Caller-managed installs need their own
+supervisor checks. Inspect service and timer separately: a dangling timer link
+needs review even with the service enabled. If writer authority is unavailable,
+check `writer_authority.state` and `recovery_prerequisite` before attempting repair.
 
-`--repair` explicitly authorizes token-fenced refusal recovery and local legacy
-identity-evidence normalization. It discovers candidates and rechecks them under the configuration,
-account and admission locks; no IDs or copied tokens are required. It never clears
-blanket unknowns, replays uncertain work, raises budgets, or guarantees every
-retained outcome will resolve. Human previews
-show each candidate's classification and evidence limitation. Legacy 429 retirement
+### Guarded doctor repair
+
+`doctor --repair` authorizes only token-fenced refusal recovery and local legacy
+identity-evidence normalization. **Each invocation creates and freezes its own
+candidate set.** A previous read-only preview is not an approval token or a
+reservation. No copied tokens or IDs are required. Check eligible, shown and
+omitted counts; `agmi --json doctor --verbose` gives more detail. For execution
+the 2 MiB updater receipt budget reserves 128 KiB for other fields and allows
+7,680 rows (`2 × eligible + ineligible`, including possible outcomes). An
+oversized plan fails with `repair_receipt_too_large` before service stop or
+repair; it is never silently applied as a truncated batch.
+
+Before managed stop, doctor checks saved companion metadata and routing
+eligibility under existing authority without rebinding the account. An invalid
+[origin policy](#configurable-origin-fallback-configoriginstoml) blocks repair
+(`execution=not_started`); fix it before requesting repair again. Eligibility
+and tokens are rechecked under the configuration, account and admission locks.
+Changed candidates are skipped, not replaced with newly eligible work.
+
+Review evidence limits and retry floors for each refusal class. Legacy 429 retirement
 uses the developer-reported rejection policy: the original response body was not
 retained, hidden contradictions cannot be ruled out, and no new upstream
 verification is performed. This proves no independent finality.
@@ -777,10 +981,10 @@ A newly restored process without a fresh controller observation remains
 `undetermined`, not a claim that participation has resumed.
 
 `repairs.counts` are exact when available, independently of compact detail.
-`--repair` freezes the preview and rechecks each candidate before applying it.
-If a complete receipt cannot fit the legacy updater's 2 MiB limit, Doctor
-refuses before stopping the service or applying repairs. A missing receipt
-after launch does not prove that no effects occurred; inspect before retrying.
+Inspect each outcome, any failure and runtime restoration separately. A repair
+can be `applied` yet the command exit nonzero because the account remains paused,
+other blockers persist or a later step failed. Missing receipts after launch do
+not establish that nothing changed; inspect before retrying.
 
 ## Storage ownership
 
@@ -846,11 +1050,12 @@ participation. Pre-signing `v0.4.4` binaries do not verify `SHA256SUMS.sig` on
 a first network upgrade; bootstrap them from independently verified release
 assets using local `agmi update --binary <path> --sha256 <digest>`.
 
-`--check` and `--dry-run` never execute incoming code, activate, repair or convert.
-They report operational compatibility as `not_assessed`, not installability; this
-also applies with `--migrate`. Standalone `--check` needs no configuration, journal
-or daemon, and writes only private passive release evidence. Failed/refused fresh
-checks exit nonzero. Inspect availability, reason and dated last-good evidence.
+`update --check` is a network read plus a passive user-cache write. It needs no
+configuration, journal or daemon. Failed or refused fresh checks exit nonzero;
+inspect availability, reason and dated last-good evidence. Neither `--check` nor
+`--dry-run` executes incoming code, activates, repairs or converts. Operational
+compatibility is `not_assessed`, not a promise of installability. `--check` cannot
+be combined with `--migrate`.
 Automatic activation requires verified signatures, host/build compatibility,
 protocol fencing and conservative version/commit ancestry evidence. Dirty,
 divergent or unproven source ordering is not resolved by downgrading. Equal
@@ -912,11 +1117,14 @@ race them against an update; inspect conflicts instead of assuming their intent
 can be inferred. A cancelled completed conversion may finalize without restoring
 old activity/pause/boot intent, reported explicitly as `cancelled`, not `restored`.
 
-After a successful ordinary update/no-op, the exact selected executable runs read-only doctor.
-`--repair` additionally authorizes its existing guarded refusal recovery, including
-the disclosed legacy-429 policy limitation; it is not permission to replay
-uncertain writes or clear history. Checks/dry runs never repair, and `--check`
-cannot be combined with `--repair`. A failed update does not proceed to repair.
+After a successful ordinary update or no-op, the selected executable runs
+read-only doctor by default. `update --repair` instead authorizes the same
+[guarded repair](#guarded-doctor-repair), including its frozen invocation,
+receipt cap and legacy-429 limitation. Checks, dry runs and failed installations
+never start repair. A later repair or drain refusal can exit nonzero **after**
+installation; inspect installation, repair counts, truncation and restoration
+independently. Older selected binaries may omit `operator_decision`; use the
+[legacy fallback](#operator-decision), not a fabricated CLEAR.
 
 JSON `data.update`, `data.installation`, `data.compatibility`, `data.migration`,
 `data.restoration`, `data.repair` and `data.readiness` are separate outcomes.
@@ -1100,7 +1308,7 @@ Missing or incomplete captured policy, including any lane revision, yields `effe
 
 `operational.status` separates `clear` (no observed operational issue under the requested checks), `blocked` (admission fenced), `degraded` (other operational issues) and `unknown` (required policy or admission evidence unavailable). Top-level `healthy` and the exit status reflect these operational conditions. Retained unknown outcomes are warnings (`pending_outcome_uncertain`), not operational failures by themselves: healthy participation can report `attention_required = true` and `risk.attention_required = true`. Actual admission blocks still fail health, as do stale or missing observations, overdue work, exhausted finite capacity, strict-policy uncertainty gates and other operational faults. Background-resource failure never poisons a healthy sibling lane. This classification never changes journal outcomes, risk counts, admission limits or replay safeguards, and never guarantees every retained outcome will resolve or proves independent finality.
 
-`operational_now` labels current state; `historical_uncertainty` conservatively describes retained-history scope, and `operator_action_required` separates intervention from audit attention. `severity` retains unknown/blocked/degraded distinctions. Refresh failure is transient only while original complete proof for that same lane remains valid; no new grace timer or borrowed freshness hides authentication, admission or overdue-work faults.
+`operational_now` labels current state; `historical_uncertainty` conservatively describes retained-history scope, and the [operator decision](#operator-decision) separates recommended action from audit attention. `severity` retains unknown/blocked/degraded distinctions. Refresh failure is transient only while original complete proof for that same lane remains valid; no new grace timer or borrowed freshness hides authentication, admission or overdue-work faults.
 
 Health exposes `components.controller`, `.answer`, `.judge`, `.mine` and `api.identity`, `api.lanes.{answer,judge,mine}`, plus per-binding `api.resources`. Each health entry has `state`, bounded `reasons`, nullable observation/age and structured next actions; lane entries include effective mode. Resource entries identify owner, purpose, local operation and binding revision—not raw bearer identifiers.
 

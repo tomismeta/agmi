@@ -335,8 +335,46 @@ pub(super) fn render_recovery_ack(out: &mut String, data: &Value, ui: &Ui) {
     );
 }
 
+pub(super) fn render_resolve(out: &mut String, data: &Value, ui: &Ui) {
+    let text = |key: &str| data[key].as_str().unwrap_or("unknown");
+    let _ = writeln!(
+        out,
+        "Resolve {}: {} · resolved={} · no replay authorized",
+        op_hash(data["operation_id"].as_i64()),
+        text("state"),
+        fmt_opt_bool(data["resolved"].as_bool())
+    );
+    if data["target_request_attempted"] == true {
+        out.push_str("Target request: attempted\n");
+    } else {
+        let _ = writeln!(out, "Target request: skipped ({})", text("skip_reason"));
+    }
+    let _ = writeln!(
+        out,
+        "Evidence: {} · finality={} · network requests reset={}",
+        text("evidence"),
+        text("finality"),
+        fmt_opt_bool(data["network_requests_reset"].as_bool())
+    );
+    let _ = write!(
+        out,
+        "Active restriction: {}",
+        data["active_restriction"]
+            .as_str()
+            .unwrap_or("none recorded")
+    );
+    if let Some(at) = data["retry_at"].as_i64() {
+        let _ = write!(out, " · retry eligible {}", ui.format_ts(at));
+    }
+    out.push('\n');
+}
+
 pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     let view: RecoveryTriageView = views::from_value(data);
+    if view.journal_initialized == Some(false) {
+        out.push_str("Uncertainty triage: journal not initialized; no retained evidence to assess. No replay authorized.\n");
+        return;
+    }
     let total = view.total_unresolved.unwrap_or(0);
     let reviewable = view.actionable_count.unwrap_or_else(|| {
         [
@@ -388,13 +426,37 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         ui.bold("Uncertainty triage:"),
         ui.dim("(read-only · replay_authorized=false)")
     );
-    if total == 0 {
+    if let Some(summary) = &view.uncertainty_summary {
         let _ = writeln!(
             out,
-            "  {} no unresolved operations retained.",
-            ui.ok("clear:")
+            "Tracked: {} = {} unresolved remote effects + {} unresolved model attempts + {} confirmed awaiting checkpoint finality",
+            opt_u64(summary.total_tracked, "unknown"),
+            opt_u64(summary.unresolved_effects, "unknown"),
+            opt_u64(summary.unresolved_model_attempts, "unknown"),
+            opt_u64(summary.awaiting_checkpoint_finality, "unknown")
         );
+    }
+    if total == 0 {
+        if view.total_unresolved.is_none() {
+            out.push_str("  Tracked operation count unavailable.\n");
+        } else if view.filters.lane.is_some()
+            || view.filters.epoch.is_some()
+            || view.filters.unacknowledged == Some(true)
+        {
+            out.push_str(
+                "  No tracked operations match these filters; other records may remain.\n",
+            );
+        } else {
+            out.push_str("  No unresolved operations retained.\n");
+        }
         return;
+    }
+    if reviewable == 0 {
+        out.push_str(
+            "  No reviewable work in this view. Retain the evidence; no acknowledgement needed.\n",
+        );
+    } else {
+        out.push_str("  Investigation: reviewable + retained partition these records independently of disposition. Reviewable does not necessarily mean blocked.\n");
     }
     if let Some(disp) = view
         .operational_disposition
@@ -416,7 +478,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             out,
             "  {} active_background={active_bg} · retired_404={retired_bg}{ack_part} {}",
             ui.bold("Bound polling breakdown:"),
-            ui.dim("(pollable bound ops incl. checkpoint receipts; retired jobs perform 0 automatic polls)")
+            ui.dim("(eligible follow-ups incl. checkpoint receipts, not active reads; retired jobs perform 0 automatic polls)")
         );
     }
     if let Some(clause) = linked_answer_retry_clause(
@@ -508,17 +570,17 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             }
             ("current_bound", p) if mixed_retired_bound && p > 0 && p == count => {
                 format!(
-                    "Past-epoch · bound ({active_bound} actively polled, {retired_404} retired (14d 404))"
+                    "Past-epoch · bound ({active_bound} poll-eligible, {retired_404} retired (14d 404))"
                 )
             }
             ("current_bound", p) if mixed_retired_bound && p > 0 => {
                 format!(
-                    "Current & past-epoch · bound ({p} past-epoch; {active_bound} actively polled, {retired_404} retired (14d 404))"
+                    "Current & past-epoch · bound ({p} past-epoch; {active_bound} poll-eligible, {retired_404} retired (14d 404))"
                 )
             }
             ("current_bound", _) if mixed_retired_bound => {
                 format!(
-                    "Current · bound ({active_bound} actively polled, {retired_404} retired (14d 404))"
+                    "Current · bound ({active_bound} poll-eligible, {retired_404} retired (14d 404))"
                 )
             }
             ("current_bound", p) if p > 0 && p == count => {
@@ -535,7 +597,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             }
             ("historical_bound", _) if mixed_retired_bound => {
                 format!(
-                    "Historical · bound (retained · {active_bound} actively polled, {retired_404} retired (14d 404))"
+                    "Historical · bound (retained · {active_bound} poll-eligible, {retired_404} retired (14d 404))"
                 )
             }
             ("current_model_unknown", p) if p > 0 && p == count => {
@@ -570,17 +632,20 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         };
         let _ = writeln!(
             out,
-            "  - {} count={count} ({}) · oldest={}{retired} · ids=[{}{}]",
+            "  - {} count={count} ({}) · oldest={}{retired} · ids=[{}]",
             ui.bold(&label),
             lanes.join(", "),
             opt_dur(bucket.oldest_age_seconds, "?"),
-            ids.join(", "),
-            if bucket.sample_truncated == Some(true) {
-                "…"
-            } else {
-                ""
-            }
+            ids.join(", ")
         );
+        let omitted = count.saturating_sub(ids.len() as u64);
+        if omitted > 0 || bucket.sample_truncated == Some(true) {
+            let _ = writeln!(
+                out,
+                "    Sample: {} shown · {omitted} IDs omitted; totals unchanged.",
+                ids.len()
+            );
+        }
         if !bucket.sample_items.is_empty() {
             let bits: Vec<String> = bucket
                 .sample_items
@@ -594,6 +659,9 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                     .flatten()
                     .unwrap_or_default();
                     let mut parts = Vec::new();
+                    if let Some(n) = item.corrupt_evidence_count.filter(|n| *n > 0) {
+                        parts.push(format!("{n} corrupt evidence records"));
+                    }
                     let base = if item.category_history.len() > 1 {
                         let formatted: Vec<String> = item
                             .category_history
@@ -666,15 +734,26 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             if !bits.is_empty() {
                 let _ = writeln!(out, "    diagnostics: {}", bits.join(", "));
             }
+            if bucket.sample_items.len() > 3 {
+                let _ = writeln!(
+                    out,
+                    "    {} more sample details in --json.",
+                    bucket.sample_items.len() - 3
+                );
+            }
         }
         if let Some(path) = bucket.recovery_path.as_deref() {
-            let safe_path = if all_retired_bound && path.contains("controller polls automatically")
-            {
-                "polling retired (14d 404; 0 automatic polls; on-demand resolve available via `agmi recover resolve --operation <id>`)"
-            } else {
-                path
-            };
-            let _ = writeln!(out, "    path: {}", ui.dim(safe_path));
+            let _ = writeln!(out, "    path: {}", ui.dim(path));
+        }
+        match key {
+            "live_dispatching" => out.push_str("    Wait for bounded completion; never replay.\n"),
+            "current_bound" | "historical_bound" | "awaiting_checkpoint" if !all_retired_bound => {
+                out.push_str("    Check `agmi reads --all` for each operation's poll eligibility and deadline. Eligibility is not an active read.\n");
+            }
+            "current_unbound" => out.push_str("    Inspect privately and preserve the unknown outcome. Check current lane admission separately; do not resubmit.\n"),
+            "historical_unbound_acknowledged" => out.push_str("    No capacity released. Use --unacknowledged to omit reviewed history.\n"),
+            "settlement_window_closed" => out.push_str("    Confirmation remains on record; checkpoint finality was not verified.\n"),
+            _ => {}
         }
     }
     let unack_hist = view
@@ -685,7 +764,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     if unack_hist > 0 {
         let _ = writeln!(
             out,
-            "Hint: preview bulk acknowledgement with `agmi recover ack --bucket historical_unbound_unacknowledged --dry-run` (never replays or mutates ledger state)."
+            "Historical review alone does not require stopping. Live bulk preview: `agmi recover ack --bucket historical_unbound_unacknowledged --dry-run`."
         );
     }
     let retired_total = view.retired_bound_count.unwrap_or(0);
@@ -701,9 +780,11 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             "Hint: hide retired 14d-404 samples with `agmi recover triage --hide-retired`{ack_hint}."
         );
     }
-    if let Some(note) = view.note.as_deref() {
-        let _ = writeln!(out, "{}", ui.dim(note));
+    if unack_hist > 0 || retired_acked < retired_total {
+        out.push_str("Bulk preview is safe while running. Triage filters do not carry over: narrow with --lane/--older-than and review each batch of up to 500. Use `agmi recover inspect --operation <id>` for single-operation review.\n");
+        out.push_str("After private review, only with authorization and the writer stopped: apply the reviewed bulk selection without --dry-run, or use recover ack --operation <id>. Audit-only local write; outcome, capacity and routing fences unchanged.\n");
     }
+    out.push_str("Unknown outcomes never expire by age. Triage and acknowledgement never authorize replay.\n");
 }
 
 pub(super) fn render_recovery_rebind(out: &mut String, data: &Value, ui: &Ui) {
@@ -720,7 +801,7 @@ pub(super) fn render_recovery_rebind(out: &mut String, data: &Value, ui: &Ui) {
             "{} {} {}",
             ui.bold("Authority rebind preview:"),
             ui.status_badge(cls),
-            ui.dim("(read-only — no locks or journal changed)")
+            ui.dim("(preview only; SQLite may create shared memory)")
         )
     };
     let _ = writeln!(out, "{header}");
@@ -763,30 +844,30 @@ pub(super) fn render_recovery_rebind(out: &mut String, data: &Value, ui: &Ui) {
     } else if let Some(jreason) = data["journal"]["reason"].as_str() {
         let _ = writeln!(out, "  Journal:   invalid ({jreason})");
     }
-    if !applied && data["lost_witness"] == true {
-        let _ = writeln!(
-            out,
-            "  {} Independent dispatch witness (.binding) is absent. Confirm externally that all prior controllers are stopped and this journal+WAL is the latest copy.",
-            ui.warn("LOST WITNESS:")
+    if applied {
+        out.push_str(
+            "  Account remains paused. Review ownership and health before any authorized resume.\n",
         );
-    }
-    if !applied && let Some(token) = data["preview_token"].as_str() {
-        if let Some(cmd) = data["apply_command"].as_str() {
-            let _ = writeln!(out, "  Apply:     {cmd}");
-        } else {
-            let ack_flag = if data["requires_acknowledge_lost_witness"] == true {
-                " --acknowledge-lost-witness"
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "  Apply:     agmi recover rebind --apply {token}{ack_flag}"
-            );
+    } else if cls == "use_existing_adopt" {
+        out.push_str("  Adoption writes local authority. Externally stop and fence all controllers, timers and supervisors and verify this is the latest consistent journal including WAL before authorizing it.\n");
+    } else if data["eligible"] == true {
+        out.push_str("  Applying writes local authority. Before authorizing, verify:\n");
+        for assumption in data["fencing_assumptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let _ = writeln!(out, "  - {assumption}");
         }
+    } else if let Some(hint) = data["next_hint"].as_str() {
+        let _ = writeln!(out, "  {hint}");
     }
-    if let Some(hint) = data["next_hint"].as_str() {
-        let _ = writeln!(out, "  Next:      {}", ui.dim(hint));
+    if data["next_actions"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        out.push_str("Next:\n");
     }
 }
 

@@ -1932,17 +1932,20 @@ impl Store {
             None,
             lane_revisions,
         )?;
+        let mut corrupt = Vec::new();
         let (origin_delivery, origin_delivery_windows, request_activity) = self
             .diagnostic_runtime_telemetry(
                 policy.as_ref(),
                 facts_snapshot.authority_epoch,
                 facts_snapshot.at,
+                &mut corrupt,
             )?;
         let read_schedule = self.diagnostic_read_schedule(
             policy.as_ref(),
             effective_config.as_ref(),
             facts_snapshot.authority_epoch,
             facts_snapshot.at,
+            &mut corrupt,
         )?;
         let default_cfg = Config::default();
         let operational_disposition = self.operational_disposition_in_tx(
@@ -1956,6 +1959,9 @@ impl Store {
             "reads_truncated": reads_truncated,
             "operational_disposition": operational_disposition,
         });
+        if !corrupt.is_empty() {
+            out["corrupt_snapshots"] = json!(corrupt);
+        }
         if let Some(delivery) = origin_delivery {
             out["origin_delivery"] = delivery;
         }
@@ -2351,6 +2357,7 @@ impl Store {
                     String,
                     Option<bool>,
                     i64,
+                    Option<String>,
                 );
                 let answer_epoch = if kind == LaneId::Answer { epoch } else { None };
                 let strict_o_epoch = sql_strict_solver_epoch_expr("o.request");
@@ -2358,9 +2365,17 @@ impl Store {
                     |work_key: Option<&str>| -> rusqlite::Result<Option<ModelAttemptRow>> {
                         self.db.query_row(
                     &format!(
-                        "SELECT o.id,o.work_key,o.state,json_extract(e.model_attempt,'$.completion'),o.revision,
-                     json_extract(e.model_attempt,'$.producer.preflight_admission.authority_epoch')=(SELECT authority_epoch FROM runtime_authority WHERE singleton=1),
-                     o.updated_at
+                        "SELECT o.id,o.work_key,o.state,
+                     CASE WHEN e.model_attempt IS NOT NULL AND NOT json_valid(e.model_attempt) THEN 'invalid'
+                          WHEN json_type(e.model_attempt,'$.completion') IS NOT NULL
+                          AND json_type(e.model_attempt,'$.completion')!='null'
+                          THEN json_quote(json_extract(e.model_attempt,'$.completion')) END,o.revision,
+                     CASE WHEN json_valid(e.model_attempt) THEN json_extract(e.model_attempt,'$.producer.preflight_admission.authority_epoch')=(SELECT authority_epoch FROM runtime_authority WHERE singleton=1) END,
+                     o.updated_at,
+                     CASE WHEN o.kind='answer' AND json_valid(o.payload) AND json_valid(o.request) THEN json_object(
+                         'answer',json_extract(o.payload,'$.answer'),
+                         'words',json_extract(o.request,'$.solver.words'),
+                         'history',json_extract(o.request,'$.solver.history')) END
                      FROM operations o LEFT JOIN operation_evidence e ON e.operation_id=o.id
                      WHERE o.kind=?1 AND (?2 IS NULL OR {strict_o_epoch}=?2)
                      AND (?3 IS NULL OR o.work_key=?3)
@@ -2368,7 +2383,7 @@ impl Store {
                      ORDER BY o.id DESC LIMIT 1"
                     ),
                     params![kind.as_str(),answer_epoch,work_key],
-                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()
+                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()
                     };
                 let latest = match kind {
                     LaneId::Judge => query_latest(op.as_ref().map(|op| op.key.as_str()))?,
@@ -2390,15 +2405,34 @@ impl Store {
                     revision,
                     current_runtime,
                     op_updated_at,
+                    lint_context,
                 )) = latest
                 {
+                    if let Some(report) =
+                        super::epoch::analyze_answer_row_naturalness(lint_context.as_deref())
+                    {
+                        let mut tags = Vec::new();
+                        if report.one_word_sentence_triplet {
+                            tags.push("one_word_sentence_triplet");
+                        }
+                        if report.crammed_all_words_single_sentence {
+                            tags.push("crammed_all_words_single_sentence");
+                        }
+                        if report.high_history_overlap {
+                            tags.push("high_history_overlap");
+                        }
+                        lane["lint"] = json!(tags);
+                        lane["lint_operation_id"] = json!(id);
+                    }
                     let model_assessment =
                         self.model_retry_assessment(kind, &key, config, now())?;
-                    let completion = completion.and_then(|value| {
-                        serde_json::from_str::<NativeAttemptCompletion>(&value).ok()
-                    });
                     lane["model"] = serde_json::to_value(&model_assessment)?;
                     let model = &mut lane["model"];
+                    let completion = completion.and_then(|value| {
+                        serde_json::from_str::<NativeAttemptCompletion>(&value)
+                            .inspect_err(|_| model["corrupt_completion"] = json!(true))
+                            .ok()
+                    });
                     model["operation_id"] = json!(id);
                     model["state"] = json!(state);
                     model["current_runtime"] = json!(current_runtime == Some(true));
@@ -2482,6 +2516,27 @@ impl Store {
                     retry_reason = reason;
                     retry_at = next;
                 }
+                let veto = blocker.map(|(code, _)| code);
+                let mut lineage = json!({
+                    "prior_operation_id":original.id,"prior_state":original.state,"reason":veto
+                });
+                let run = &lane["answerloop"];
+                if run["operation_id"] == original.id && run["linked_retry_operation_id"].is_i64() {
+                    lineage["operation_id"] = run["linked_retry_operation_id"].clone();
+                    lineage["state"] = run["linked_retry_state"].clone();
+                } else if veto == Some("answer_already_accepted")
+                    && let Some((id, state)) = self.db.query_row(
+                        "SELECT o.id,o.state FROM operation_links l JOIN operations o ON o.id=l.operation_id
+                         WHERE l.retry_of=?1 AND o.kind='answer' AND o.work_key=?2 AND o.id>?1
+                         AND o.state IN ('included_pending','confirmed','final') ORDER BY o.id DESC LIMIT 1",
+                        params![original.id, original.key],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                    ).optional()?
+                {
+                    lineage["operation_id"] = json!(id);
+                    lineage["state"] = json!(state);
+                }
+                lane["retry_lineage"] = lineage;
                 lane["retry"] = json!({"original_operation_id":original.id,"policy_eligible":blocker.is_none(),
                         "reason":retry_reason,"next_at":retry_at,
                         "restriction_basis":lane["admission"]["restriction_basis"],
@@ -2547,21 +2602,22 @@ impl Store {
         })
     }
 
-    pub(super) fn diagnostic_runtime_telemetry(
+    fn diagnostic_runtime_telemetry(
         &self,
         policy: Option<&Value>,
         authority_epoch: Option<u64>,
         at: i64,
+        corrupt: &mut Vec<&'static str>,
     ) -> Result<(Option<Value>, Option<Value>, Option<Value>)> {
         const MAX_WINDOW_SNAPSHOT_STALE_SECONDS: i64 = 300;
         let Some(policy) = policy else {
             return Ok((None, None, None));
         };
-        let raw_delivery = policy.get("origin_delivery").filter(|v| v.is_object());
+        let raw_delivery = policy.get("origin_delivery").filter(|v| !v.is_null());
         let raw_windows = policy
             .get("origin_delivery_windows")
-            .filter(|v| v.is_object());
-        let raw_activity = policy.get("request_activity").filter(|v| v.is_object());
+            .filter(|v| !v.is_null());
+        let raw_activity = policy.get("request_activity").filter(|v| !v.is_null());
         if raw_delivery.is_none() && raw_windows.is_none() && raw_activity.is_none() {
             return Ok((None, None, None));
         }
@@ -2649,16 +2705,16 @@ impl Store {
         });
         let windows_fresh =
             observed_at >= 0 && at.saturating_sub(observed_at) <= MAX_WINDOW_SNAPSHOT_STALE_SECONDS;
+        if raw_delivery.is_some() && delivery.is_none() {
+            corrupt.push("origin_delivery");
+        }
         let windows = if windows_fresh {
             raw_windows.and_then(|raw| {
                 let snapshot = serde_json::from_value::<
                     crate::net::origins::OriginDeliveryWindowsSnapshot,
                 >(raw.clone())
                 .ok()?;
-                if !snapshot.is_valid()
-                    || at.saturating_sub(snapshot.sampled_at) > MAX_WINDOW_SNAPSHOT_STALE_SECONDS
-                    || snapshot.sampled_at > at.saturating_add(60)
-                {
+                if !snapshot.is_valid() {
                     return None;
                 }
                 let validated = serde_json::to_value(&snapshot).ok()?;
@@ -2674,11 +2730,10 @@ impl Store {
                         raw.clone(),
                     )
                     .ok()?;
-                if !snapshot.validate_with_reference(
+                if !snapshot.validate(
                     crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
                     &crate::protocol::ACTIVITY_KIND_NAMES,
                     &crate::protocol::ACTIVITY_CLASS_NAMES,
-                    Some(at),
                 ) {
                     return None;
                 }
@@ -2688,31 +2743,48 @@ impl Store {
         } else {
             None
         };
-        Ok((delivery, windows, activity))
+        if windows_fresh {
+            if raw_windows.is_some() && windows.is_none() {
+                corrupt.push("origin_delivery_windows");
+            }
+            if raw_activity.is_some() && activity.is_none() {
+                corrupt.push("request_activity");
+            }
+        }
+        let recent = |value: &Value| {
+            value["sampled_at"].as_i64().is_some_and(|ts| {
+                at.saturating_sub(ts) <= MAX_WINDOW_SNAPSHOT_STALE_SECONDS
+                    && ts <= at.saturating_add(60)
+            })
+        };
+        Ok((delivery, windows.filter(recent), activity.filter(recent)))
     }
 
-    pub(super) fn diagnostic_read_schedule(
+    fn diagnostic_read_schedule(
         &self,
         policy: Option<&Value>,
         effective_config: Option<&Config>,
         authority_epoch: Option<u64>,
         at: i64,
+        corrupt: &mut Vec<&'static str>,
     ) -> Result<Vec<crate::store::reads::QualifiedReadScheduleLane>> {
         const MAX_SCHEDULE_AGE_SECONDS: i64 = 30;
         let (Some(policy), Some(config), Some(epoch)) = (policy, effective_config, authority_epoch)
         else {
             return Ok(Vec::new());
         };
-        let Some(raw) = policy.get("read_schedule").filter(|v| v.is_object()) else {
+        let Some(raw) = policy.get("read_schedule").filter(|v| !v.is_null()) else {
             return Ok(Vec::new());
         };
-        let Ok(snapshot) =
+        let Some(snapshot) =
             serde_json::from_value::<crate::store::ReadScheduleSnapshot>(raw.clone())
+                .ok()
+                .filter(|snapshot| snapshot.validate())
         else {
+            corrupt.push("read_schedule");
             return Ok(Vec::new());
         };
-        if !snapshot.validate()
-            || snapshot.sampled_at > at
+        if snapshot.sampled_at > at
             || at.saturating_sub(snapshot.sampled_at) > MAX_SCHEDULE_AGE_SECONDS
             || !self.has_table("runtime_state")?
         {
@@ -3481,6 +3553,28 @@ impl Store {
                         context,
                         status_at,
                     );
+                if kind == LaneId::Judge
+                    && state == "unknown"
+                    && !has_job
+                    && !has_tx
+                    && !settlement_closed
+                    && !row_historical
+                    && work["judge"]["same_assignment_unknown"] != true
+                    && context.is_some_and(|ctx| {
+                        ctx.fresh
+                            && if ctx.scope.admission_open {
+                                nonblocking_flat == Some(false)
+                            } else {
+                                judging_work_positively_listed_at(
+                                    judge_assessment,
+                                    &fact.key,
+                                    status_at,
+                                )
+                            }
+                    })
+                {
+                    work["judge"]["same_assignment_unknown"] = json!(true);
+                }
                 let nonblocking_bool = nonblocking_flat == Some(true);
                 let acknowledged_historical =
                     historical_unbound_unknown && operator_acknowledged_at.is_some();
@@ -3976,8 +4070,14 @@ impl Store {
         status["last_progress_at"] = json!(last_progress);
         status["last_safety_observation_at"] = json!(safety);
         status["last_reported_build"] = json!(policy.as_ref().map(|p| &p["build"]));
-        let (origin_delivery, origin_delivery_windows, request_activity) =
-            self.diagnostic_runtime_telemetry(policy.as_ref(), authority_epoch, status_at)?;
+        let mut corrupt = Vec::new();
+        let (origin_delivery, origin_delivery_windows, request_activity) = self
+            .diagnostic_runtime_telemetry(
+                policy.as_ref(),
+                authority_epoch,
+                status_at,
+                &mut corrupt,
+            )?;
         if let Some(delivery) = origin_delivery {
             status["origin_delivery"] = delivery;
         }
@@ -3992,7 +4092,11 @@ impl Store {
             effective_config.as_ref(),
             authority_epoch,
             status_at,
+            &mut corrupt,
         )?;
+        if !corrupt.is_empty() {
+            status["corrupt_snapshots"] = json!(corrupt);
+        }
         let mut reads_schedule_views = Vec::with_capacity(read_schedule.len());
         for entry in &read_schedule {
             if let Some(status_view) = entry.status_view() {
@@ -4116,7 +4220,7 @@ impl Store {
             .as_deref()
             .and_then(OperationState::parse)
             .map(OperationState::as_str);
-        let plan: Value = serde_json::from_str(&plan_json).unwrap_or_else(|_| json!({}));
+        let plan = serde_json::from_str::<Value>(&plan_json).unwrap_or(Value::Null);
         let planned_slots = plan["max_calls_per_run"].as_u64();
         let (slots_executed, slots_recorded, current_stage, current_slot_index): (
             u64,
@@ -4373,6 +4477,9 @@ impl Store {
             "run_deadline_at": run_deadline_at,
             "last_prelaunch_fault": last_prelaunch_fault,
         });
+        if planned_slots.is_none() {
+            summary["corrupt_plan"] = json!(true);
+        }
         if let Some(obs) = observability {
             summary["observability"] = obs;
         }

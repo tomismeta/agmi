@@ -1,4 +1,7 @@
 use super::*;
+use crate::decision::store_control::{
+    LaneCasInput, LaneCasOutcome, LaneGate, LaneShiftInput, classify_lane_shift, decide_lane_cas,
+};
 use anyhow::ensure;
 use std::time::{Duration, Instant};
 
@@ -214,7 +217,7 @@ impl LaneAdmissionGuard {
         lane: LaneId,
         timeout: Duration,
     ) -> Result<Self> {
-        let control = ExistingLaneControlStore::open(config, false, timeout)?;
+        let control = ExistingLaneControlStore::open(config, false, Instant::now() + timeout)?;
         let guard = Self::lock(config, &control.binding.database_id, lane, false, None)?;
         guard.validate(&control.db, config)?;
         control.check_files()?;
@@ -440,8 +443,13 @@ pub(super) fn classify_required_lane_state(db: &Connection) -> Result<LaneStateM
     let address = identity["address"]
         .as_str()
         .context(LaneControlError::Continuity)?;
-    let mut lane_checks = Vec::with_capacity(LaneId::COUNT);
-    for lane in LaneId::ALL {
+    let mut gates = [LaneGate {
+        device: 0,
+        live_device: 0,
+        inode_matches: false,
+    }; LaneId::COUNT];
+    let mut first_path = None;
+    for (gate, lane) in gates.iter_mut().zip(LaneId::ALL) {
         let (paused, revision, device, node, served): (i64, i64, i64, i64, i64) = db
             .query_row(
                 "SELECT c.paused,c.control_revision,c.gate_device,c.gate_inode,s.served_in_round
@@ -466,39 +474,40 @@ pub(super) fn classify_required_lane_state(db: &Connection) -> Result<LaneStateM
             }
         })?;
         let (live_dev, live_node) = inode(&file.metadata()?)?;
-        lane_checks.push((path, device, node, live_dev, live_node));
+        first_path.get_or_insert(path);
+        *gate = LaneGate {
+            device,
+            live_device: live_dev,
+            inode_matches: node == live_node,
+        };
     }
-    if lane_checks
-        .iter()
-        .all(|(_, device, node, live_dev, live_node)| (device, node) == (live_dev, live_node))
-    {
+    let mut input = LaneShiftInput {
+        gates,
+        state_valid: count == LaneId::COUNT,
+        shift_permitted: false,
+        parent_matches: false,
+        binding_matches: false,
+        anchors_match: false,
+    };
+    if classify_lane_shift(&input) == crate::decision::lifecycle::Shift::Exact {
         return Ok(LaneStateMatch::Exact);
     }
-    let Some((first_path, first_old, _, first_live, _)) = lane_checks.first() else {
-        return Err(LaneControlError::MissingState.into());
-    };
-    let old_dev = u64::try_from(*first_old).map_err(|_| LaneControlError::Continuity)?;
-    let new_dev = u64::try_from(*first_live).map_err(|_| LaneControlError::Continuity)?;
-    ensure!(
-        device_shift_permitted(old_dev, new_dev)
-            && lane_checks
-                .iter()
-                .all(|(_, dev, node, live_dev, live_node)| {
-                    *dev == *first_old && *live_dev == *first_live && *node == *live_node
-                }),
-        LaneControlError::Continuity
-    );
-    let parent = first_path.parent().context(LaneControlError::Continuity)?;
-    ensure!(dir_device(parent)? == new_dev, LaneControlError::Continuity);
+    let old_dev = u64::try_from(gates[0].device).map_err(|_| LaneControlError::Continuity)?;
+    let new_dev = u64::try_from(gates[0].live_device).map_err(|_| LaneControlError::Continuity)?;
+    input.shift_permitted = device_shift_permitted(old_dev, new_dev);
+    let parent = first_path
+        .as_deref()
+        .and_then(Path::parent)
+        .context(LaneControlError::Continuity)?;
+    input.parent_matches = dir_device(parent)? == new_dev;
     let binding_path = account_lock_path(chain, address, "binding")?;
     let binding = read_account_binding(&binding_path)?.context(LaneControlError::Continuity)?;
-    ensure!(
-        binding.database_id == id && binding.identity == digest(&raw),
-        LaneControlError::Continuity
-    );
+    input.binding_matches = binding.database_id == id && binding.identity == digest(&raw);
     let writer_path = account_lock_path(chain, address, "writer")?;
+    input.anchors_match =
+        binding.verified_anchor_device_shift(&writer_path, new_dev)? == Some((old_dev, new_dev));
     ensure!(
-        binding.verified_anchor_device_shift(&writer_path, new_dev)? == Some((old_dev, new_dev)),
+        classify_lane_shift(&input) == crate::decision::lifecycle::Shift::Uniform,
         LaneControlError::Continuity
     );
     Ok(LaneStateMatch::UniformShift { old_dev, new_dev })
@@ -641,8 +650,40 @@ struct ExistingLaneControlStore {
     writer: File,
     writer_path: PathBuf,
 }
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .context(LaneControlError::Busy)
+}
+
+pub(super) fn open_database_until(
+    path: &Path,
+    flags: rusqlite::OpenFlags,
+    deadline: Instant,
+) -> Result<Connection> {
+    let db = loop {
+        let budget = remaining(deadline)?;
+        match DATABASE_OPEN.try_lock() {
+            Ok(_opening) => {
+                break Connection::open_with_flags(path, flags).map_err(map_sqlite_busy)?;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(budget.min(Duration::from_millis(5)));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                bail!("database opening lock poisoned");
+            }
+        }
+    };
+    db.busy_timeout(remaining(deadline)?)
+        .map_err(map_sqlite_busy)?;
+    Ok(db)
+}
+
 impl ExistingLaneControlStore {
-    fn open(config: &Config, writable: bool, busy_timeout: Duration) -> Result<Self> {
+    fn open(config: &Config, writable: bool, deadline: Instant) -> Result<Self> {
+        remaining(deadline)?;
         let database_path = config.state_dir.join("state.sqlite3");
         if !database_path.exists() && !lock_path(config, "binding")?.exists() {
             return Err(LaneControlError::NotInitialized.into());
@@ -667,16 +708,10 @@ impl ExistingLaneControlStore {
         binding.check_admission(&admission_path, &fs::symlink_metadata(&admission_path)?)?;
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let mut db = {
-            let _opening = DATABASE_OPEN
-                .lock()
-                .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
-            Connection::open_with_flags(&database_path, flags).map_err(map_sqlite_busy)?
-        };
-        db.busy_timeout(busy_timeout).map_err(map_sqlite_busy)?;
+        let mut db = open_database_until(&database_path, flags, deadline)?;
         check_sqlite_has_moved(&db).context(LaneControlError::Continuity)?;
-        let deadline = Instant::now() + busy_timeout;
-        let version: i64 = db
+        let snapshot = db.unchecked_transaction().map_err(map_sqlite_busy)?;
+        let version: i64 = snapshot
             .query_row("SELECT version FROM control WHERE singleton=1", [], |r| {
                 r.get(0)
             })
@@ -685,27 +720,19 @@ impl ExistingLaneControlStore {
             version == CURRENT_JOURNAL_FORMAT,
             LaneControlError::UnsupportedFormat
         );
-        migration::ensure_complete(&db).map_err(map_anyhow_sqlite_busy)?;
-        validate_required_lane_state(&db)?;
-        Self::check_binding_in(&db, &binding, config).map_err(map_anyhow_sqlite_busy)?;
+        migration::ensure_complete(&snapshot).map_err(map_anyhow_sqlite_busy)?;
+        validate_required_lane_state(&snapshot)?;
+        Self::check_binding_in(&snapshot, &binding, config).map_err(map_anyhow_sqlite_busy)?;
+        snapshot.commit().map_err(map_sqlite_busy)?;
         if writable {
             drop(db);
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(LaneControlError::Busy)?;
-            db = {
-                let _opening = DATABASE_OPEN
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
-                Connection::open_with_flags(
-                    &database_path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .map_err(map_sqlite_busy)?
-            };
-            db.busy_timeout(remaining).map_err(map_sqlite_busy)?;
+            db = open_database_until(
+                &database_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                deadline,
+            )?;
             check_sqlite_has_moved(&db).context(LaneControlError::Continuity)?;
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
                 .map_err(map_sqlite_busy)?;
@@ -725,7 +752,9 @@ impl ExistingLaneControlStore {
             writer,
             writer_path,
         };
-        result.check_files()?;
+        result.db.busy_timeout(remaining(deadline)?)?;
+        result.check_files().map_err(map_anyhow_sqlite_busy)?;
+        result.db.busy_timeout(remaining(deadline)?)?;
         Ok(result)
     }
 
@@ -799,7 +828,8 @@ fn control_token(db: &Connection, lane: LaneId, revision: i64) -> Result<String>
 }
 
 pub fn lane_control_status(config: &Config, lane: LaneId) -> Result<Value> {
-    let control = ExistingLaneControlStore::open(config, false, Duration::from_millis(250))?;
+    let control =
+        ExistingLaneControlStore::open(config, false, Instant::now() + Duration::from_millis(250))?;
     let snapshot = control.db.unchecked_transaction()?;
     ExistingLaneControlStore::check_binding_in(&snapshot, &control.binding, config)?;
     let result = Store::lane_control_projection(&snapshot, lane)?;
@@ -833,10 +863,7 @@ pub fn set_lane_paused_with_guard(
     wait_deadline: Instant,
     guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<Value> {
-    let remaining = wait_deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(LaneControlError::Busy)?;
-    let control = ExistingLaneControlStore::open(config, true, remaining)?;
+    let control = ExistingLaneControlStore::open(config, true, wait_deadline)?;
     commit_lane_control_with_guard(
         control,
         config,
@@ -884,24 +911,12 @@ fn commit_lane_control_with_guard(
         false,
         Some(wait_deadline),
     )?;
-    control.db.busy_timeout(
-        wait_deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(LaneControlError::Busy)?,
-    )?;
+    control.db.busy_timeout(remaining(wait_deadline)?)?;
     let tx = control
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| {
-            if matches!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-            ) {
-                anyhow::Error::new(LaneControlError::Busy)
-            } else {
-                error.into()
-            }
-        })?;
+        .map_err(map_sqlite_busy)?;
+    remaining(wait_deadline)?;
     let version: i64 = tx.query_row("SELECT version FROM control WHERE singleton=1", [], |r| {
         r.get(0)
     })?;
@@ -925,16 +940,22 @@ fn commit_lane_control_with_guard(
     ExistingLaneControlStore::check_binding_in(&tx, &latest, config)?;
     gate.validate(&tx, config)?;
     let current = Store::lane_control_in(&tx, lane)?;
-    ensure!(
-        control_token(&tx, lane, current.control_revision)? == expected_control_token,
-        LaneControlError::Conflict
-    );
-    let changed = current.paused != paused;
-    if changed {
-        let revision = current
-            .control_revision
-            .checked_add(1)
-            .context("lane control revision exhausted")?;
+    let input = LaneCasInput {
+        revision: current.control_revision,
+        paused: current.paused,
+        requested: paused,
+        token_matches: control_token(&tx, lane, current.control_revision)?
+            == expected_control_token,
+        post_commit_verified: false,
+    };
+    let decision = decide_lane_cas(input);
+    match decision.outcome {
+        LaneCasOutcome::InvalidRevision => return Err(LaneControlError::MissingState.into()),
+        LaneCasOutcome::Stale => return Err(LaneControlError::Conflict.into()),
+        LaneCasOutcome::Overflow => bail!("lane control revision exhausted"),
+        LaneCasOutcome::CommitUncertain | LaneCasOutcome::Noop | LaneCasOutcome::Committed => {}
+    }
+    if decision.revision != input.revision {
         check_file_identity(&control.database_path, &control.database)?;
         let _ = ExistingLaneControlStore::check_witness(
             &tx,
@@ -947,7 +968,7 @@ fn commit_lane_control_with_guard(
             g.cancel_before_effect()?;
         }
         let affected = tx.execute("UPDATE lane_control SET paused=?1,control_revision=?2 WHERE lane=?3 AND control_revision=?4",
-            params![paused, revision, lane.as_str(), current.control_revision])?;
+            params![decision.paused, decision.revision, lane.as_str(), current.control_revision])?;
         ensure!(affected == 1, LaneControlError::Conflict);
         tx.execute(
             "INSERT INTO events(at,code,kind) VALUES(?1,?2,?3)",
@@ -971,13 +992,21 @@ fn commit_lane_control_with_guard(
         &control.writer,
     )?;
     gate.validate(&tx, config)?;
-    tx.commit().context(LaneControlError::CommitUncertain)?;
-    // Never acknowledge a rollback below a witness observed before commit.
-    control.binding = accepted;
-    control
-        .check_files()
-        .context(LaneControlError::CommitUncertain)?;
-    check_opened_path(&gate.path, &gate.file).context(LaneControlError::CommitUncertain)?;
+    let verification = tx.commit().map_err(anyhow::Error::from).and_then(|()| {
+        control.binding = accepted;
+        control.check_files()?;
+        check_opened_path(&gate.path, &gate.file)
+    });
+    let receipt = decide_lane_cas(LaneCasInput {
+        post_commit_verified: verification.is_ok(),
+        ..input
+    });
+    verification.context(LaneControlError::CommitUncertain)?;
+    let changed = match receipt.outcome {
+        LaneCasOutcome::Committed => true,
+        LaneCasOutcome::Noop => false,
+        _ => return Err(LaneControlError::CommitUncertain.into()),
+    };
     result["fence_ack"] = json!({"acknowledged":true,"scope":"local_admission","committed_at":now(),"changed":changed});
     Ok(result)
 }
@@ -1275,8 +1304,12 @@ mod writer_authority_tests {
     fn replacement_after_control_open_refuses_precommit_and_rolls_back() {
         let (_directory, config) = super::super::tests::bound_fixture();
         let (owner, store) = AccountLock::acquire(&config).unwrap();
-        let mut control =
-            ExistingLaneControlStore::open(&config, true, Duration::from_millis(250)).unwrap();
+        let mut control = ExistingLaneControlStore::open(
+            &config,
+            true,
+            Instant::now() + Duration::from_millis(250),
+        )
+        .unwrap();
         let tx = control
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)

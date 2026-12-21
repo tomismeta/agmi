@@ -1,14 +1,14 @@
 use super::*;
 use crate::config::{HistoricalAnswerCapacity, ParticipationMode};
 
-struct Fixture {
+pub(crate) struct Fixture {
     _temp: tempfile::TempDir,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     config: Config,
     source: Vec<u8>,
 }
 impl Fixture {
-    fn new(schema: Option<i64>) -> Self {
+    pub(crate) fn new(schema: Option<i64>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
         let mut legacy = legacy::Legacy {
@@ -100,7 +100,7 @@ impl Fixture {
         )
         .unwrap()
     }
-    fn stage(&self, preview: &Value) {
+    pub(crate) fn stage(&self, preview: &Value) {
         let path = absolute(&self.path).unwrap();
         let _directory = crate::admin::lock_config_directory(&path).unwrap();
         let p = prepare(&path, &preview["request"]).unwrap();
@@ -121,9 +121,9 @@ impl Fixture {
             current = pre_gate_proposal(current);
         }
         let token = preview["token"].as_str().unwrap();
-        approved(&current, token, Some(token)).unwrap();
+        let approval = approved(&current, token, Some(token)).unwrap();
         locks.sync_admission(&p.config).unwrap();
-        seal_conversion(&tx, &p, &current, token, Some(token), &gates).unwrap();
+        seal_conversion(&tx, &p, approval, &gates).unwrap();
         tx.commit().unwrap();
     }
 }
@@ -157,6 +157,35 @@ impl Drop for Fixture {
         }
     }
 }
+#[test]
+fn corrupt_submit_evidence_rolls_back_legacy_conversion() {
+    let fixture = Fixture::new(Some(2));
+    let db = open_existing(&fixture.config.state_dir, true)
+        .unwrap()
+        .unwrap();
+    db.execute_batch(
+        "CREATE TABLE operation_evidence(operation_id INTEGER PRIMARY KEY, evidence TEXT, observed_at INTEGER);
+         INSERT INTO operation_evidence VALUES(1,'{\"stage\":\"submit\",',10);",
+    )
+    .unwrap();
+    let preview = fixture.preview();
+    let token = preview["token"].as_str().unwrap();
+    let error = apply(&fixture.path, &preview["request"], token, Some(token)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid evidence for operation #1")
+    );
+    assert_eq!(
+        db.query_row("SELECT version FROM control", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(!table_exists(&db, "capability_migration").unwrap());
+    assert_eq!(bytes(&fixture.path).unwrap(), fixture.source);
+}
+
 #[test]
 fn stale_approval_never_changes_legacy_schema_marker_or_config() {
     let fixture = Fixture::new(Some(1));
@@ -1716,8 +1745,8 @@ fn authentic_pre_gate_marker_candidate_resumes_exact_bytes_and_old_revision() {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
-    approved(&proposal, token, Some(token)).unwrap();
-    seal_conversion(&tx, &p, &proposal, token, Some(token), &gates).unwrap();
+    let approval = approved(&proposal, token, Some(token)).unwrap();
+    seal_conversion(&tx, &p, approval, &gates).unwrap();
     tx.commit().unwrap();
     let raw = seals::raw_record(&db, None).unwrap().2;
     drop(db);

@@ -110,26 +110,28 @@ fn update_continuations_preserve_exact_approval_without_automatic_risk_consent()
             }
         });
         update_actions(&mut report, None);
-        let action = report["next_actions"]
-            .as_array()
-            .unwrap()
+        let actions = report["next_actions"].as_array().unwrap();
+        assert!(
+            !actions
+                .iter()
+                .any(|action| action["kind"] == "command"
+                    && action["authorization_required"] == true)
+        );
+        let instruction = actions
             .iter()
-            .find(|action| action["kind"] == "command" && action["authorization_required"] == true)
+            .find(|action| {
+                action["kind"] == "instruction" && action["authorization_required"] == true
+            })
             .unwrap();
-        let argv = action["argv"].as_array().unwrap();
-        assert!(
-            argv.windows(2)
-                .any(|pair| pair == [json!("--release"), json!(release)])
-        );
-        assert!(
-            argv.windows(2)
-                .any(|pair| pair == [json!("--expected-token"), json!(token)])
-        );
+        let message = instruction["message"].as_str().unwrap();
+        assert!(message.contains("Only after separate review and explicit approval"));
+        assert!(message.contains(&format!("--release {release}")));
+        assert!(message.contains(&format!("--expected-token {token}")));
+        assert!(message.contains(&format!("--accept-risk-change {token}")));
         assert_eq!(
-            argv.contains(&json!("--proposal")),
+            message.contains("--proposal request.json"),
             status == "decision_required"
         );
-        assert!(!argv.contains(&json!("--accept-risk-change")));
     }
 }
 
@@ -199,7 +201,7 @@ fn completed_historical_recovery_never_repeats_old_approval_or_offers_activation
 fn compact_diagnostics_preserves_essentials_without_mutating_internal_evidence() {
     let full = json!({
         "last_reported_build":{"version":"fixture"},
-        "writer_authority":{"status":"valid"},
+        "writer_authority":{"state":"anchored","recovery_prerequisite":null},
         "effective_runtime":{"policy":{"capabilities":{"answer":{"preparation":{"max_attempts_per_work":"unbounded"}}}}},
         "observations":{"answer":{"epoch":7}},
         "work":{"answer":{"phase":"observing","admission":{"allowed":true,"own_count":2000,"own_limit":"unbounded","blocker_ids":[1,2],"historical_unknown_answers":[1,2]}}},
@@ -211,7 +213,8 @@ fn compact_diagnostics_preserves_essentials_without_mutating_internal_evidence()
     let mut compact = full.clone();
     health::compact_diagnostics(&mut compact);
     assert_eq!(compact["last_reported_build"]["version"], "fixture");
-    assert_eq!(compact["writer_authority"]["status"], "valid");
+    assert_eq!(compact["writer_authority"]["state"], "anchored");
+    assert!(compact["writer_authority"]["recovery_prerequisite"].is_null());
     assert_eq!(compact["observations"]["answer"]["epoch"], 7);
     assert_eq!(compact["intervention"]["unattended"], true);
     assert!(compact["effective_runtime"].get("policy").is_none());

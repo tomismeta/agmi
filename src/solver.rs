@@ -2103,6 +2103,16 @@ fn spawn_native(
     args: &[String],
     cwd: &Path,
 ) -> Result<OwnedChild> {
+    spawn_native_before(executable, arg0, args, cwd, None)
+}
+
+fn spawn_native_before(
+    executable: &Path,
+    arg0: Option<&Path>,
+    args: &[String],
+    cwd: &Path,
+    admit_before: Option<std::time::Instant>,
+) -> Result<OwnedChild> {
     let mut command = Command::new(executable);
     #[cfg(unix)]
     if let Some(name) = arg0 {
@@ -2127,10 +2137,17 @@ fn spawn_native(
         .env("HERMES_SAFE_MODE", "1")
         .env("HERMES_IGNORE_USER_CONFIG", "1")
         .env("HERMES_IGNORE_RULES", "1");
-    spawn_owned(command)
+    spawn_owned_before(command, admit_before)
 }
 
-fn spawn_owned(mut command: Command) -> Result<OwnedChild> {
+fn spawn_owned(command: Command) -> Result<OwnedChild> {
+    spawn_owned_before(command, None)
+}
+
+fn spawn_owned_before(
+    mut command: Command,
+    admit_before: Option<std::time::Instant>,
+) -> Result<OwnedChild> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2140,6 +2157,10 @@ fn spawn_owned(mut command: Command) -> Result<OwnedChild> {
     command.process_group(0);
     #[cfg(not(unix))]
     bail!("native adapter process-group isolation requires Unix");
+    ensure!(
+        admit_before.is_none_or(|bound| std::time::Instant::now() < bound),
+        SolverNotStarted("model_launch_no_longer_current")
+    );
     let child = command
         .spawn()
         .context("native adapter launch failed")

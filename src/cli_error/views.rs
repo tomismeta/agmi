@@ -87,13 +87,6 @@ pub(super) struct StatusFieldView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub(super) struct CurrentEpochView {
-    pub(super) epoch: Option<u64>,
-    pub(super) answered: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
 pub(super) struct ComponentView {
     pub(super) state: Option<String>,
     pub(super) mode: Option<String>,
@@ -264,6 +257,7 @@ pub(super) struct LaneIntentView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct AdmissionView {
+    pub(super) allowed: Option<bool>,
     pub(super) state: Option<String>,
 }
 
@@ -328,6 +322,7 @@ pub(super) struct ObservationScheduleView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct LaneWorkView {
+    pub(super) same_assignment_unknown: Option<bool>,
     pub(super) progress: Option<String>,
     pub(super) queue_oldest_pending_at: Option<i64>,
     pub(super) last_progress_at: Option<i64>,
@@ -351,8 +346,15 @@ pub(super) struct LaneWorkView {
     pub(super) model: ModelStateView,
     #[serde(deserialize_with = "de_obj")]
     pub(super) answerloop: Option<AnswerLoopStripView>,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) next_actions: Vec<Value>,
+}
+
+impl LaneWorkView {
+    pub(super) fn assignment_only(&self, lane: &str) -> bool {
+        lane == "judge"
+            && self.same_assignment_unknown == Some(true)
+            && self.admission.state.as_deref() == Some("not_fenced")
+            && self.admission.allowed == Some(true)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -412,6 +414,8 @@ pub(super) struct OperationalDispositionView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RiskView {
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) uncertainty_summary: Option<UncertaintySummaryView>,
     pub(super) unresolved_effects: Option<u64>,
     pub(super) unresolved_model_attempts: Option<u64>,
     pub(super) background_remote_work: Option<u64>,
@@ -452,6 +456,7 @@ pub(super) struct OperationCountView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct PendingTotalsView {
+    pub(super) settlement_window_closed: Option<u64>,
     pub(super) total: Option<u64>,
     pub(super) current: Option<u64>,
     pub(super) blocker: Option<u64>,
@@ -643,25 +648,13 @@ pub(super) struct ActivityPressureView {
 #[serde(default)]
 pub(super) struct RequestActivityView {
     pub(super) sampled_at: Option<i64>,
+    pub(super) saturated: Option<bool>,
     #[serde(deserialize_with = "de_default")]
     pub(super) window_15m: ActivityWindowTotalsView,
     #[serde(deserialize_with = "de_default")]
     pub(super) window_1h: ActivityWindowTotalsView,
     #[serde(deserialize_with = "de_default")]
     pub(super) pressure: ActivityPressureView,
-}
-
-impl RequestActivityView {
-    pub(super) fn has_activity(&self) -> bool {
-        let active = |v: &ActivityWindowTotalsView| {
-            let (l, d, a, _, _, _, _, def) = v.summed();
-            l > 0 || d > 0 || a > 0 || def > 0
-        };
-        active(&self.window_15m)
-            || active(&self.window_1h)
-            || self.pressure.aggregate_open == Some(true)
-            || !self.pressure.open_classes.is_empty()
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -677,8 +670,6 @@ pub(super) struct OriginPolicyView {
     pub(super) runtime_policy_revision: Option<String>,
     pub(super) runtime_matches_configured: Option<bool>,
     pub(super) multi_origin_trust_without_companion: Option<bool>,
-    pub(super) shipped_minepoa: Option<bool>,
-    pub(super) note: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -697,6 +688,9 @@ pub(super) struct EpochDeliveryView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct DiagnosticView {
+    pub(super) issue_count: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) uncertainty_summary: Option<UncertaintySummaryView>,
     pub(super) checked_at: Option<i64>,
     pub(super) sampled_at: Option<i64>,
     pub(super) healthy: Option<bool>,
@@ -707,8 +701,6 @@ pub(super) struct DiagnosticView {
     pub(super) presentation: PresentationView,
     #[serde(deserialize_with = "de_default")]
     pub(super) operational: StatusFieldView,
-    #[serde(deserialize_with = "de_default")]
-    pub(super) current_epoch: CurrentEpochView,
     #[serde(deserialize_with = "de_default")]
     pub(super) components: ComponentsView,
     #[serde(deserialize_with = "de_default")]
@@ -741,8 +733,6 @@ pub(super) struct DiagnosticView {
     pub(super) request_activity: Option<RequestActivityView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) operational_disposition: Option<OperationalDispositionView>,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) next_actions: Vec<Value>,
 }
 
 impl DiagnosticView {
@@ -801,6 +791,8 @@ pub(super) struct HealthView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct UncertaintySummaryView {
+    pub(super) unresolved_effects: Option<u64>,
+    pub(super) unresolved_model_attempts: Option<u64>,
     pub(super) awaiting_checkpoint_finality: Option<u64>,
     pub(super) total_tracked: Option<u64>,
 }
@@ -822,14 +814,8 @@ pub(super) struct HistoricalUncertaintyView {
 #[serde(default)]
 pub(super) struct SummaryControllerView {
     pub(super) state: Option<String>,
-    pub(super) component_state: Option<String>,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) component_reasons: Vec<String>,
-    pub(super) owner: Option<String>,
-    pub(super) run_mode: Option<String>,
     pub(super) process_reason: Option<String>,
     pub(super) runtime_revision: Option<String>,
-    pub(super) reload_blocked: Option<bool>,
     pub(super) heartbeat_age_seconds: Option<u64>,
     pub(super) state_free_mib: Option<u64>,
 }
@@ -837,22 +823,15 @@ pub(super) struct SummaryControllerView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct SummaryLaneView {
-    pub(super) mode: Option<String>,
     pub(super) state: Option<String>,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) reasons: Vec<String>,
     pub(super) progress: Option<String>,
     pub(super) intervention: Option<String>,
     pub(super) reason: Option<String>,
-    pub(super) next_at: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct SummaryParticipationView {
-    pub(super) status: Option<String>,
-    pub(super) hosted_identity: Option<String>,
-    pub(super) wait_kind: Option<String>,
     #[serde(deserialize_with = "de_map")]
     pub(super) lanes: BTreeMap<String, SummaryLaneView>,
 }
@@ -862,16 +841,13 @@ pub(super) struct SummaryParticipationView {
 pub(super) struct HealthSummaryView {
     pub(super) checked_at: Option<i64>,
     pub(super) sampled_at: Option<i64>,
-    pub(super) healthy: Option<bool>,
-    pub(super) attention_required: Option<bool>,
-    #[serde(deserialize_with = "de_default")]
-    pub(super) current_epoch: CurrentEpochView,
+    pub(super) issue_count: Option<u64>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) pending_work_totals: Option<PendingTotalsView>,
     #[serde(deserialize_with = "de_default")]
     pub(super) controller: SummaryControllerView,
     #[serde(deserialize_with = "de_default")]
     pub(super) participation: SummaryParticipationView,
-    #[serde(deserialize_with = "de_default")]
-    pub(super) components: ComponentsView,
     #[serde(deserialize_with = "de_default")]
     pub(super) historical_reconciliation: HistoricalUncertaintyView,
     #[serde(deserialize_with = "de_obj")]
@@ -886,17 +862,18 @@ pub(super) struct HealthSummaryView {
     pub(super) issues: Vec<String>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) warnings: Vec<String>,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) next_actions: Vec<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct ServiceCheckView {
+    pub(super) timer_active: Option<bool>,
     pub(super) checked: Option<bool>,
     pub(super) enabled: Option<bool>,
     pub(super) unit_file_state: Option<String>,
-    pub(super) note: Option<String>,
+    pub(super) timer_unit_file_state: Option<String>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) dangling_wants_links: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -920,6 +897,12 @@ pub(super) struct RepairCountsView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RepairRestorationView {
+    pub(super) prior_runtime: Option<String>,
+    pub(super) health_timer: Option<String>,
+    pub(super) enablement: Option<String>,
+    pub(super) pause_state: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) failure_code: Option<String>,
     pub(super) runtime: Option<String>,
     pub(super) manager_action: Option<String>,
     pub(super) verified: Option<bool>,
@@ -932,7 +915,7 @@ pub(super) struct RepairRowView {
     pub(super) kind: Option<String>,
     pub(super) classification: Option<String>,
     pub(super) reason: Option<String>,
-    pub(super) evidence_limit: Option<String>,
+    pub(super) retry_not_before: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -945,6 +928,12 @@ pub(super) struct IneligibleSummaryRowView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RepairsView {
+    pub(super) execution: Option<String>,
+    pub(super) execution_receipt_fits: Option<bool>,
+    pub(super) eligible_shown: Option<u64>,
+    pub(super) eligible_omitted: Option<u64>,
+    #[serde(deserialize_with = "de_default")]
+    pub(super) evidence_limit: BTreeMap<String, String>,
     #[serde(deserialize_with = "de_default")]
     pub(super) counts: RepairCountsView,
     pub(super) failure: Option<Value>,
@@ -965,6 +954,8 @@ pub(super) struct RepairsView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct DoctorView {
+    pub(super) supervision: Option<String>,
+    pub(super) prelaunch_corrupt_evidence_count: Option<u64>,
     pub(super) repair_requested: Option<bool>,
     pub(super) repair_outcome: Option<String>,
     #[serde(deserialize_with = "de_default")]
@@ -1232,6 +1223,8 @@ pub(super) struct EpochView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RecentEpochsView {
+    pub(super) per_epoch_limit: Option<u64>,
+    pub(super) private: Option<bool>,
     pub(super) requested_epochs: Option<u64>,
     pub(super) returned_epochs: Option<u64>,
     #[serde(deserialize_with = "de_vec")]
@@ -1430,6 +1423,7 @@ pub(super) struct TriageFiltersView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct TriageSampleItemView {
+    pub(super) corrupt_evidence_count: Option<u64>,
     pub(super) operation_id: Option<i64>,
     pub(super) epoch: Option<u64>,
     pub(super) epoch_relation: Option<String>,
@@ -1470,6 +1464,9 @@ pub(super) struct TriageBucketView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RecoveryTriageView {
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) uncertainty_summary: Option<UncertaintySummaryView>,
+    pub(super) journal_initialized: Option<bool>,
     pub(super) total_unresolved: Option<u64>,
     pub(super) actionable_count: Option<u64>,
     pub(super) retained_count: Option<u64>,
@@ -1487,7 +1484,6 @@ pub(super) struct RecoveryTriageView {
     pub(super) filters: TriageFiltersView,
     #[serde(deserialize_with = "de_map")]
     pub(super) buckets: BTreeMap<String, TriageBucketView>,
-    pub(super) note: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1789,13 +1785,23 @@ pub(super) struct UpdateDetailsView {
     pub(super) published: Option<UpdateIdentityView>,
     pub(super) doctor_status: Option<String>,
     pub(super) doctor_release: Option<String>,
-    pub(super) check: Option<bool>,
     pub(super) dry_run: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct UpdateRepairView {
+    pub(super) receipt_status: Option<String>,
+    pub(super) execution: Option<String>,
+    pub(super) eligible_count: Option<u64>,
+    pub(super) ineligible_count: Option<u64>,
+    pub(super) applied_count: Option<u64>,
+    pub(super) skipped_count: Option<u64>,
+    pub(super) details_truncated: Option<bool>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) omitted: Option<RepairCountsView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) restoration: Option<RepairRestorationView>,
     pub(super) evidence_limit: Option<String>,
     pub(super) status: Option<String>,
     pub(super) reason: Option<String>,
@@ -1816,8 +1822,6 @@ pub(super) struct ReadinessView {
     pub(super) intervention: InterventionView,
     #[serde(deserialize_with = "de_default")]
     pub(super) work: WorkLanesView,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) next_actions: Vec<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1833,8 +1837,6 @@ pub(super) struct UpdateView {
     pub(super) installation: Option<UpdateInstallationView>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) readiness: Option<ReadinessView>,
-    #[serde(deserialize_with = "de_vec")]
-    pub(super) next_actions: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1903,8 +1905,6 @@ pub(super) struct ReleasesPruneView {
     #[serde(deserialize_with = "de_vec")]
     pub(super) pruned: Vec<ReleaseRowView>,
     pub(super) reclaimed_bytes: Option<u64>,
-    pub(super) would_sweep_orphans: Option<u64>,
-    pub(super) orphans_swept: Option<u64>,
     pub(super) unowned_temp_entries: Option<u64>,
 }
 

@@ -1,4 +1,11 @@
 use super::*;
+#[cfg(unix)]
+use crate::decision::spool_arbiter::{
+    self as arbiter, Arbiter, ClaimAction, ClaimBinding, CleanupAction, CleanupOutcome,
+    CleanupPhase, CollectAction, IoOutcome, Observation, Publication, PublishAction,
+    RecoveryAction, ReplayAction, ReplayRelation, ResponseObs, Terminal, TimeBand, TimeoutPolicy,
+    Waiter, WithdrawAction,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -46,6 +53,7 @@ pub struct ListItem {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListReport {
+    pub corrupt_entries: usize,
     pub active_claimed: usize,
     pub slots: u32,
     pub requests: Vec<ListItem>,
@@ -53,6 +61,7 @@ pub struct ListReport {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollReport {
+    pub corrupt_entries: usize,
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -76,6 +85,8 @@ pub struct ClaimReport {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepReport {
+    pub corrupt_entries: usize,
+    pub repaired_orphans: usize,
     pub terminalized_responses: usize,
     pub terminalized_voids: usize,
     pub voided_unclaimed: usize,
@@ -118,20 +129,28 @@ pub struct HealthReport {
     pub last_webhook_status: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RootIdentity {
+    root: (u64, u64),
+    lock: (u64, u64),
+}
+
 #[derive(Debug)]
 pub struct PreflightSlotGuard {
+    identity: RootIdentity,
     _file: File,
 }
 
 #[derive(Debug)]
 pub struct WaiterGuard {
-    request_id: String,
+    identity: RootIdentity,
+    index: IndexEntry,
     _file: File,
 }
 
 impl WaiterGuard {
     pub fn request_id(&self) -> &str {
-        &self.request_id
+        &self.index.request_id
     }
 }
 
@@ -140,6 +159,7 @@ enum PublishError {
     AlreadyExists,
     NotCreated(io::Error),
     DirSyncFailed(io::Error),
+    Indeterminate(io::Error),
 }
 
 struct MetaLockGuard {
@@ -149,8 +169,7 @@ struct MetaLockGuard {
 pub struct SpoolDir {
     path: PathBuf,
     root: File,
-    lock_identity: (u64, u64),
-    dev: u64,
+    identity: RootIdentity,
     tmp: File,
     slots: File,
     waiters: File,
@@ -163,14 +182,18 @@ pub struct SpoolDir {
 }
 
 pub fn is_protected_worker_path(path: &Path, spool_root: Option<&Path>) -> bool {
-    let resolved = crate::fs_util::canonicalize_existing_prefix(path);
+    let Some(resolved) = crate::fs_util::canonicalize_existing_prefix(path) else {
+        return true;
+    };
     if crate::fs_util::is_reserved_system_namespace(path)
         || crate::fs_util::is_reserved_system_namespace(&resolved)
     {
         return true;
     }
     if let Some(root) = spool_root {
-        let canon_root = crate::fs_util::canonicalize_existing_prefix(root);
+        let Some(canon_root) = crate::fs_util::canonicalize_existing_prefix(root) else {
+            return true;
+        };
         if resolved == canon_root || resolved.starts_with(&canon_root) {
             return true;
         }
@@ -188,6 +211,7 @@ pub fn is_protected_worker_path(path: &Path, spool_root: Option<&Path>) -> bool 
                 | "network.toml"
                 | "spool.json"
                 | "webhook.secret"
+                | "spool-webhook.secret"
                 | "state.sqlite3"
                 | "state.sqlite3-wal"
                 | "state.sqlite3-shm"
@@ -211,7 +235,15 @@ pub fn is_protected_worker_path(path: &Path, spool_root: Option<&Path>) -> bool 
 
 pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult<()> {
     let abs = expand_spool_dir(path)?;
-    let resolved = crate::fs_util::canonicalize_existing_prefix(&abs);
+    let Some(resolved) = crate::fs_util::canonicalize_existing_prefix(&abs) else {
+        return Err(SpoolError::invalid(
+            "spool_invalid_path",
+            format!(
+                "spool directory '{}' could not be safely resolved",
+                abs.display()
+            ),
+        ));
+    };
     if resolved
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -251,7 +283,12 @@ pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult
     {
         let td = PathBuf::from(tmpdir);
         let td_abs = std::path::absolute(&td).unwrap_or(td);
-        let td_resolved = crate::fs_util::canonicalize_existing_prefix(&td_abs);
+        let Some(td_resolved) = crate::fs_util::canonicalize_existing_prefix(&td_abs) else {
+            return Err(SpoolError::invalid(
+                "spool_invalid_path",
+                "TMPDIR could not be safely resolved",
+            ));
+        };
         for candidate in candidates {
             if candidate == &td_abs
                 || candidate.starts_with(&td_abs)
@@ -273,18 +310,33 @@ pub fn reject_ephemeral_path(path: &Path, check_tmpdir_env: bool) -> SpoolResult
 }
 
 #[cfg(unix)]
-pub fn read_spool_identity_if_present(path: &Path) -> Option<(String, String)> {
-    let abs = expand_spool_dir(path).ok()?;
-    let root = crate::os::files::open_dir_nofollow(&abs).ok()?;
-    let bytes = read_bounded_in_dir(&root, "spool.json", 64 * 1024).ok()?;
-    let meta: SpoolMeta = decode_unique_json(&bytes).ok()?;
-    meta.validate().ok()?;
-    Some((meta.spool_id, meta.profile_digest))
+pub fn read_spool_identity_if_present(path: &Path) -> SpoolResult<Option<(String, String)>> {
+    let abs = expand_spool_dir(path)?;
+    let root = match crate::os::files::open_dir_nofollow(&abs) {
+        Ok(root) => root,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SpoolError::invalid("spool_unavailable", e.to_string())),
+    };
+    Ok(read_meta(&root)?.map(|meta| (meta.spool_id, meta.profile_digest)))
+}
+
+#[cfg(unix)]
+fn read_meta(root: &File) -> SpoolResult<Option<SpoolMeta>> {
+    let bytes = match read_bounded_in_dir(root, "spool.json", 64 * 1024) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SpoolError::invalid("spool_meta_invalid", e.to_string())),
+    };
+    let meta: SpoolMeta = decode_unique_json(&bytes).map_err(|e| {
+        SpoolError::invalid("spool_meta_invalid", format!("invalid spool.json: {e}"))
+    })?;
+    meta.validate()?;
+    Ok(Some(meta))
 }
 
 #[cfg(not(unix))]
-pub fn read_spool_identity_if_present(_path: &Path) -> Option<(String, String)> {
-    None
+pub fn read_spool_identity_if_present(_path: &Path) -> SpoolResult<Option<(String, String)>> {
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -307,28 +359,9 @@ fn init_spool_inner(
     reject_ephemeral_path(&abs, enforce_env_and_fs)?;
     settings.validate()?;
 
-    if let Some(parent) = abs.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        create_missing_parents_private(parent).map_err(|e| {
-            SpoolError::internal(
-                "spool_init_failed",
-                format!("cannot create parent directory: {e}"),
-            )
-        })?;
-    }
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700);
-    match builder.create(&abs) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => {
-            return Err(SpoolError::internal(
-                "spool_init_failed",
-                format!("cannot create spool dir '{}': {e}", abs.display()),
-            ));
-        }
-    }
+    create_missing_parents_private(&abs).map_err(|e| {
+        SpoolError::internal("spool_init_failed", format!("cannot create spool dir: {e}"))
+    })?;
 
     let root = crate::os::files::open_dir_nofollow(&abs).map_err(|e| {
         SpoolError::internal(
@@ -336,9 +369,42 @@ fn init_spool_inner(
             format!("cannot open spool dir '{}' safely: {e}", abs.display()),
         )
     })?;
-    crate::os::files::fchmod_fd(&root, 0o700).map_err(|e| {
-        SpoolError::internal("spool_init_failed", format!("fchmod spool root: {e}"))
-    })?;
+    if root
+        .metadata()
+        .map_err(|e| SpoolError::internal("spool_stat_failed", e.to_string()))?
+        .uid()
+        != crate::os::account::euid()
+    {
+        return Err(SpoolError::invalid(
+            "spool_wrong_owner",
+            "spool root has a different owner",
+        ));
+    }
+    if let Some(existing) = read_meta(&root)? {
+        if existing.settings() != settings {
+            return Err(SpoolError::new(
+                SpoolExit::Conflict,
+                "spool_meta_mismatch",
+                "existing spool.json settings differ from requested init settings",
+            ));
+        }
+        let spool = SpoolDir::open_inner(&abs, enforce_env_and_fs)?;
+        let _lock = spool.lock_meta()?;
+        ensure_slot_files(&spool.slots, existing.slots.get())?;
+        sync_dir(&spool.root)?;
+        return Ok(existing);
+    }
+    if fs::read_dir(&abs)
+        .map_err(|e| SpoolError::internal("spool_readdir_failed", e.to_string()))?
+        .next()
+        .is_some()
+    {
+        return Err(SpoolError::new(
+            SpoolExit::Conflict,
+            "spool_non_empty",
+            "refusing to initialize a nonempty directory without valid spool metadata",
+        ));
+    }
     if enforce_env_and_fs && !check_local_persistent_fs(&root)? {
         return Err(SpoolError::invalid(
             "spool_unsupported_fs",
@@ -346,6 +412,9 @@ fn init_spool_inner(
         ));
     }
 
+    crate::os::files::fchmod_fd(&root, 0o700).map_err(|e| {
+        SpoolError::internal("spool_init_failed", format!("fchmod spool root: {e}"))
+    })?;
     let (root_dev, _) = crate::os::files::fstat_identity(root.as_fd())
         .map_err(|e| SpoolError::internal("spool_init_failed", format!("fstat root: {e}")))?;
 
@@ -388,45 +457,6 @@ fn init_spool_inner(
 
     let expected_digest = SpoolMeta::compute_profile_digest(&settings);
 
-    match read_bounded_in_dir(&root, "spool.json", 64 * 1024) {
-        Ok(bytes) => {
-            let existing: SpoolMeta = decode_unique_json(&bytes).map_err(|e| {
-                SpoolError::invalid("spool_meta_invalid", format!("corrupt spool.json: {e}"))
-            })?;
-            existing.validate()?;
-            if existing.profile_digest != expected_digest || existing.settings() != settings {
-                return Err(SpoolError::new(
-                    SpoolExit::Conflict,
-                    "spool_meta_mismatch",
-                    "existing spool.json settings differ from requested init settings",
-                ));
-            }
-            ensure_slot_files(&slots_dir, existing.slots.get())?;
-            root.sync_all().map_err(|e| {
-                SpoolError::internal("spool_sync_failed", format!("fsync spool root: {e}"))
-            })?;
-            return Ok(existing);
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(SpoolError::internal(
-                "spool_init_failed",
-                format!("read spool.json: {e}"),
-            ));
-        }
-    }
-
-    for sub in ["requests", "claims", "responses", "tombstones"] {
-        let entries = list_dir_names(&abs.join(sub))?;
-        if !entries.is_empty() {
-            return Err(SpoolError::new(
-                SpoolExit::Conflict,
-                "spool_non_empty",
-                format!("cannot initialize fresh spool.json: '{sub}' is non-empty"),
-            ));
-        }
-    }
-
     ensure_slot_files(&slots_dir, settings.slots.get())?;
 
     let meta = SpoolMeta {
@@ -453,7 +483,11 @@ fn init_spool_inner(
                 "concurrent spool.json initialization detected",
             ));
         }
-        Err(PublishError::NotCreated(e) | PublishError::DirSyncFailed(e)) => {
+        Err(
+            PublishError::NotCreated(e)
+            | PublishError::DirSyncFailed(e)
+            | PublishError::Indeterminate(e),
+        ) => {
             return Err(SpoolError::internal(
                 "spool_init_failed",
                 format!("publish spool.json: {e}"),
@@ -580,19 +614,16 @@ impl SpoolDir {
         }
         drop(lock_file);
 
-        let meta_bytes = read_bounded_in_dir(&root, "spool.json", 64 * 1024).map_err(|e| {
-            SpoolError::invalid("spool_meta_missing", format!("cannot read spool.json: {e}"))
-        })?;
-        let meta: SpoolMeta = decode_unique_json(&meta_bytes).map_err(|e| {
-            SpoolError::invalid("spool_meta_invalid", format!("invalid spool.json: {e}"))
-        })?;
-        meta.validate()?;
+        let meta = read_meta(&root)?
+            .ok_or_else(|| SpoolError::invalid("spool_meta_missing", "cannot find spool.json"))?;
 
         Ok(Self {
             path: abs,
             root,
-            lock_identity,
-            dev: root_dev,
+            identity: RootIdentity {
+                root: (root_dev, root_meta.ino()),
+                lock: lock_identity,
+            },
             tmp,
             slots,
             waiters,
@@ -614,23 +645,38 @@ impl SpoolDir {
     }
 
     fn lock_meta(&self) -> SpoolResult<MetaLockGuard> {
+        self.acquire_meta(false)
+    }
+
+    fn acquire_meta(&self, nonblocking: bool) -> SpoolResult<MetaLockGuard> {
         let file = crate::os::files::openat_rdwr_nofollow(&self.root, OsStr::new(".lock"), None)
             .map_err(|e| SpoolError::internal("spool_lock_failed", format!("open .lock: {e}")))?;
         let id = crate::os::files::fstat_identity(file.as_fd())
             .map_err(|e| SpoolError::internal("spool_lock_failed", format!("fstat .lock: {e}")))?;
-        if id != self.lock_identity {
+        if id != self.identity.lock {
             return Err(SpoolError::internal(
                 "spool_lock_replaced",
                 ".lock inode changed unexpectedly",
             ));
         }
-        crate::os::files::lock_exclusive_blocking(&file)
-            .map_err(|e| SpoolError::internal("spool_lock_failed", format!("flock .lock: {e}")))?;
+        let acquired = if nonblocking {
+            crate::os::files::try_lock_exclusive(&file)
+        } else {
+            crate::os::files::lock_exclusive_blocking(&file).map(|()| true)
+        }
+        .map_err(|e| SpoolError::internal("spool_lock_failed", format!("flock .lock: {e}")))?;
+        if !acquired {
+            return Err(SpoolError::new(
+                SpoolExit::Lost,
+                "spool_busy",
+                "spool metadata lock is busy",
+            ));
+        }
         let path_id = crate::os::files::fstatat_identity_nofollow(&self.root, OsStr::new(".lock"))
             .map_err(|e| {
                 SpoolError::internal("spool_lock_failed", format!("fstatat .lock: {e}"))
             })?;
-        if path_id != self.lock_identity {
+        if path_id != self.identity.lock {
             return Err(SpoolError::internal(
                 "spool_lock_replaced",
                 ".lock was replaced while acquiring lock",
@@ -709,134 +755,128 @@ impl SpoolDir {
         Ok(ids)
     }
 
+    fn observe(&self, idx: &IndexEntry, state: &ArbiterState, now: u64) -> Observation {
+        let mut obs = self.evidence(&idx.payload_sha256, state);
+        obs.time = arbiter::time_band(
+            now,
+            idx.claim_deadline_unix_ms,
+            idx.expires_unix_ms,
+            self.meta.min_claim_seconds.saturating_mul(1000),
+            u64::MAX,
+        );
+        obs
+    }
+
+    fn evidence(&self, payload: &str, state: &ArbiterState) -> Observation {
+        let (arbiter, binding) = match state {
+            ArbiterState::Claim(info) if info.payload_sha256 == payload => {
+                (Arbiter::Claim, ClaimBinding::Matching)
+            }
+            ArbiterState::Claim(_) => (Arbiter::Claim, ClaimBinding::Foreign),
+            ArbiterState::Void => (Arbiter::Void, ClaimBinding::Matching),
+            ArbiterState::Missing => (Arbiter::Missing, ClaimBinding::Matching),
+            ArbiterState::Corrupt => (Arbiter::Corrupt, ClaimBinding::Unknown),
+        };
+        Observation {
+            publication: Publication::VisibleDurable,
+            arbiter,
+            binding,
+            waiter: Waiter::Unknown,
+            response: ResponseObs::Missing,
+            terminal: Terminal::None,
+            replay: ReplayRelation::Unknown,
+            time: TimeBand::Expired,
+            policy: match self.meta.slot_on_timeout {
+                SlotOnTimeout::Free => TimeoutPolicy::Free,
+                SlotOnTimeout::Hold => TimeoutPolicy::Hold,
+            },
+            root_matches: true,
+            request_matches: true,
+            index_readable: true,
+        }
+    }
+
+    fn response_evidence(&self, idx: &IndexEntry, obs: &mut Observation) -> Option<ResponseRecord> {
+        let name = format!("{}.json", idx.request_id);
+        let bytes = match self.read_optional_in_dir(&self.responses, &name, MAX_RESPONSE_FILE_BYTES)
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(_) => {
+                obs.response = ResponseObs::Unreadable;
+                return None;
+            }
+        };
+        let Ok(record) = decode_unique_json::<ResponseRecord>(&bytes) else {
+            obs.response = ResponseObs::Malformed;
+            return None;
+        };
+        obs.response = if obs.arbiter != Arbiter::Claim
+            || obs.binding != ClaimBinding::Matching
+            || !record.is_bound(&idx.request_id, &idx.payload_sha256)
+        {
+            ResponseObs::Unbound
+        } else if record.responded_at_ms >= idx.expires_unix_ms {
+            ResponseObs::BoundLate
+        } else {
+            ResponseObs::BoundOnTime
+        };
+        Some(record)
+    }
+
     fn sweep_locked(&self, _lock: &MetaLockGuard, now_ms: u64) -> SpoolResult<SweepReport> {
         let mut report = SweepReport::default();
-        let ids = self.list_live_request_ids()?;
-        for id in ids {
+        for id in self.list_live_request_ids()? {
             if self.is_waiter_alive(&id)? {
                 continue;
             }
-            let idx = self.read_index_entry(&id).ok();
-            let task = idx.as_ref().map_or(SpoolTask::Answer, |i| i.task);
-            let payload_sha = idx
-                .as_ref()
-                .map(|i| i.payload_sha256.clone())
-                .unwrap_or_default();
-            let created_at_ms = idx.as_ref().map_or(now_ms, |i| i.created_at_ms);
-
-            if self.entry_exists(&self.tombstones, &id)? {
-                self.tombstones.sync_all().map_err(|e| {
-                    SpoolError::internal("spool_sync_failed", format!("fsync tombstones: {e}"))
-                })?;
+            let Ok(idx) = self.read_index_entry(&id) else {
+                report.corrupt_entries += 1;
+                continue;
+            };
+            let state = self.read_arbiter(&id)?;
+            let mut obs = self.observe(&idx, &state, now_ms);
+            obs.waiter = Waiter::Dead;
+            let response = self.response_evidence(&idx, &mut obs);
+            if let Some(tomb) = self.read_tombstone(&id)? {
+                if check_receipt(&idx, &tomb, obs, response.as_ref()).is_err() {
+                    report.corrupt_entries += 1;
+                    continue;
+                }
+                sync_dir(&self.tombstones)?;
                 self.unlink_live_request_locked(&id)?;
                 continue;
             }
-
-            if let Some(resp_bytes) = self.read_optional_in_dir(
-                &self.responses,
-                &format!("{id}.json"),
-                MAX_RESPONSE_FILE_BYTES,
-            )? {
-                let resp_sha = decode_unique_json::<ResponseRecord>(&resp_bytes)
-                    .ok()
-                    .map(|r| r.response_sha256);
-                let _ = self.terminalize_locked(
-                    &id,
-                    TombstoneRecord {
-                        status: TombstoneStatus::Late,
-                        task,
-                        payload_sha256: payload_sha,
-                        response_sha256: resp_sha,
-                        created_at_ms,
-                        terminalized_at_ms: now_ms,
-                    },
-                )?;
-                report.terminalized_responses += 1;
-                continue;
-            }
-
-            match self.read_arbiter(&id)? {
-                ArbiterState::Void => {
-                    let _ = self.terminalize_locked(
-                        &id,
-                        TombstoneRecord {
-                            status: TombstoneStatus::Void,
-                            task,
-                            payload_sha256: payload_sha,
-                            response_sha256: None,
-                            created_at_ms,
-                            terminalized_at_ms: now_ms,
-                        },
-                    )?;
-                    report.terminalized_voids += 1;
-                }
-                ArbiterState::Missing => {
-                    let expired = idx.as_ref().is_some_and(|i| now_ms >= i.expires_unix_ms);
-                    let void_reason = if expired {
-                        VoidReason::ExpiredUnclaimed
+            match arbiter::recovery_action(obs, false) {
+                RecoveryAction::VoidDead => {
+                    if obs.arbiter == Arbiter::Void {
+                        sync_dir(&self.claims)?;
+                        self.retire(&idx, TombstoneStatus::Void, None)?;
+                        report.terminalized_voids += 1;
                     } else {
-                        VoidReason::CallerGone
-                    };
-                    let void_rec = ArbiterRecord::Void {
-                        reason: void_reason,
-                        voided_at_ms: now_ms,
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&void_rec)
-                        && let Ok(staged) = stage_tmp_file(&self.tmp, "void", &bytes)
-                    {
-                        match publish_staged_noreplace(&self.tmp, &staged, &self.claims, &id) {
-                            Ok(()) => {
-                                let _ = self.terminalize_locked(
-                                    &id,
-                                    TombstoneRecord {
-                                        status: TombstoneStatus::Void,
-                                        task,
-                                        payload_sha256: payload_sha,
-                                        response_sha256: None,
-                                        created_at_ms,
-                                        terminalized_at_ms: now_ms,
-                                    },
-                                )?;
-                                report.voided_unclaimed += 1;
-                            }
-                            Err(PublishError::AlreadyExists) => {
-                                self.claims.sync_all().map_err(|e| {
-                                    SpoolError::internal(
-                                        "spool_sync_failed",
-                                        format!("fsync claims: {e}"),
-                                    )
-                                })?;
-                            }
-                            Err(_) => {}
-                        }
+                        self.void_dead_waiter_locked(&idx, now_ms)?;
+                        report.voided_unclaimed += 1;
                     }
                 }
-                ArbiterState::Claim(_) => {
-                    let expired = idx.as_ref().is_some_and(|i| now_ms >= i.expires_unix_ms);
-                    if expired && self.meta.slot_on_timeout == SlotOnTimeout::Free {
-                        let _ = self.terminalize_locked(
-                            &id,
-                            TombstoneRecord {
-                                status: TombstoneStatus::Abandoned,
-                                task,
-                                payload_sha256: payload_sha,
-                                response_sha256: None,
-                                created_at_ms,
-                                terminalized_at_ms: now_ms,
-                            },
-                        )?;
-                        report.expired_abandoned += 1;
-                    }
+                RecoveryAction::TerminalizeLate => {
+                    sync_dir(&self.responses)?;
+                    self.retire(&idx, TombstoneStatus::Late, response.as_ref())?;
+                    report.terminalized_responses += 1;
                 }
-                ArbiterState::Corrupt => {}
+                RecoveryAction::AbandonExpired => {
+                    self.retire(&idx, TombstoneStatus::Abandoned, None)?;
+                    report.expired_abandoned += 1;
+                }
+                RecoveryAction::Quarantine => report.corrupt_entries += 1,
+                RecoveryAction::Retain | RecoveryAction::Refuse => {}
             }
         }
         Ok(report)
     }
 
     pub fn preflight_reserve(&self) -> SpoolResult<PreflightSlotGuard> {
-        let lock = self.lock_meta()?;
-        let _ = self.sweep_locked(&lock, now_unix_ms())?;
+        let lock = self.acquire_meta(true)?;
+        self.sweep_locked(&lock, now_unix_ms())?;
         let active_requests = self.list_live_request_ids()?.len();
         let max_slots = self.meta.slots.get() as usize;
         for idx in 0..self.meta.slots.get() {
@@ -862,7 +902,10 @@ impl SpoolDir {
                     "all spool slots are currently occupied",
                 ));
             }
-            return Ok(PreflightSlotGuard { _file: file });
+            return Ok(PreflightSlotGuard {
+                identity: self.identity,
+                _file: file,
+            });
         }
         Err(SpoolError::new(
             SpoolExit::Lost,
@@ -876,7 +919,21 @@ impl SpoolDir {
         slot_guard: PreflightSlotGuard,
         payload: &RequestPayload,
     ) -> SpoolResult<(WaiterGuard, IndexEntry)> {
+        self.publish_request_before(slot_guard, payload, None, None)
+    }
+
+    pub(crate) fn publish_request_before(
+        &self,
+        slot_guard: PreflightSlotGuard,
+        payload: &RequestPayload,
+        claim_before: Option<std::time::Instant>,
+        admit_before: Option<std::time::Instant>,
+    ) -> SpoolResult<(WaiterGuard, IndexEntry)> {
+        if slot_guard.identity != self.identity {
+            return Err(guard_mismatch());
+        }
         validate_uuid_v4(&payload.request_id)?;
+        let started = std::time::Instant::now();
         let now_ms = now_unix_ms();
         if payload.expires_unix_ms <= now_ms {
             return Err(SpoolError::invalid(
@@ -905,99 +962,107 @@ impl SpoolDir {
         let index_bytes = serde_json::to_vec(&index_entry)
             .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
 
-        let staged_req = stage_tmp_file(&self.tmp, "req", &payload_bytes)?;
-        let staged_idx = stage_tmp_file(&self.tmp, "idx", &index_bytes)?;
-
-        let waiter_name = format!("{}.lock", payload.request_id);
-        let waiter_file = crate::os::files::openat_rdwr_nofollow(
-            &self.waiters,
-            OsStr::new(&waiter_name),
-            Some(0o600),
-        )
-        .map_err(|e| {
-            cleanup_tmp(&self.tmp, &staged_req);
-            cleanup_tmp(&self.tmp, &staged_idx);
-            SpoolError::internal("spool_waiter_failed", format!("create waiter lock: {e}"))
-        })?;
-        crate::os::files::lock_exclusive_blocking(&waiter_file).map_err(|e| {
-            cleanup_tmp(&self.tmp, &staged_req);
-            cleanup_tmp(&self.tmp, &staged_idx);
-            SpoolError::internal("spool_waiter_failed", format!("flock waiter lock: {e}"))
-        })?;
-        self.waiters.sync_all().map_err(|e| {
-            cleanup_tmp(&self.tmp, &staged_req);
-            cleanup_tmp(&self.tmp, &staged_idx);
-            SpoolError::internal("spool_sync_failed", format!("fsync waiters dir: {e}"))
-        })?;
-
-        let lock = self.lock_meta()?;
         let id = &payload.request_id;
         let json_name = format!("{id}.json");
+        let waiter_name = format!("{id}.lock");
+        let _lock = self.acquire_meta(true)?;
         if self.entry_exists(&self.requests, &json_name)?
+            || self.entry_exists(&self.index, &json_name)?
+            || self.entry_exists(&self.responses, &json_name)?
             || self.entry_exists(&self.claims, id)?
             || self.entry_exists(&self.tombstones, id)?
         {
-            cleanup_tmp(&self.tmp, &staged_req);
-            cleanup_tmp(&self.tmp, &staged_idx);
             return Err(SpoolError::new(
                 SpoolExit::Conflict,
                 "spool_request_id_reused",
                 "request_id already exists in spool",
             ));
         }
-
-        if let Err(err) = publish_staged_noreplace(&self.tmp, &staged_idx, &self.index, &json_name)
-        {
-            cleanup_tmp(&self.tmp, &staged_req);
-            return Err(match err {
-                PublishError::AlreadyExists => SpoolError::new(
-                    SpoolExit::Conflict,
-                    "spool_request_id_reused",
-                    "index entry already exists",
-                ),
-                PublishError::NotCreated(e) | PublishError::DirSyncFailed(e) => {
-                    SpoolError::internal("spool_publish_failed", format!("publish index: {e}"))
-                }
-            });
-        }
-
-        match publish_staged_noreplace(&self.tmp, &staged_req, &self.requests, &json_name) {
-            Ok(()) => {}
-            Err(PublishError::AlreadyExists) => {
-                let _ = crate::os::files::unlink_in_dir(&self.index, OsStr::new(&json_name), false);
+        let waiter_file = crate::os::files::openat_create_new(
+            &self.waiters,
+            OsStr::new(&waiter_name),
+            0o600,
+            false,
+        )
+        .map_err(|e| SpoolError::internal("spool_waiter_failed", format!("create waiter: {e}")))?;
+        let publish = || -> SpoolResult<()> {
+            if !crate::os::files::try_lock_exclusive(&waiter_file)
+                .map_err(|e| SpoolError::internal("spool_waiter_failed", e.to_string()))?
+            {
+                return Err(SpoolError::internal(
+                    "spool_waiter_failed",
+                    "waiter lock is busy",
+                ));
+            }
+            sync_dir(&self.waiters)?;
+            let staged_idx = stage_tmp_file(&self.tmp, "idx", &index_bytes)?;
+            publish_staged_noreplace(&self.tmp, &staged_idx, &self.index, &json_name)
+                .map_err(|e| publish_error("spool_index_publish_failed", e))?;
+            let staged_req = stage_tmp_file(&self.tmp, "req", &payload_bytes)?;
+            let now = std::time::Instant::now();
+            let wall = now_unix_ms();
+            let stale = admit_before.is_some_and(|at| now >= at);
+            if stale
+                || claim_before.is_some_and(|at| now >= at)
+                || wall >= payload.expires_unix_ms
+                || wall >= payload.claim_deadline_unix_ms
+                || now.duration_since(started).as_millis()
+                    >= u128::from(payload.claim_deadline_unix_ms.saturating_sub(now_ms))
+            {
+                cleanup_tmp(&self.tmp, &staged_req)?;
+                sync_dir(&self.tmp)?;
                 return Err(SpoolError::new(
-                    SpoolExit::Conflict,
-                    "spool_request_id_reused",
-                    "request file already exists",
+                    SpoolExit::TooLate,
+                    if stale {
+                        "model_launch_no_longer_current"
+                    } else {
+                        "spool_request_expired"
+                    },
+                    "request launch or claim window closed before publication",
                 ));
             }
-            Err(PublishError::NotCreated(e)) => {
-                let _ = crate::os::files::unlink_in_dir(&self.index, OsStr::new(&json_name), false);
-                return Err(SpoolError::internal(
-                    "spool_publish_not_started",
-                    format!("publish request before visibility: {e}"),
-                ));
+            let result =
+                publish_staged_noreplace(&self.tmp, &staged_req, &self.requests, &json_name);
+            let action = arbiter::classify_publish(publish_outcome(&result));
+            result.map_err(|e| {
+                publish_error(
+                    if action == PublishAction::NotStarted {
+                        "spool_publish_not_started"
+                    } else {
+                        "spool_publish_post_visibility_fault"
+                    },
+                    e,
+                )
+            })
+        };
+        if let Err(error) = publish() {
+            if error.reason != "spool_publish_post_visibility_fault" {
+                if error.reason != "spool_index_publish_failed" || error.exit != SpoolExit::Conflict
+                {
+                    unlink_entry(&self.index, &json_name)?;
+                    sync_dir(&self.index)?;
+                }
+                unlink_entry(&self.waiters, &waiter_name)?;
+                sync_dir(&self.waiters)?;
             }
-            Err(PublishError::DirSyncFailed(e)) => {
-                drop(slot_guard);
-                drop(lock);
-                return Err(SpoolError::internal(
-                    "spool_publish_post_visibility_fault",
-                    format!("request visible but dir fsync failed: {e}"),
-                ));
-            }
+            return Err(error);
         }
-
         drop(slot_guard);
-        drop(lock);
-
         Ok((
             WaiterGuard {
-                request_id: payload.request_id.clone(),
+                identity: self.identity,
+                index: index_entry.clone(),
                 _file: waiter_file,
             },
             index_entry,
         ))
+    }
+
+    fn check_waiter(&self, waiter: &WaiterGuard, index: &IndexEntry) -> SpoolResult<()> {
+        if waiter.identity != self.identity || waiter.index != *index {
+            return Err(guard_mismatch());
+        }
+        Ok(())
     }
 
     pub fn waiter_try_collect_response(
@@ -1005,47 +1070,53 @@ impl SpoolDir {
         waiter: &WaiterGuard,
         index: &IndexEntry,
     ) -> SpoolResult<Option<ResponseRecord>> {
+        self.check_waiter(waiter, index)?;
         let id = waiter.request_id();
-        let json_name = format!("{id}.json");
-        let Some(bytes) =
-            self.read_optional_in_dir(&self.responses, &json_name, MAX_RESPONSE_FILE_BYTES)?
-        else {
+        let name = format!("{id}.json");
+        if !self.entry_exists(&self.responses, &name)? {
             return Ok(None);
-        };
-        let record: ResponseRecord = decode_unique_json(&bytes).map_err(|e| {
-            SpoolError::internal("spool_response_corrupt", format!("corrupt response: {e}"))
-        })?;
-        let lock = self.lock_meta()?;
-        let status = if record.responded_at_ms >= index.expires_unix_ms {
-            TombstoneStatus::Late
-        } else {
-            TombstoneStatus::Done
-        };
-        let actual = self.terminalize_locked(
-            id,
-            TombstoneRecord {
-                status,
-                task: index.task,
-                payload_sha256: index.payload_sha256.clone(),
-                response_sha256: Some(record.response_sha256.clone()),
-                created_at_ms: index.created_at_ms,
-                terminalized_at_ms: now_unix_ms(),
-            },
-        )?;
-        drop(lock);
-        if actual.status != TombstoneStatus::Done {
-            return Err(SpoolError::new(
-                SpoolExit::TooLate,
-                "spool_response_late",
-                "response arrived after expiry or was already terminalized as late/abandoned",
-            ));
         }
-        Ok(Some(record))
+        let _lock = match self.acquire_meta(true) {
+            Err(e) if e.reason == "spool_busy" => return Ok(None),
+            result => result?,
+        };
+        let state = self.read_arbiter(id)?;
+        let mut obs = self.observe(index, &state, now_unix_ms());
+        obs.waiter = Waiter::Alive;
+        let record = self.response_evidence(index, &mut obs);
+        if let Some(tomb) = self.read_tombstone(id)? {
+            check_receipt(index, &tomb, obs, record.as_ref())?;
+            sync_dir(&self.tombstones)?;
+            return match tomb.status {
+                TombstoneStatus::Done => Ok(record),
+                TombstoneStatus::Late => Err(response_late()),
+                _ => Err(corrupt_evidence()),
+            };
+        }
+        obs.request_matches =
+            self.entry_exists(&self.requests, &name)? && self.read_index_entry(id)? == *index;
+        let status = match arbiter::collect_action(obs) {
+            CollectAction::Wait => return Ok(None),
+            CollectAction::RejectUnknown => return Err(corrupt_evidence()),
+            CollectAction::RecordDone => TombstoneStatus::Done,
+            CollectAction::RecordLate => TombstoneStatus::Late,
+        };
+        self.verify_payload(index)?;
+        sync_dir(&self.responses)?;
+        self.retire(index, status, record.as_ref())?;
+        if status == TombstoneStatus::Late {
+            return Err(response_late());
+        }
+        Ok(record)
     }
 
     pub fn is_claimed(&self, id: &str) -> SpoolResult<bool> {
         validate_uuid_v4(id)?;
-        Ok(matches!(self.read_arbiter(id)?, ArbiterState::Claim(_)))
+        match self.read_arbiter(id)? {
+            ArbiterState::Claim(_) => Ok(true),
+            ArbiterState::Corrupt => Err(corrupt_evidence()),
+            ArbiterState::Void | ArbiterState::Missing => Ok(false),
+        }
     }
 
     pub fn waiter_try_void(
@@ -1054,62 +1125,50 @@ impl SpoolDir {
         index: &IndexEntry,
         reason: VoidReason,
     ) -> SpoolResult<bool> {
+        self.check_waiter(waiter, index)?;
+        let _lock = self.acquire_meta(true)?;
         let id = waiter.request_id();
-        let now_ms = now_unix_ms();
-        let void_rec = ArbiterRecord::Void {
-            reason,
-            voided_at_ms: now_ms,
-        };
-        let bytes = serde_json::to_vec(&void_rec)
-            .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
-        let staged = stage_tmp_file(&self.tmp, "void", &bytes)?;
-
-        let lock = self.lock_meta()?;
-        match publish_staged_noreplace(&self.tmp, &staged, &self.claims, id) {
-            Ok(()) => {
-                let _ = self.terminalize_locked(
-                    id,
-                    TombstoneRecord {
-                        status: TombstoneStatus::Void,
-                        task: index.task,
-                        payload_sha256: index.payload_sha256.clone(),
-                        response_sha256: None,
-                        created_at_ms: index.created_at_ms,
-                        terminalized_at_ms: now_ms,
-                    },
-                )?;
-                drop(lock);
-                Ok(true)
-            }
-            Err(PublishError::AlreadyExists) => {
-                self.claims.sync_all().map_err(|e| {
-                    SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
-                })?;
-                let won = matches!(self.read_arbiter(id)?, ArbiterState::Void);
-                drop(lock);
-                Ok(won)
-            }
-            Err(PublishError::NotCreated(e) | PublishError::DirSyncFailed(e)) => {
-                drop(lock);
-                Err(SpoolError::internal(
-                    "spool_void_failed",
-                    format!("void publish failed: {e}"),
-                ))
-            }
+        let state = self.read_arbiter(id)?;
+        let mut obs = self.observe(index, &state, now_unix_ms());
+        obs.waiter = Waiter::Alive;
+        let response = self.response_evidence(index, &mut obs);
+        if let Some(tomb) = self.read_tombstone(id)? {
+            check_receipt(index, &tomb, obs, response.as_ref())?;
+            sync_dir(&self.tombstones)?;
+            return Ok(tomb.status == TombstoneStatus::Void);
         }
+        obs.request_matches = self.entry_exists(&self.requests, &format!("{id}.json"))?
+            && self.read_index_entry(id)? == *index;
+        match arbiter::withdraw_action(obs, IoOutcome::Durable) {
+            WithdrawAction::Fault => return Err(corrupt_evidence()),
+            WithdrawAction::ClaimedOrUncertain => return Ok(false),
+            WithdrawAction::ProvenVoid => {}
+        }
+        if obs.arbiter == Arbiter::Missing {
+            self.publish_void(id, reason, now_unix_ms())?;
+        } else {
+            sync_dir(&self.claims)?;
+        }
+        self.retire(index, TombstoneStatus::Void, None)?;
+        Ok(true)
     }
 
-    pub fn record_webhook_status(&self, status: Value) {
-        if let Ok(bytes) = serde_json::to_vec(&status)
-            && let Ok(staged) = stage_tmp_file(&self.tmp, "wh", &bytes)
-        {
-            let _ = crate::os::files::rename_in_dir(
-                &self.root,
-                OsStr::new(&format!(".tmp/{staged}")),
-                OsStr::new(".last-webhook.json"),
-            );
-            cleanup_tmp(&self.tmp, &staged);
+    pub fn record_webhook_status(&self, status: Value) -> SpoolResult<()> {
+        let bytes = serde_json::to_vec(&webhook_status(status))
+            .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
+        let staged = stage_tmp_file(&self.tmp, "wh", &bytes)?;
+        if let Err(e) = crate::os::files::rename_in_dir(
+            &self.root,
+            OsStr::new(&format!(".tmp/{staged}")),
+            OsStr::new(".last-webhook.json"),
+        ) {
+            cleanup_tmp(&self.tmp, &staged)?;
+            return Err(SpoolError::internal(
+                "spool_webhook_status_failed",
+                e.to_string(),
+            ));
         }
+        sync_dir(&self.root)
     }
 
     pub fn list(&self) -> SpoolResult<ListReport> {
@@ -1117,12 +1176,13 @@ impl SpoolDir {
         let ids = self.list_live_request_ids()?;
         let mut active_claimed = 0usize;
         let mut requests = Vec::with_capacity(ids.len());
+        let mut corrupt_entries = 0;
         for id in ids {
             let Ok(idx) = self.read_index_entry(&id) else {
+                corrupt_entries += 1;
                 continue;
             };
-            let arbiter = self.read_arbiter(&id)?;
-            let state = match arbiter {
+            let state = match self.inspect_arbiter(&idx)? {
                 ArbiterState::Missing => {
                     if now_ms >= idx.expires_unix_ms {
                         "expired"
@@ -1143,6 +1203,7 @@ impl SpoolDir {
                 ArbiterState::Void => "void",
                 ArbiterState::Corrupt => {
                     active_claimed += 1;
+                    corrupt_entries += 1;
                     "corrupt"
                 }
             };
@@ -1157,8 +1218,13 @@ impl SpoolDir {
                 payload_sha256: idx.payload_sha256,
             });
         }
-        requests.sort_by_key(|r| (r.claim_deadline_unix_ms, r.request_id.clone()));
+        requests.sort_by(|a, b| {
+            a.claim_deadline_unix_ms
+                .cmp(&b.claim_deadline_unix_ms)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
         Ok(ListReport {
+            corrupt_entries,
             active_claimed,
             slots: self.meta.slots.get(),
             requests,
@@ -1171,14 +1237,16 @@ impl SpoolDir {
         let mut active_claimed = 0usize;
         let mut stuck_claims = 0usize;
         let mut saw_expired = false;
+        let mut corrupt_entries = 0;
         let mut best: Option<((u8, u64), IndexEntry)> = None;
         let min_claim_ms = self.meta.min_claim_seconds.saturating_mul(1000);
 
         for id in ids {
             let Ok(idx) = self.read_index_entry(&id) else {
+                corrupt_entries += 1;
                 continue;
             };
-            match self.read_arbiter(&id)? {
+            match self.inspect_arbiter(&idx)? {
                 ArbiterState::Claim(_) => {
                     active_claimed += 1;
                     if now_ms >= idx.expires_unix_ms && !self.is_waiter_alive(&id)? {
@@ -1186,6 +1254,7 @@ impl SpoolDir {
                     }
                 }
                 ArbiterState::Corrupt => {
+                    corrupt_entries += 1;
                     active_claimed += 1;
                     stuck_claims += 1;
                 }
@@ -1219,6 +1288,7 @@ impl SpoolDir {
             return Ok((
                 SpoolExit::Ok,
                 PollReport {
+                    corrupt_entries,
                     action: "wake".to_owned(),
                     reason: None,
                     request_id: Some(idx.request_id),
@@ -1233,6 +1303,7 @@ impl SpoolDir {
             return Ok((
                 SpoolExit::Ok,
                 PollReport {
+                    corrupt_entries,
                     action: "wake_stuck".to_owned(),
                     reason: Some("stuck_claim".to_owned()),
                     request_id: None,
@@ -1243,7 +1314,9 @@ impl SpoolDir {
             ));
         }
 
-        let reason = if stuck_claims > 0 {
+        let reason = if corrupt_entries > 0 {
+            "corrupt_entries"
+        } else if stuck_claims > 0 {
             "stuck_claim"
         } else if active_claimed >= self.meta.slots.get() as usize {
             "claimed_active"
@@ -1252,10 +1325,16 @@ impl SpoolDir {
         } else {
             "idle"
         };
+        let (exit, action) = if corrupt_entries == 0 {
+            (SpoolExit::Idle, "silent")
+        } else {
+            (SpoolExit::Internal, "corrupt")
+        };
         Ok((
-            SpoolExit::Idle,
+            exit,
             PollReport {
-                action: "silent".to_owned(),
+                corrupt_entries,
+                action: action.to_owned(),
                 reason: Some(reason.to_owned()),
                 request_id: None,
                 task: None,
@@ -1287,279 +1366,192 @@ impl SpoolDir {
             ));
         }
 
-        let lock = self.lock_meta()?;
+        let _lock = self.lock_meta()?;
+        let started = std::time::Instant::now();
         let now_ms = now_unix_ms();
-        let min_claim_ms = self.meta.min_claim_seconds.saturating_mul(1000);
-
+        let existing = self.claim_destination(&claim_path, &selector)?;
         let target_id = match selector {
             ClaimSelector::Id(id) => {
                 validate_uuid_v4(&id)?;
                 id
             }
             ClaimSelector::Next { task } => {
-                let ids = self.list_live_request_ids()?;
-                let mut active_claimed = 0usize;
-                let mut candidates: Vec<IndexEntry> = Vec::new();
-                for id in ids {
-                    let Ok(idx) = self.read_index_entry(&id) else {
-                        continue;
-                    };
-                    match self.read_arbiter(&id)? {
-                        ArbiterState::Claim(_) | ArbiterState::Corrupt => {
-                            active_claimed += 1;
-                        }
+                let mut best: Option<IndexEntry> = None;
+                let mut active = 0;
+                for id in self.list_live_request_ids()? {
+                    let idx = self.read_index_entry(&id)?;
+                    let state = self.inspect_arbiter(&idx)?;
+                    match state {
+                        ArbiterState::Claim(_) | ArbiterState::Corrupt => active += 1,
                         ArbiterState::Void => {}
                         ArbiterState::Missing => {
-                            if task.is_some_and(|t| t != idx.task) {
+                            if task.is_some_and(|t| t != idx.task)
+                                || self.entry_exists(&self.tombstones, &id)?
+                            {
                                 continue;
                             }
                             if !self.is_waiter_alive(&id)? {
-                                let _ = self.void_dead_waiter_locked(&id, &idx, now_ms);
+                                self.void_dead_waiter_locked(&idx, now_ms)?;
                                 continue;
                             }
-                            let rem = idx.expires_unix_ms.saturating_sub(now_ms);
-                            if now_ms >= idx.claim_deadline_unix_ms || rem < min_claim_ms {
+                            if self.observe(&idx, &state, now_ms).time != TimeBand::Claimable {
                                 continue;
                             }
-                            candidates.push(idx);
+                            if best
+                                .as_ref()
+                                .is_none_or(|candidate| claim_order(&idx) < claim_order(candidate))
+                            {
+                                best = Some(idx);
+                            }
                         }
                     }
                 }
-                if active_claimed >= self.meta.slots.get() as usize {
+                if active >= self.meta.slots.get() {
                     return Err(SpoolError::new(
                         SpoolExit::Idle,
                         "spool_claimed_active",
                         "all spool slots already have an active claim",
                     ));
                 }
-                candidates.sort_by_key(|c| {
-                    (
-                        c.task.priority_rank(),
-                        c.claim_deadline_unix_ms,
-                        c.request_id.clone(),
+                best.ok_or_else(|| {
+                    SpoolError::new(
+                        SpoolExit::Idle,
+                        "spool_idle",
+                        "no claimable requests available",
                     )
-                });
-                match candidates.into_iter().next() {
-                    Some(first) => first.request_id,
-                    None => {
-                        return Err(SpoolError::new(
-                            SpoolExit::Idle,
-                            "spool_idle",
-                            "no claimable requests available",
-                        ));
-                    }
-                }
+                })?
+                .request_id
             }
         };
-
-        if self.entry_exists(&self.tombstones, &target_id)? {
+        let name = format!("{target_id}.json");
+        if self.entry_exists(&self.tombstones, &target_id)?
+            || !self.entry_exists(&self.requests, &name)?
+        {
             return Err(SpoolError::new(
                 SpoolExit::Void,
                 "spool_already_terminal",
-                "request is already terminal",
+                "request is not active",
             ));
         }
-        match self.read_arbiter(&target_id)? {
-            ArbiterState::Claim(info) => {
-                if let Ok(existing) = read_private_claim_file(&claim_path) {
-                    let existing_hash = sha256_hex(existing.trim().as_bytes());
-                    if ct_eq(existing_hash.as_bytes(), info.claim_hash.as_bytes())
-                        && let Ok(idx) = self.read_index_entry(&target_id)
-                        && self.entry_exists(&self.requests, &format!("{target_id}.json"))?
-                    {
-                        self.claims.sync_all().map_err(|e| {
-                            SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
-                        })?;
-                        let remaining_ms = idx.expires_unix_ms.saturating_sub(now_ms);
-                        drop(lock);
-                        return Ok(ClaimReport {
-                            request_id: idx.request_id,
-                            task: idx.task,
-                            expires_unix_ms: idx.expires_unix_ms,
-                            remaining_ms,
-                            payload_sha256: idx.payload_sha256,
-                        });
-                    }
-                }
-                return Err(SpoolError::new(
-                    SpoolExit::Lost,
-                    "spool_claim_lost",
-                    "request was already claimed by another worker",
-                ));
+        let idx = self.read_index_entry(&target_id)?;
+        let state = self.read_arbiter(&target_id)?;
+        let mut obs = self.observe(&idx, &state, now_ms);
+        if let ArbiterState::Claim(info) = &state {
+            if obs.binding != ClaimBinding::Matching {
+                return Err(corrupt_evidence());
             }
-            ArbiterState::Void => {
-                return Err(SpoolError::new(
+            if !existing
+                .as_ref()
+                .is_some_and(|proof| ct_eq(proof.hash.as_bytes(), info.claim_hash.as_bytes()))
+            {
+                obs.binding = ClaimBinding::Foreign;
+            }
+        }
+        drop(self.response_evidence(&idx, &mut obs));
+        let remaining = || {
+            idx.expires_unix_ms
+                .saturating_sub(now_ms)
+                .saturating_sub(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+                .min(idx.expires_unix_ms.saturating_sub(now_unix_ms()))
+        };
+        let check = || -> SpoolResult<ClaimAction> {
+            let mut fresh = obs;
+            fresh.waiter = if self.is_waiter_alive(&target_id)? {
+                Waiter::Alive
+            } else {
+                Waiter::Dead
+            };
+            fresh.time = arbiter::time_band(
+                now_unix_ms(),
+                idx.claim_deadline_unix_ms,
+                idx.expires_unix_ms,
+                self.meta.min_claim_seconds.saturating_mul(1000),
+                remaining(),
+            );
+            let action = arbiter::claim_action(fresh);
+            match action {
+                ClaimAction::Publish | ClaimAction::ConfirmOwner => Ok(action),
+                ClaimAction::Gone if fresh.arbiter == Arbiter::Void => Err(SpoolError::new(
                     SpoolExit::Void,
                     "spool_already_void",
                     "request was already voided",
-                ));
-            }
-            ArbiterState::Corrupt => {
-                return Err(SpoolError::internal(
-                    "spool_claim_corrupt",
-                    "claim arbiter file is corrupt",
-                ));
-            }
-            ArbiterState::Missing => {}
-        }
-
-        let idx = self.read_index_entry(&target_id).map_err(|_| {
-            SpoolError::new(
-                SpoolExit::Void,
-                "spool_request_missing",
-                "request not found or already retired",
-            )
-        })?;
-
-        if !self.is_waiter_alive(&target_id)? {
-            let _ = self.void_dead_waiter_locked(&target_id, &idx, now_ms);
-            return Err(SpoolError::new(
-                SpoolExit::Gone,
-                "spool_waiter_gone",
-                "waiter process is gone; request voided without starting inference",
-            ));
-        }
-
-        let remaining_ms = idx.expires_unix_ms.saturating_sub(now_ms);
-        if now_ms >= idx.claim_deadline_unix_ms || remaining_ms < min_claim_ms {
-            return Err(SpoolError::new(
-                SpoolExit::TooLate,
-                "spool_claim_too_late",
-                "remaining time is below claim cutoff",
-            ));
-        }
-
-        let req_bytes = read_bounded_in_dir(
-            &self.requests,
-            &format!("{target_id}.json"),
-            MAX_REQUEST_BYTES,
-        )
-        .map_err(|_| {
-            SpoolError::new(
-                SpoolExit::Void,
-                "spool_request_missing",
-                "request payload disappeared before claim",
-            )
-        })?;
-        if sha256_hex(&req_bytes) != idx.payload_sha256 {
-            return Err(SpoolError::internal(
-                "spool_request_corrupt",
-                "request payload digest mismatch",
-            ));
-        }
-
-        let replace_stale_identity = match fs::symlink_metadata(&claim_path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(SpoolError::internal(
-                    "spool_claim_file_failed",
-                    format!("inspect claim file '{}': {e}", claim_path.display()),
-                ));
-            }
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    return Err(SpoolError::new(
-                        SpoolExit::Conflict,
-                        "spool_claim_file_exists",
-                        "refusing to overwrite existing non-regular entry at --claim-file",
-                    ));
+                )),
+                ClaimAction::Gone => {
+                    self.void_dead_waiter_locked(&idx, now_unix_ms())?;
+                    Err(SpoolError::new(
+                        SpoolExit::Gone,
+                        "spool_waiter_gone",
+                        "waiter is gone; request voided",
+                    ))
                 }
-                let existing = read_private_claim_file(&claim_path).map_err(|_| {
-                    SpoolError::new(
-                        SpoolExit::Conflict,
-                        "spool_claim_file_exists",
-                        "refusing to overwrite existing non-claim file at --claim-file",
-                    )
-                })?;
-                let trimmed = existing.trim_end_matches('\n');
-                if !crate::fs_util::is_lower_hex(trimmed, 64)
-                    || (existing.len() != 64 && existing.len() != 65)
-                {
-                    return Err(SpoolError::new(
-                        SpoolExit::Conflict,
-                        "spool_claim_file_exists",
-                        "existing --claim-file does not contain a valid spool claim token; refusing to overwrite",
-                    ));
-                }
-                let existing_hash = sha256_hex(trimmed.as_bytes());
-                for other_id in self.list_live_request_ids()? {
-                    if other_id == target_id {
-                        continue;
-                    }
-                    if let ArbiterState::Claim(info) = self.read_arbiter(&other_id)?
-                        && ct_eq(existing_hash.as_bytes(), info.claim_hash.as_bytes())
-                    {
-                        return Err(SpoolError::new(
-                            SpoolExit::Conflict,
-                            "spool_claim_file_in_use",
-                            "claim file already proves another active claim; pass a distinct --claim-file",
-                        ));
-                    }
-                }
-                Some((meta.dev(), meta.ino()))
+                ClaimAction::TooLate => Err(SpoolError::new(
+                    SpoolExit::TooLate,
+                    "spool_claim_too_late",
+                    "remaining time is below claim cutoff",
+                )),
+                ClaimAction::Lost => Err(SpoolError::new(
+                    SpoolExit::Lost,
+                    "spool_claim_lost",
+                    "request already claimed by another worker",
+                )),
+                ClaimAction::Conflict | ClaimAction::Fault => Err(corrupt_evidence()),
             }
         };
-
-        let mut raw_secret = Zeroizing::new([0u8; 32]);
-        crate::os::account::fill_entropy(&mut *raw_secret)
-            .map_err(|e| SpoolError::internal("entropy_failed", format!("entropy failed: {e}")))?;
-        let secret_hex = Zeroizing::new(hex_lower(&*raw_secret));
-        let claim_hash = sha256_hex(secret_hex.as_bytes());
-
-        write_private_claim_file(&claim_path, secret_hex.as_bytes(), replace_stale_identity)?;
-
-        let claim_rec = ArbiterRecord::Claim {
-            worker: worker.to_owned(),
-            claim_hash,
-            payload_sha256: idx.payload_sha256.clone(),
-            claimed_at_ms: now_ms,
-        };
-        let claim_bytes = serde_json::to_vec(&claim_rec)
-            .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
-        let staged = match stage_tmp_file(&self.tmp, "claim", &claim_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = fs::remove_file(&claim_path);
+        if check()? == ClaimAction::ConfirmOwner {
+            sync_dir(&self.claims)?;
+            self.needed_locked(&target_id)?;
+        } else {
+            self.verify_payload(&idx)?;
+            let mut raw_secret = Zeroizing::new([0u8; 32]);
+            crate::os::account::fill_entropy(&mut *raw_secret).map_err(|e| {
+                SpoolError::internal("entropy_failed", format!("entropy failed: {e}"))
+            })?;
+            let secret = Zeroizing::new(hex_lower(&*raw_secret));
+            let claim = ArbiterRecord::Claim {
+                worker: worker.to_owned(),
+                claim_hash: sha256_hex(secret.as_bytes()),
+                payload_sha256: idx.payload_sha256.clone(),
+                claimed_at_ms: now_unix_ms(),
+            };
+            let bytes = serde_json::to_vec(&claim)
+                .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
+            let staged = stage_tmp_file(&self.tmp, "claim", &bytes)?;
+            let proof = match write_private_claim_file(
+                &claim_path,
+                secret.as_bytes(),
+                existing.map(|p| p.identity),
+            ) {
+                Ok(proof) => proof,
+                Err(e) => {
+                    cleanup_tmp(&self.tmp, &staged)?;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = check() {
+                proof.remove_if_owned()?;
+                cleanup_tmp(&self.tmp, &staged)?;
                 return Err(e);
             }
-        };
-
-        match publish_staged_noreplace(&self.tmp, &staged, &self.claims, &target_id) {
-            Ok(()) => {}
-            Err(PublishError::AlreadyExists) => {
-                let _ = fs::remove_file(&claim_path);
-                self.claims.sync_all().map_err(|e| {
-                    SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
-                })?;
-                return match self.read_arbiter(&target_id)? {
-                    ArbiterState::Void => Err(SpoolError::new(
-                        SpoolExit::Void,
-                        "spool_already_void",
-                        "request was voided concurrently",
-                    )),
-                    _ => Err(SpoolError::new(
+            if let Err(err) = publish_staged_noreplace(&self.tmp, &staged, &self.claims, &target_id)
+            {
+                if matches!(
+                    err,
+                    PublishError::AlreadyExists | PublishError::NotCreated(_)
+                ) {
+                    proof.remove_if_owned()?;
+                }
+                if matches!(err, PublishError::AlreadyExists) {
+                    sync_dir(&self.claims)?;
+                    return Err(SpoolError::new(
                         SpoolExit::Lost,
                         "spool_claim_lost",
-                        "lost claim race to another worker",
-                    )),
-                };
-            }
-            Err(PublishError::NotCreated(e)) => {
-                let _ = fs::remove_file(&claim_path);
-                return Err(SpoolError::internal(
-                    "spool_claim_failed",
-                    format!("claim publish failed: {e}"),
-                ));
-            }
-            Err(PublishError::DirSyncFailed(e)) => {
-                return Err(SpoolError::internal(
-                    "spool_sync_failed",
-                    format!("claim dir fsync failed: {e}"),
-                ));
+                        "another arbiter already won",
+                    ));
+                }
+                return Err(publish_error("spool_claim_failed", err));
             }
         }
-        drop(lock);
-
+        let remaining_ms = remaining();
         Ok(ClaimReport {
             request_id: idx.request_id,
             task: idx.task,
@@ -1567,6 +1559,92 @@ impl SpoolDir {
             remaining_ms,
             payload_sha256: idx.payload_sha256,
         })
+    }
+
+    fn verify_payload(&self, idx: &IndexEntry) -> SpoolResult<()> {
+        let bytes = read_bounded_in_dir(
+            &self.requests,
+            &format!("{}.json", idx.request_id),
+            MAX_REQUEST_BYTES,
+        )
+        .map_err(|e| SpoolError::internal("spool_read_failed", format!("read request: {e}")))?;
+        if idx.payload_bytes as usize != bytes.len() || sha256_hex(&bytes) != idx.payload_sha256 {
+            return Err(SpoolError::internal(
+                "spool_request_corrupt",
+                "request payload digest mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    fn claim_destination(
+        &self,
+        path: &Path,
+        selector: &ClaimSelector,
+    ) -> SpoolResult<Option<ExistingProof>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if matches!(selector, ClaimSelector::Next { .. }) {
+                    let parent = path.parent().ok_or_else(claim_file_conflict)?;
+                    create_missing_parents_private(parent).map_err(claim_io)?;
+                    let dir = crate::os::files::open_dir_nofollow(
+                        &fs::canonicalize(parent).map_err(claim_io)?,
+                    )
+                    .map_err(claim_io)?;
+                    let tmp = stage_tmp_file(&dir, "claim", &[])?;
+                    cleanup_tmp(&dir, &tmp)?;
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(claim_io(e)),
+        };
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(claim_file_conflict());
+        }
+        let existing = read_private_claim_file(path).map_err(|_| claim_file_conflict())?;
+        let token = existing.strip_suffix('\n').unwrap_or(&existing);
+        if !crate::fs_util::is_lower_hex(token, 64) {
+            return Err(claim_file_conflict());
+        }
+        let proof = ExistingProof {
+            hash: sha256_hex(token.as_bytes()),
+            identity: (meta.dev(), meta.ino()),
+        };
+        let matches_claim = |id: &str| -> SpoolResult<Option<ClaimInfo>> {
+            if let ArbiterState::Claim(info) = self.read_arbiter(id)?
+                && ct_eq(proof.hash.as_bytes(), info.claim_hash.as_bytes())
+            {
+                return Ok(Some(info));
+            }
+            Ok(None)
+        };
+        if let ClaimSelector::Id(id) = selector {
+            validate_uuid_v4(id)?;
+            if matches_claim(id)?.is_some() {
+                return Ok(Some(proof));
+            }
+        }
+        for id in self.list_live_request_ids()? {
+            if matches_claim(&id)?.is_some() {
+                return Err(SpoolError::new(
+                    SpoolExit::Conflict,
+                    "spool_claim_file_in_use",
+                    "claim file already proves another active claim; pass a distinct --claim-file",
+                ));
+            }
+        }
+        for id in list_dir_names(&self.path.join("tombstones"))? {
+            if is_strict_uuid_v4(&id)
+                && let Some(info) = matches_claim(&id)?
+                && let Some(tomb) = self.read_tombstone(&id)?
+                && tomb.payload_sha256 == info.payload_sha256
+                && tomb.status != TombstoneStatus::Void
+            {
+                return Ok(Some(proof));
+            }
+        }
+        Err(claim_file_conflict())
     }
 
     pub fn show(&self, id: &str, claim_file: &Path) -> SpoolResult<Vec<u8>> {
@@ -1594,27 +1672,34 @@ impl SpoolDir {
 
     pub fn needed(&self, id: &str) -> SpoolResult<()> {
         validate_uuid_v4(id)?;
-        if self.entry_exists(&self.tombstones, id)? {
+        let _lock = self.lock_meta()?;
+        self.needed_locked(id)
+    }
+
+    fn needed_locked(&self, id: &str) -> SpoolResult<()> {
+        let name = format!("{id}.json");
+        if self.entry_exists(&self.tombstones, id)?
+            || self.entry_exists(&self.responses, &name)?
+            || !self.entry_exists(&self.requests, &name)?
+        {
             return Err(SpoolError::new(
                 SpoolExit::Void,
                 "spool_already_terminal",
-                "request is already terminal",
+                "request is no longer needed",
             ));
         }
-        if matches!(self.read_arbiter(id)?, ArbiterState::Void) {
-            return Err(SpoolError::new(
-                SpoolExit::Void,
-                "spool_already_void",
-                "request was voided",
-            ));
+        let idx = self.read_index_entry(id)?;
+        match self.read_arbiter(id)? {
+            ArbiterState::Claim(info) if info.payload_sha256 == idx.payload_sha256 => {}
+            ArbiterState::Claim(_) | ArbiterState::Corrupt => return Err(corrupt_evidence()),
+            _ => {
+                return Err(SpoolError::new(
+                    SpoolExit::Void,
+                    "spool_not_claimed",
+                    "request has no committed claim",
+                ));
+            }
         }
-        let idx = self.read_index_entry(id).map_err(|_| {
-            SpoolError::new(
-                SpoolExit::Void,
-                "spool_request_missing",
-                "request is no longer active",
-            )
-        })?;
         if now_unix_ms() >= idx.expires_unix_ms {
             return Err(SpoolError::new(
                 SpoolExit::TooLate,
@@ -1652,13 +1737,7 @@ impl SpoolDir {
                 format!("response artifact exceeds {MAX_ARTIFACT_BYTES} bytes"),
             ));
         }
-        if let Some(ref rid) = run_id
-            && (rid.is_empty()
-                || rid.len() > 128
-                || !rid
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')))
-        {
+        if run_id.as_deref().is_some_and(|rid| !valid_run_id(rid)) {
             return Err(SpoolError::invalid(
                 "spool_invalid_run_id",
                 "run_id contains invalid characters",
@@ -1678,7 +1757,7 @@ impl SpoolDir {
 
     pub fn fail(&self, id: &str, claim_file: &Path, reason: String) -> SpoolResult<ResponseRecord> {
         let reason = reason.trim().to_owned();
-        if reason.is_empty() || reason.len() > 128 || reason.chars().any(char::is_control) {
+        if !valid_fail_reason(&reason) {
             return Err(SpoolError::invalid(
                 "spool_invalid_fail_reason",
                 "fail reason must be 1..=128 non-control characters",
@@ -1720,140 +1799,132 @@ impl SpoolDir {
             run_id: run_id.as_deref(),
         });
 
-        let now_ms = now_unix_ms();
-        let record = ResponseRecord {
-            request_id: id.to_owned(),
-            payload_sha256: claim.payload_sha256.clone(),
-            response_sha256: response_sha256.clone(),
-            kind,
-            artifact,
-            fail_reason,
-            tools_used,
-            fallback_used,
-            run_id,
-            responded_at_ms: now_ms,
-        };
-        let bytes = serde_json::to_vec(&record)
-            .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
-        if bytes.len() > MAX_RESPONSE_FILE_BYTES {
-            return Err(SpoolError::invalid(
-                "spool_response_too_large",
-                "serialized response exceeds limit",
+        self.commit_response(
+            ResponseRecord {
+                request_id: id.to_owned(),
+                payload_sha256: claim.payload_sha256,
+                response_sha256,
+                kind,
+                artifact,
+                fail_reason,
+                tools_used,
+                fallback_used,
+                run_id,
+                responded_at_ms: 0,
+            },
+            &claim.claim_hash,
+        )
+    }
+
+    pub(super) fn commit_response(
+        &self,
+        mut record: ResponseRecord,
+        claim_hash: &str,
+    ) -> SpoolResult<ResponseRecord> {
+        let _lock = self.lock_meta()?;
+        let id = validate_uuid_v4(&record.request_id)?;
+        let state = self.read_arbiter(id)?;
+        let mut obs = self.evidence(&record.payload_sha256, &state);
+        if !matches!(&state, ArbiterState::Claim(info)
+            if ct_eq(info.claim_hash.as_bytes(), claim_hash.as_bytes())
+                && info.payload_sha256 == record.payload_sha256)
+        {
+            return Err(SpoolError::new(
+                SpoolExit::Conflict,
+                "spool_claim_unauthorized",
+                "committed claim changed before response",
             ));
         }
-        let staged = stage_tmp_file(&self.tmp, "resp", &bytes)?;
-
-        let lock = self.lock_meta()?;
-
-        if let Some(tomb_bytes) = self.read_optional_in_dir(&self.tombstones, id, 64 * 1024)? {
-            cleanup_tmp(&self.tmp, &staged);
-            let tomb: TombstoneRecord = decode_unique_json(&tomb_bytes).map_err(|e| {
-                SpoolError::internal("spool_tombstone_corrupt", format!("corrupt tombstone: {e}"))
-            })?;
-            return match tomb.response_sha256.as_deref() {
-                Some(existing_sha) if existing_sha == response_sha256 => Ok(record),
-                Some(_) => Err(SpoolError::new(
-                    SpoolExit::Conflict,
-                    "spool_response_conflict",
-                    "different response was already terminalized for this request",
-                )),
-                None => Err(SpoolError::new(
-                    SpoolExit::Void,
-                    "spool_already_terminal",
-                    "request was already voided or abandoned",
-                )),
-            };
-        }
-
         let json_name = format!("{id}.json");
-        if let Some(existing_bytes) =
-            self.read_optional_in_dir(&self.responses, &json_name, MAX_RESPONSE_FILE_BYTES)?
-        {
-            cleanup_tmp(&self.tmp, &staged);
-            let existing: ResponseRecord = decode_unique_json(&existing_bytes).map_err(|e| {
-                SpoolError::internal("spool_response_corrupt", format!("corrupt response: {e}"))
-            })?;
-            return if existing.response_sha256 == response_sha256 {
-                self.responses.sync_all().map_err(|e| {
-                    SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
-                })?;
-                if !self.is_waiter_alive(id)? {
-                    let idx = self.read_index_entry(id).ok();
-                    let _ = self.terminalize_locked(
-                        id,
-                        TombstoneRecord {
-                            status: TombstoneStatus::Late,
-                            task: idx.as_ref().map_or(SpoolTask::Answer, |i| i.task),
-                            payload_sha256: claim.payload_sha256,
-                            response_sha256: Some(response_sha256),
-                            created_at_ms: idx.as_ref().map_or(now_ms, |i| i.created_at_ms),
-                            terminalized_at_ms: now_ms,
-                        },
-                    )?;
-                }
-                Ok(existing)
-            } else {
-                Err(SpoolError::new(
+        let mut existing = None;
+        let idx = if let Some(tomb) = self.read_tombstone(id)? {
+            if tomb.payload_sha256 != record.payload_sha256 {
+                return Err(corrupt_evidence());
+            }
+            obs.publication = Publication::Retired;
+            obs.terminal = match tomb.status {
+                TombstoneStatus::Void => Terminal::Void,
+                TombstoneStatus::Abandoned => Terminal::Abandoned,
+                TombstoneStatus::Done => Terminal::Done,
+                TombstoneStatus::Late => Terminal::Late,
+            };
+            obs.replay = replay_relation(tomb.response_sha256.as_deref(), &record.response_sha256);
+            None
+        } else {
+            let idx = self.read_index_entry(id)?;
+            if idx.payload_sha256 != record.payload_sha256 {
+                return Err(corrupt_evidence());
+            }
+            self.verify_payload(&idx)?;
+            existing = self.response_evidence(&idx, &mut obs);
+            obs.replay = replay_relation(
+                existing.as_ref().map(|r| r.response_sha256.as_str()),
+                &record.response_sha256,
+            );
+            Some(idx)
+        };
+        match arbiter::replay_action(obs) {
+            ReplayAction::Conflict => {
+                return Err(SpoolError::new(
                     SpoolExit::Conflict,
                     "spool_response_conflict",
-                    "different response was already published for this request",
-                ))
-            };
-        }
-
-        match publish_staged_noreplace(&self.tmp, &staged, &self.responses, &json_name) {
-            Ok(()) => {}
-            Err(PublishError::AlreadyExists) => {
-                self.responses.sync_all().map_err(|e| {
-                    SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
-                })?;
-                let existing_bytes =
-                    read_bounded_in_dir(&self.responses, &json_name, MAX_RESPONSE_FILE_BYTES)
-                        .map_err(|e| {
-                            SpoolError::internal("spool_read_failed", format!("read response: {e}"))
-                        })?;
-                let existing: ResponseRecord =
-                    decode_unique_json(&existing_bytes).map_err(|e| {
-                        SpoolError::internal(
-                            "spool_response_corrupt",
-                            format!("corrupt response: {e}"),
-                        )
-                    })?;
-                return if existing.response_sha256 == response_sha256 {
-                    Ok(existing)
-                } else {
-                    Err(SpoolError::new(
-                        SpoolExit::Conflict,
-                        "spool_response_conflict",
-                        "concurrent conflicting response published",
-                    ))
-                };
-            }
-            Err(PublishError::NotCreated(e) | PublishError::DirSyncFailed(e)) => {
-                return Err(SpoolError::internal(
-                    "spool_respond_failed",
-                    format!("publish response: {e}"),
+                    "different response already committed",
                 ));
             }
+            ReplayAction::Void => {
+                return Err(SpoolError::new(
+                    SpoolExit::Void,
+                    "spool_already_terminal",
+                    "request was voided or abandoned",
+                ));
+            }
+            ReplayAction::Fault => return Err(corrupt_evidence()),
+            ReplayAction::Acknowledge => {
+                if let Some(existing) = existing {
+                    sync_dir(&self.responses)?;
+                    if !self.is_waiter_alive(id)? {
+                        self.retire(
+                            idx.as_ref().ok_or_else(corrupt_evidence)?,
+                            TombstoneStatus::Late,
+                            Some(&existing),
+                        )?;
+                    }
+                    return Ok(existing);
+                }
+                sync_dir(&self.tombstones)?;
+            }
+            ReplayAction::Publish => {}
         }
-
-        let idx = self.read_index_entry(id).ok();
-        let waiter_alive = self.is_waiter_alive(id)?;
-        let expired = idx.as_ref().is_some_and(|i| now_ms >= i.expires_unix_ms);
-        if !waiter_alive || expired {
-            let _ = self.terminalize_locked(
-                id,
-                TombstoneRecord {
-                    status: TombstoneStatus::Late,
-                    task: idx.as_ref().map_or(SpoolTask::Answer, |i| i.task),
-                    payload_sha256: claim.payload_sha256,
-                    response_sha256: Some(response_sha256),
-                    created_at_ms: idx.as_ref().map_or(now_ms, |i| i.created_at_ms),
-                    terminalized_at_ms: now_ms,
-                },
-            )?;
+        record.responded_at_ms = now_unix_ms();
+        let Some(idx) = idx else {
+            return Ok(record);
+        };
+        let stage = |record: &ResponseRecord| {
+            let bytes = serde_json::to_vec(record)
+                .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
+            if bytes.len() > MAX_RESPONSE_FILE_BYTES {
+                return Err(SpoolError::invalid(
+                    "spool_response_too_large",
+                    "serialized response exceeds limit",
+                ));
+            }
+            stage_tmp_file(&self.tmp, "resp", &bytes)
+        };
+        let mut staged = stage(&record)?;
+        let now = now_unix_ms();
+        if record.responded_at_ms < idx.expires_unix_ms && now >= idx.expires_unix_ms {
+            cleanup_tmp(&self.tmp, &staged)?;
+            record.responded_at_ms = now;
+            staged = stage(&record)?;
         }
-        drop(lock);
+        publish_staged_noreplace(&self.tmp, &staged, &self.responses, &json_name)
+            .map_err(|e| publish_error("spool_respond_failed", e))?;
+        if record.responded_at_ms >= idx.expires_unix_ms
+            || now_unix_ms() >= idx.expires_unix_ms
+            || !self.is_waiter_alive(id)?
+        {
+            self.retire(&idx, TombstoneStatus::Late, Some(&record))?;
+        }
         Ok(record)
     }
 
@@ -1865,40 +1936,84 @@ impl SpoolDir {
                 "abandon requires --confirm",
             ));
         }
-        let lock = self.lock_meta()?;
-        let now_ms = now_unix_ms();
-        let idx = self.read_index_entry(id).ok();
-        let existing_resp_sha = self
-            .read_optional_in_dir(
-                &self.responses,
-                &format!("{id}.json"),
-                MAX_RESPONSE_FILE_BYTES,
-            )?
-            .and_then(|b| decode_unique_json::<ResponseRecord>(&b).ok())
-            .map(|r| r.response_sha256);
-        let (status, response_sha256) = match existing_resp_sha {
-            Some(sha) => (TombstoneStatus::Late, Some(sha)),
-            None => (TombstoneStatus::Abandoned, None),
+        let _lock = self.lock_meta()?;
+        if let Some(tomb) = self.read_tombstone(id)? {
+            if self.entry_exists(&self.requests, &format!("{id}.json"))? {
+                let idx = self.read_index_entry(id)?;
+                let mut obs = self.observe(&idx, &self.read_arbiter(id)?, now_unix_ms());
+                let response = self.response_evidence(&idx, &mut obs);
+                check_receipt(&idx, &tomb, obs, response.as_ref())?;
+            }
+            sync_dir(&self.tombstones)?;
+            return Ok(tomb);
+        }
+        if !self.entry_exists(&self.requests, &format!("{id}.json"))? {
+            return Err(SpoolError::new(
+                SpoolExit::Gone,
+                "spool_request_missing",
+                "no such active request",
+            ));
+        }
+        let idx = self.read_index_entry(id)?;
+        let state = self.read_arbiter(id)?;
+        let mut obs = self.observe(&idx, &state, now_unix_ms());
+        obs.waiter = if self.is_waiter_alive(id)? {
+            Waiter::Alive
+        } else {
+            Waiter::Dead
         };
-        let tomb = TombstoneRecord {
-            status,
-            task: idx.as_ref().map_or(SpoolTask::Answer, |i| i.task),
-            payload_sha256: idx
-                .as_ref()
-                .map(|i| i.payload_sha256.clone())
-                .unwrap_or_default(),
-            response_sha256,
-            created_at_ms: idx.as_ref().map_or(now_ms, |i| i.created_at_ms),
-            terminalized_at_ms: now_ms,
-        };
-        let actual = self.terminalize_locked(id, tomb)?;
-        drop(lock);
-        Ok(actual)
+        if obs.waiter != Waiter::Dead || obs.time != TimeBand::Expired {
+            return Err(abandon_refused());
+        }
+        self.verify_payload(&idx)?;
+        let response = self.response_evidence(&idx, &mut obs);
+        match arbiter::recovery_action(obs, true) {
+            RecoveryAction::AbandonExpired => self.retire(&idx, TombstoneStatus::Abandoned, None),
+            RecoveryAction::TerminalizeLate => {
+                sync_dir(&self.responses)?;
+                self.retire(&idx, TombstoneStatus::Late, response.as_ref())
+            }
+            RecoveryAction::Quarantine => Err(corrupt_evidence()),
+            _ => Err(abandon_refused()),
+        }
     }
 
     pub fn repair(&self) -> SpoolResult<SweepReport> {
         let lock = self.lock_meta()?;
-        self.sweep_locked(&lock, now_unix_ms())
+        let mut report = self.sweep_locked(&lock, now_unix_ms())?;
+        'scan: for (dir, suffix) in [("index", ".json"), ("waiters", ".lock")] {
+            let entries = fs::read_dir(self.path.join(dir)).map_err(readdir_error)?;
+            for entry in entries {
+                let name = entry.map_err(readdir_error)?.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|s| s.strip_suffix(suffix))
+                    .filter(|id| is_strict_uuid_v4(id))
+                else {
+                    continue;
+                };
+                let json = format!("{id}.json");
+                if self.entry_exists(&self.requests, &json)?
+                    || self.is_waiter_alive(id)?
+                    || self.entry_exists(&self.claims, id)?
+                    || self.entry_exists(&self.responses, &json)?
+                    || self.entry_exists(&self.tombstones, id)?
+                {
+                    continue;
+                }
+                unlink_entry(&self.index, &json)?;
+                unlink_entry(&self.waiters, &format!("{id}.lock"))?;
+                report.repaired_orphans += 1;
+                if report.repaired_orphans >= DEFAULT_TOMBSTONE_MAX_RETAINED {
+                    break 'scan;
+                }
+            }
+        }
+        if report.repaired_orphans > 0 {
+            sync_dir(&self.index)?;
+            sync_dir(&self.waiters)?;
+        }
+        Ok(report)
     }
 
     pub fn gc(
@@ -1915,36 +2030,43 @@ impl SpoolDir {
         let tmp_cutoff = std::time::SystemTime::now()
             .checked_sub(std::time::Duration::from_secs(tmp_min_age_seconds));
         for name in list_dir_names(&tmp_dir_path)? {
-            let meta = fs::symlink_metadata(tmp_dir_path.join(&name));
-            if let Ok(m) = meta
-                && let (Ok(modified), Some(cutoff)) = (m.modified(), tmp_cutoff)
-                && modified <= cutoff
-                && crate::os::files::unlink_in_dir(&self.tmp, OsStr::new(&name), false).is_ok()
+            if !is_staging_name(&name) {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(tmp_dir_path.join(&name)) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SpoolError::internal("spool_stat_failed", e.to_string())),
+            };
+            if meta.is_file()
+                && let Some(cutoff) = tmp_cutoff
+                && meta
+                    .modified()
+                    .map_err(|e| SpoolError::internal("spool_stat_failed", e.to_string()))?
+                    <= cutoff
+                && unlink_entry(&self.tmp, &name)? == CleanupOutcome::Unlinked
             {
                 report.pruned_tmp += 1;
             }
         }
         if report.pruned_tmp > 0 {
-            let _ = self.tmp.sync_all();
+            sync_dir(&self.tmp)?;
         }
 
         let mut entries: Vec<(u64, String)> = Vec::new();
         for name in list_dir_names(&self.path.join("tombstones"))? {
-            if !is_strict_uuid_v4(&name) {
-                continue;
+            if is_strict_uuid_v4(&name)
+                && let Some(tomb) = self.read_tombstone(&name)?
+            {
+                entries.push((tomb.terminalized_at_ms, name));
             }
-            let ts = self
-                .read_optional_in_dir(&self.tombstones, &name, 64 * 1024)?
-                .and_then(|b| decode_unique_json::<TombstoneRecord>(&b).ok())
-                .map_or(0, |t| t.terminalized_at_ms);
-            entries.push((ts, name));
         }
         entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         let retention_ms = retention_days.saturating_mul(86_400_000);
         let mut to_prune = Vec::new();
-        for (rank, (ts, id)) in entries.iter().enumerate() {
-            let age_ms = now_ms.saturating_sub(*ts);
+        for (rank, (ts, id)) in entries.into_iter().enumerate() {
+            let age_ms = now_ms.saturating_sub(ts);
             let within_age = age_ms < retention_ms;
             let within_rank = rank < max_retained;
             if within_age || within_rank {
@@ -1952,47 +2074,48 @@ impl SpoolDir {
                 continue;
             }
             if self.entry_exists(&self.requests, &format!("{id}.json"))?
-                || self.is_waiter_alive(id)?
+                || self.is_waiter_alive(&id)?
             {
                 report.retained_tombstones += 1;
                 continue;
             }
-            to_prune.push(id.clone());
+            to_prune.push(id);
         }
 
         if !to_prune.is_empty() {
+            let mut outcome = CleanupOutcome::AlreadyAbsent;
             for id in &to_prune {
-                let _ = crate::os::files::unlink_in_dir(
-                    &self.responses,
-                    OsStr::new(&format!("{id}.json")),
-                    false,
-                );
-                let _ = crate::os::files::unlink_in_dir(&self.claims, OsStr::new(id), false);
-                let _ = crate::os::files::unlink_in_dir(
-                    &self.waiters,
-                    OsStr::new(&format!("{id}.lock")),
-                    false,
-                );
+                let json = format!("{id}.json");
+                for removed in [
+                    unlink_entry(&self.index, &json)?,
+                    unlink_entry(&self.responses, &json)?,
+                    unlink_entry(&self.claims, id)?,
+                    unlink_entry(&self.waiters, &format!("{id}.lock"))?,
+                ] {
+                    if removed == CleanupOutcome::Unlinked {
+                        outcome = removed;
+                    }
+                }
             }
-            self.responses.sync_all().map_err(|e| {
-                SpoolError::internal("spool_sync_failed", format!("fsync responses: {e}"))
-            })?;
-            self.claims.sync_all().map_err(|e| {
-                SpoolError::internal("spool_sync_failed", format!("fsync claims: {e}"))
-            })?;
-            self.waiters.sync_all().map_err(|e| {
-                SpoolError::internal("spool_sync_failed", format!("fsync waiters: {e}"))
-            })?;
-
+            let mut phase = advance_cleanup(CleanupPhase::LiveEntriesRemoved, outcome)?;
+            for dir in [
+                &self.requests,
+                &self.index,
+                &self.responses,
+                &self.claims,
+                &self.waiters,
+            ] {
+                sync_dir(dir)?;
+            }
+            phase = advance_cleanup(phase, CleanupOutcome::Synced)?;
             for id in &to_prune {
-                if crate::os::files::unlink_in_dir(&self.tombstones, OsStr::new(id), false).is_ok()
-                {
+                let outcome = unlink_entry(&self.tombstones, id)?;
+                advance_cleanup(phase, outcome)?;
+                if outcome == CleanupOutcome::Unlinked {
                     report.pruned_ids += 1;
                 }
             }
-            self.tombstones.sync_all().map_err(|e| {
-                SpoolError::internal("spool_sync_failed", format!("fsync tombstones: {e}"))
-            })?;
+            sync_dir(&self.tombstones)?;
         }
         drop(lock);
         Ok(report)
@@ -2008,13 +2131,14 @@ impl SpoolDir {
         let min_claim_ms = self.meta.min_claim_seconds.saturating_mul(1000);
 
         for id in &ids {
-            let idx = self.read_index_entry(id).ok();
-            match self.read_arbiter(id)? {
+            let Ok(i) = self.read_index_entry(id) else {
+                corrupt_entries += 1;
+                continue;
+            };
+            match self.inspect_arbiter(&i)? {
                 ArbiterState::Claim(_) => {
                     active_claims += 1;
-                    if idx.as_ref().is_some_and(|i| now_ms >= i.expires_unix_ms)
-                        && !self.is_waiter_alive(id)?
-                    {
+                    if now_ms >= i.expires_unix_ms && !self.is_waiter_alive(id)? {
                         stuck_claims += 1;
                     }
                 }
@@ -2023,8 +2147,7 @@ impl SpoolDir {
                     corrupt_entries += 1;
                 }
                 ArbiterState::Missing => {
-                    if let Some(i) = idx.as_ref()
-                        && now_ms < i.claim_deadline_unix_ms
+                    if now_ms < i.claim_deadline_unix_ms
                         && i.expires_unix_ms.saturating_sub(now_ms) >= min_claim_ms
                         && self.is_waiter_alive(id)?
                     {
@@ -2041,11 +2164,14 @@ impl SpoolDir {
             }
         }
 
-        let last_webhook_status = self
-            .read_optional_in_dir(&self.root, ".last-webhook.json", 16 * 1024)
-            .ok()
-            .flatten()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let last_webhook_status =
+            match self.read_optional_in_dir(&self.root, ".last-webhook.json", 16 * 1024) {
+                Ok(None) => None,
+                Ok(Some(bytes)) => Some(webhook_status(
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                )),
+                Err(_) => Some(webhook_status(Value::Null)),
+            };
 
         Ok(HealthReport {
             spool_id: self.meta.spool_id.clone(),
@@ -2071,8 +2197,9 @@ impl SpoolDir {
         let ids = self.list_live_request_ids()?;
         let mut corrupt_entries = 0usize;
         for id in &ids {
-            if matches!(self.read_arbiter(id)?, ArbiterState::Corrupt) {
-                corrupt_entries += 1;
+            match self.read_index_entry(id) {
+                Ok(idx) if !matches!(self.inspect_arbiter(&idx)?, ArbiterState::Corrupt) => {}
+                _ => corrupt_entries += 1,
             }
         }
         let mut held_slots = 0usize;
@@ -2097,98 +2224,98 @@ impl SpoolDir {
         })
     }
 
-    fn void_dead_waiter_locked(&self, id: &str, idx: &IndexEntry, now_ms: u64) -> SpoolResult<()> {
-        let void_rec = ArbiterRecord::Void {
-            reason: VoidReason::CallerGone,
-            voided_at_ms: now_ms,
+    fn void_dead_waiter_locked(&self, idx: &IndexEntry, now_ms: u64) -> SpoolResult<()> {
+        let reason = if now_ms >= idx.expires_unix_ms {
+            VoidReason::ExpiredUnclaimed
+        } else {
+            VoidReason::CallerGone
         };
-        let bytes = serde_json::to_vec(&void_rec)
-            .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
+        self.publish_void(&idx.request_id, reason, now_ms)?;
+        self.retire(idx, TombstoneStatus::Void, None)?;
+        Ok(())
+    }
+
+    fn publish_void(&self, id: &str, reason: VoidReason, now_ms: u64) -> SpoolResult<()> {
+        let bytes = serde_json::to_vec(&ArbiterRecord::Void {
+            reason,
+            voided_at_ms: now_ms,
+        })
+        .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
         let staged = stage_tmp_file(&self.tmp, "void", &bytes)?;
         match publish_staged_noreplace(&self.tmp, &staged, &self.claims, id) {
-            Ok(()) => {
-                let _ = self.terminalize_locked(
-                    id,
-                    TombstoneRecord {
-                        status: TombstoneStatus::Void,
-                        task: idx.task,
-                        payload_sha256: idx.payload_sha256.clone(),
-                        response_sha256: None,
-                        created_at_ms: idx.created_at_ms,
-                        terminalized_at_ms: now_ms,
-                    },
-                )?;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(PublishError::AlreadyExists) => Err(SpoolError::new(
                 SpoolExit::Lost,
                 "spool_claim_exists",
-                "arbiter already exists while voiding dead waiter",
+                "another arbiter already won",
             )),
-            Err(PublishError::NotCreated(e) | PublishError::DirSyncFailed(e)) => Err(
-                SpoolError::internal("spool_void_failed", format!("void caller_gone: {e}")),
-            ),
+            Err(e) => Err(publish_error("spool_void_failed", e)),
         }
     }
 
-    fn terminalize_locked(
+    fn read_tombstone(&self, id: &str) -> SpoolResult<Option<TombstoneRecord>> {
+        let Some(bytes) = self.read_optional_in_dir(&self.tombstones, id, 64 * 1024)? else {
+            return Ok(None);
+        };
+        let tomb: TombstoneRecord = decode_unique_json(&bytes)
+            .map_err(|e| SpoolError::internal("spool_tombstone_corrupt", e))?;
+        if !crate::fs_util::is_lower_hex(&tomb.payload_sha256, 64)
+            || match tomb.status {
+                TombstoneStatus::Done | TombstoneStatus::Late => !tomb
+                    .response_sha256
+                    .as_deref()
+                    .is_some_and(|s| crate::fs_util::is_lower_hex(s, 64)),
+                TombstoneStatus::Void | TombstoneStatus::Abandoned => {
+                    tomb.response_sha256.is_some()
+                }
+            }
+        {
+            return Err(corrupt_evidence());
+        }
+        Ok(Some(tomb))
+    }
+
+    fn retire(
         &self,
-        id: &str,
-        tombstone: TombstoneRecord,
+        idx: &IndexEntry,
+        status: TombstoneStatus,
+        response: Option<&ResponseRecord>,
     ) -> SpoolResult<TombstoneRecord> {
-        let bytes = serde_json::to_vec(&tombstone)
+        let id = &idx.request_id;
+        let mut tomb = TombstoneRecord {
+            status,
+            task: idx.task,
+            payload_sha256: idx.payload_sha256.clone(),
+            response_sha256: response.map(|r| r.response_sha256.clone()),
+            created_at_ms: idx.created_at_ms,
+            terminalized_at_ms: now_unix_ms(),
+        };
+        let bytes = serde_json::to_vec(&tomb)
             .map_err(|e| SpoolError::internal("spool_serialize_failed", e.to_string()))?;
         let staged = stage_tmp_file(&self.tmp, "tomb", &bytes)?;
-        let final_record = match publish_staged_noreplace(&self.tmp, &staged, &self.tombstones, id)
-        {
-            Ok(()) => tombstone,
+        match publish_staged_noreplace(&self.tmp, &staged, &self.tombstones, id) {
+            Ok(()) => {}
             Err(PublishError::AlreadyExists) => {
-                self.tombstones.sync_all().map_err(|e| {
-                    SpoolError::internal("spool_sync_failed", format!("fsync tombstones: {e}"))
-                })?;
-                self.read_optional_in_dir(&self.tombstones, id, 64 * 1024)?
-                    .and_then(|b| decode_unique_json::<TombstoneRecord>(&b).ok())
-                    .unwrap_or(tombstone)
+                sync_dir(&self.tombstones)?;
+                let existing = self.read_tombstone(id)?.ok_or_else(corrupt_evidence)?;
+                tomb.terminalized_at_ms = existing.terminalized_at_ms;
+                if existing != tomb {
+                    return Err(corrupt_evidence());
+                }
             }
-            Err(PublishError::NotCreated(e) | PublishError::DirSyncFailed(e)) => {
-                return Err(SpoolError::internal(
-                    "spool_tombstone_failed",
-                    format!("publish tombstone: {e}"),
-                ));
-            }
-        };
+            Err(e) => return Err(publish_error("spool_tombstone_failed", e)),
+        }
         self.unlink_live_request_locked(id)?;
-        Ok(final_record)
+        Ok(tomb)
     }
 
     fn unlink_live_request_locked(&self, id: &str) -> SpoolResult<()> {
-        let json_name = format!("{id}.json");
-        match crate::os::files::unlink_in_dir(&self.requests, OsStr::new(&json_name), false) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(SpoolError::internal(
-                    "spool_unlink_failed",
-                    format!("unlink request: {e}"),
-                ));
-            }
-        }
-        match crate::os::files::unlink_in_dir(&self.index, OsStr::new(&json_name), false) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(SpoolError::internal(
-                    "spool_unlink_failed",
-                    format!("unlink index: {e}"),
-                ));
-            }
-        }
-        self.requests.sync_all().map_err(|e| {
-            SpoolError::internal("spool_sync_failed", format!("fsync requests: {e}"))
-        })?;
-        self.index
-            .sync_all()
-            .map_err(|e| SpoolError::internal("spool_sync_failed", format!("fsync index: {e}")))?;
+        let name = format!("{id}.json");
+        let outcome = unlink_entry(&self.requests, &name)?;
+        sync_dir(&self.requests)?;
+        unlink_entry(&self.index, &name)?;
+        sync_dir(&self.index)?;
+        advance_cleanup(CleanupPhase::TombstoneDurable, outcome)?;
         Ok(())
     }
 
@@ -2229,9 +2356,35 @@ impl SpoolDir {
             read_bounded_in_dir(&self.index, &format!("{id}.json"), 64 * 1024).map_err(|e| {
                 SpoolError::internal("spool_index_read_failed", format!("read index: {e}"))
             })?;
-        decode_unique_json(&bytes).map_err(|e| {
+        let idx: IndexEntry = decode_unique_json(&bytes).map_err(|e| {
             SpoolError::internal("spool_index_corrupt", format!("corrupt index entry: {e}"))
-        })
+        })?;
+        if idx.request_id != id
+            || !crate::fs_util::is_lower_hex(&idx.payload_sha256, 64)
+            || idx.expires_unix_ms == 0
+            || idx.payload_bytes as usize > MAX_REQUEST_BYTES
+        {
+            return Err(SpoolError::internal(
+                "spool_index_corrupt",
+                "invalid request index binding",
+            ));
+        }
+        Ok(idx)
+    }
+
+    fn inspect_arbiter(&self, idx: &IndexEntry) -> SpoolResult<ArbiterState> {
+        let state = self.read_arbiter(&idx.request_id)?;
+        let mut obs = self.observe(idx, &state, now_unix_ms());
+        drop(self.response_evidence(idx, &mut obs));
+        if obs.binding != ClaimBinding::Matching
+            || matches!(
+                obs.response,
+                ResponseObs::Malformed | ResponseObs::Unbound | ResponseObs::Unreadable
+            )
+        {
+            return Ok(ArbiterState::Corrupt);
+        }
+        Ok(state)
     }
 
     fn read_arbiter(&self, id: &str) -> SpoolResult<ArbiterState> {
@@ -2243,19 +2396,23 @@ impl SpoolDir {
                 claim_hash,
                 payload_sha256,
                 ..
-            }) => Ok(ArbiterState::Claim(ClaimInfo {
-                claim_hash,
-                payload_sha256,
-            })),
+            }) if crate::fs_util::is_lower_hex(&claim_hash, 64)
+                && crate::fs_util::is_lower_hex(&payload_sha256, 64) =>
+            {
+                Ok(ArbiterState::Claim(ClaimInfo {
+                    claim_hash,
+                    payload_sha256,
+                }))
+            }
             Ok(ArbiterRecord::Void { .. }) => Ok(ArbiterState::Void),
-            Err(_) => Ok(ArbiterState::Corrupt),
+            _ => Ok(ArbiterState::Corrupt),
         }
     }
 
     fn entry_exists(&self, dir: &File, name: &str) -> SpoolResult<bool> {
         match crate::os::files::fstatat_identity_nofollow(dir, OsStr::new(name)) {
             Ok((dev, _)) => {
-                if dev != self.dev {
+                if dev != self.identity.root.0 {
                     return Err(SpoolError::invalid(
                         "spool_cross_device",
                         "spool entry resides on unexpected device",
@@ -2284,6 +2441,199 @@ impl SpoolDir {
                 "spool_read_failed",
                 format!("read '{name}': {e}"),
             )),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn check_receipt(
+    idx: &IndexEntry,
+    tomb: &TombstoneRecord,
+    obs: Observation,
+    record: Option<&ResponseRecord>,
+) -> SpoolResult<()> {
+    let bound = match tomb.status {
+        TombstoneStatus::Done | TombstoneStatus::Late => {
+            (obs.response == ResponseObs::BoundOnTime
+                || (obs.response == ResponseObs::BoundLate && tomb.status == TombstoneStatus::Late))
+                && record.map(|r| r.response_sha256.as_str()) == tomb.response_sha256.as_deref()
+        }
+        TombstoneStatus::Void => {
+            obs.arbiter == Arbiter::Void && obs.response == ResponseObs::Missing
+        }
+        TombstoneStatus::Abandoned => matches!(obs.arbiter, Arbiter::Corrupt | Arbiter::Claim),
+    };
+    if !bound
+        || tomb.task != idx.task
+        || tomb.payload_sha256 != idx.payload_sha256
+        || tomb.created_at_ms != idx.created_at_ms
+    {
+        return Err(corrupt_evidence());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn claim_order(idx: &IndexEntry) -> (u8, u64, &str) {
+    (
+        idx.task.priority_rank(),
+        idx.claim_deadline_unix_ms,
+        &idx.request_id,
+    )
+}
+
+#[cfg(unix)]
+fn replay_relation(existing: Option<&str>, proposed: &str) -> ReplayRelation {
+    match existing {
+        Some(value) if value == proposed => ReplayRelation::Identical,
+        Some(_) => ReplayRelation::Different,
+        None => ReplayRelation::Unknown,
+    }
+}
+
+fn guard_mismatch() -> SpoolError {
+    SpoolError::invalid(
+        "spool_guard_mismatch",
+        "spool guard does not match this root and request",
+    )
+}
+
+fn corrupt_evidence() -> SpoolError {
+    SpoolError::internal(
+        "spool_evidence_corrupt",
+        "spool evidence is unreadable, malformed or unbound",
+    )
+}
+
+fn response_late() -> SpoolError {
+    SpoolError::new(
+        SpoolExit::TooLate,
+        "spool_response_late",
+        "response arrived too late",
+    )
+}
+
+fn abandon_refused() -> SpoolError {
+    SpoolError::new(
+        SpoolExit::Conflict,
+        "spool_abandon_refused",
+        "abandon requires an expired claim with no live waiter",
+    )
+}
+
+fn webhook_status(mut status: Value) -> Value {
+    let corrupt = || serde_json::json!({"error": "corrupt"});
+    let Some(fields) = status.as_object_mut() else {
+        return corrupt();
+    };
+    if !fields
+        .get("request_id")
+        .and_then(Value::as_str)
+        .is_some_and(is_strict_uuid_v4)
+        || !fields.get("attempt").is_some_and(Value::is_u64)
+        || !fields.get("at_ms").is_some_and(Value::is_u64)
+        || !fields.get("ok").is_some_and(Value::is_boolean)
+    {
+        return corrupt();
+    }
+    fields.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "request_id" | "attempt" | "at_ms" | "ok" | "http_status" | "error"
+        )
+    });
+    if let Some(error) = fields.get_mut("error") {
+        if !matches!(
+            error.as_str(),
+            Some("timeout" | "connect_failed" | "request_failed" | "http_non_2xx")
+        ) {
+            *error = Value::from("request_failed");
+        }
+    } else if !fields.contains_key("http_status") {
+        return corrupt();
+    }
+    if fields
+        .get("http_status")
+        .is_some_and(|code| !code.as_u64().is_some_and(|n| (100..=599).contains(&n)))
+    {
+        return corrupt();
+    }
+    status
+}
+
+fn is_staging_name(name: &str) -> bool {
+    let Some(stem) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(4, '-');
+    let (Some(random), Some(seq), Some(pid), Some(role)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(
+        role,
+        "req" | "idx" | "resp" | "claim" | "tomb" | "void" | "wh" | "spool-meta"
+    ) && crate::fs_util::is_lower_hex(random, 16)
+        && !pid.starts_with(['0', '+'])
+        && pid.parse::<u32>().is_ok()
+        && !seq.starts_with(['0', '+'])
+        && seq.parse::<u64>().is_ok()
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &File) -> SpoolResult<()> {
+    dir.sync_all()
+        .map_err(|e| SpoolError::internal("spool_sync_failed", format!("fsync directory: {e}")))
+}
+
+#[cfg(unix)]
+fn unlink_entry(dir: &File, name: &str) -> SpoolResult<CleanupOutcome> {
+    match crate::os::files::unlink_in_dir(dir, OsStr::new(name), false) {
+        Ok(()) => Ok(CleanupOutcome::Unlinked),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(CleanupOutcome::AlreadyAbsent),
+        Err(e) => Err(SpoolError::internal(
+            "spool_unlink_failed",
+            format!("unlink {name}: {e}"),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn advance_cleanup(phase: CleanupPhase, outcome: CleanupOutcome) -> SpoolResult<CleanupPhase> {
+    match arbiter::cleanup_step(phase, outcome) {
+        CleanupAction::Advance(next)
+            if arbiter::progress_rank(next) < arbiter::progress_rank(phase) =>
+        {
+            Ok(next)
+        }
+        _ => Err(SpoolError::internal(
+            "spool_cleanup_failed",
+            "cleanup did not advance",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn publish_outcome(result: &Result<(), PublishError>) -> IoOutcome {
+    match result {
+        Ok(()) => IoOutcome::Durable,
+        Err(PublishError::AlreadyExists) => IoOutcome::AlreadyExists,
+        Err(PublishError::NotCreated(_)) => IoOutcome::NotCreated,
+        Err(PublishError::DirSyncFailed(_)) => IoOutcome::VisibleUncertain,
+        Err(PublishError::Indeterminate(_)) => IoOutcome::FailedUnknown,
+    }
+}
+
+fn publish_error(reason: &'static str, err: PublishError) -> SpoolError {
+    match err {
+        PublishError::AlreadyExists => {
+            SpoolError::new(SpoolExit::Conflict, reason, "target already exists")
+        }
+        PublishError::NotCreated(e)
+        | PublishError::DirSyncFailed(e)
+        | PublishError::Indeterminate(e) => {
+            SpoolError::internal(reason, format!("spool publication failed: {e}"))
         }
     }
 }
@@ -2336,6 +2686,9 @@ fn create_missing_parents_private(dir: &Path) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
+        if let Some(parent) = p.parent() {
+            crate::fs_util::sync_directory(parent)?;
+        }
     }
     Ok(())
 }
@@ -2355,7 +2708,7 @@ fn stage_tmp_file(tmp_dir: &File, role: &str, bytes: &[u8]) -> SpoolResult<Strin
         .map_err(|e| SpoolError::internal("spool_stage_failed", format!("create tmp file: {e}")))?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
-        cleanup_tmp(tmp_dir, &name);
+        cleanup_tmp(tmp_dir, &name)?;
         return Err(SpoolError::internal(
             "spool_stage_failed",
             format!("write/fsync tmp file: {e}"),
@@ -2378,13 +2731,27 @@ fn publish_staged_noreplace(
         OsStr::new(target_name),
     ) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            cleanup_tmp(tmp_dir, tmp_name);
-            return Err(PublishError::AlreadyExists);
-        }
         Err(e) => {
-            cleanup_tmp(tmp_dir, tmp_name);
-            return Err(PublishError::NotCreated(e));
+            if crate::os::files::rename_target_linked(&e) {
+                target_dir.sync_all().map_err(PublishError::DirSyncFailed)?;
+                return Err(PublishError::DirSyncFailed(e));
+            }
+            let outcome = if e.kind() == io::ErrorKind::AlreadyExists {
+                PublishError::AlreadyExists
+            } else {
+                match crate::os::files::fstatat_identity_nofollow(
+                    target_dir,
+                    OsStr::new(target_name),
+                ) {
+                    Err(stat) if stat.kind() == io::ErrorKind::NotFound => {
+                        PublishError::NotCreated(e)
+                    }
+                    _ => PublishError::Indeterminate(e),
+                }
+            };
+            cleanup_tmp(tmp_dir, tmp_name)
+                .map_err(|e| PublishError::Indeterminate(io::Error::other(e)))?;
+            return Err(outcome);
         }
     }
     if let Err(e) = target_dir.sync_all() {
@@ -2394,21 +2761,22 @@ fn publish_staged_noreplace(
 }
 
 #[cfg(unix)]
-fn cleanup_tmp(tmp_dir: &File, tmp_name: &str) {
-    let _ = crate::os::files::unlink_in_dir(tmp_dir, OsStr::new(tmp_name), false);
+fn cleanup_tmp(tmp_dir: &File, tmp_name: &str) -> SpoolResult<()> {
+    unlink_entry(tmp_dir, tmp_name)?;
+    Ok(())
 }
 
 #[cfg(unix)]
 fn read_bounded_in_dir(dir: &File, name: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
     let file = crate::os::files::openat_nofollow_rdonly(dir, OsStr::new(name), true)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "spool entry is not a regular file",
+            "spool entry is nonregular or oversized",
         ));
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -2420,13 +2788,14 @@ fn read_bounded_in_dir(dir: &File, name: &str, max_bytes: usize) -> io::Result<V
     Ok(buf)
 }
 
+fn readdir_error(e: io::Error) -> SpoolError {
+    SpoolError::internal("spool_readdir_failed", e.to_string())
+}
+
 fn list_dir_names(dir: &Path) -> SpoolResult<Vec<String>> {
     let mut out = Vec::new();
-    let rd = fs::read_dir(dir)
-        .map_err(|e| SpoolError::internal("spool_readdir_failed", format!("read_dir: {e}")))?;
-    for entry in rd {
-        let entry = entry
-            .map_err(|e| SpoolError::internal("spool_readdir_failed", format!("dir entry: {e}")))?;
+    for entry in fs::read_dir(dir).map_err(readdir_error)? {
+        let entry = entry.map_err(readdir_error)?;
         if let Some(s) = entry.file_name().to_str() {
             out.push(s.to_owned());
         }
@@ -2434,17 +2803,56 @@ fn list_dir_names(dir: &Path) -> SpoolResult<Vec<String>> {
     Ok(out)
 }
 
+struct ExistingProof {
+    hash: String,
+    identity: (u64, u64),
+}
+
 #[cfg(unix)]
-fn write_private_claim_file(
-    path: &Path,
+struct WrittenProof<'a> {
+    parent: File,
+    name: &'a OsStr,
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+impl WrittenProof<'_> {
+    fn remove_if_owned(self) -> SpoolResult<()> {
+        match crate::os::files::fstatat_identity_nofollow(&self.parent, self.name) {
+            Ok(actual) if actual == self.identity => {
+                crate::os::files::unlink_in_dir(&self.parent, self.name, false)
+                    .map_err(claim_io)?;
+                sync_dir(&self.parent)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(claim_io(e)),
+            _ => Err(claim_file_conflict()),
+        }
+    }
+}
+
+fn claim_file_conflict() -> SpoolError {
+    SpoolError::new(
+        SpoolExit::Conflict,
+        "spool_claim_file_exists",
+        "claim file is not a verified terminal proof for this spool; pass a fresh --claim-file",
+    )
+}
+
+fn claim_io(e: io::Error) -> SpoolError {
+    SpoolError::internal("spool_claim_file_failed", format!("claim file: {e}"))
+}
+
+#[cfg(unix)]
+fn write_private_claim_file<'a>(
+    path: &'a Path,
     secret: &[u8],
     replace_stale_identity: Option<(u64, u64)>,
-) -> SpoolResult<()> {
-    let abs = expand_spool_dir(path)?;
-    let parent = abs.parent().ok_or_else(|| {
+) -> SpoolResult<WrittenProof<'a>> {
+    let parent = path.parent().ok_or_else(|| {
         SpoolError::invalid("spool_claim_file_invalid", "claim file needs a parent dir")
     })?;
-    let name = abs.file_name().ok_or_else(|| {
+    let name = path.file_name().ok_or_else(|| {
         SpoolError::invalid("spool_claim_file_invalid", "claim file needs a filename")
     })?;
     if !parent.as_os_str().is_empty() {
@@ -2479,12 +2887,13 @@ fn write_private_claim_file(
         .and_then(|()| f.sync_all())
     {
         drop(f);
-        let _ = crate::os::files::unlink_in_dir(&parent_fd, OsStr::new(&tmp_name), false);
+        cleanup_tmp(&parent_fd, &tmp_name)?;
         return Err(SpoolError::internal(
             "spool_claim_file_failed",
             format!("write claim file: {e}"),
         ));
     }
+    let identity = crate::os::files::fstat_identity(f.as_fd()).map_err(claim_io)?;
     drop(f);
     let publish_res = if let Some(expected_id) = replace_stale_identity {
         match crate::os::files::fstatat_identity_nofollow(&parent_fd, name) {
@@ -2492,7 +2901,7 @@ fn write_private_claim_file(
                 crate::os::files::rename_in_dir(&parent_fd, OsStr::new(&tmp_name), name)
             }
             _ => {
-                let _ = crate::os::files::unlink_in_dir(&parent_fd, OsStr::new(&tmp_name), false);
+                cleanup_tmp(&parent_fd, &tmp_name)?;
                 return Err(SpoolError::new(
                     SpoolExit::Conflict,
                     "spool_claim_file_exists",
@@ -2504,7 +2913,7 @@ fn write_private_claim_file(
         crate::os::files::rename_noreplace_in_dir(&parent_fd, OsStr::new(&tmp_name), name)
     };
     if let Err(e) = publish_res {
-        let _ = crate::os::files::unlink_in_dir(&parent_fd, OsStr::new(&tmp_name), false);
+        cleanup_tmp(&parent_fd, &tmp_name)?;
         if e.kind() == io::ErrorKind::AlreadyExists {
             return Err(SpoolError::new(
                 SpoolExit::Conflict,
@@ -2517,10 +2926,16 @@ fn write_private_claim_file(
             format!("publish claim file: {e}"),
         ));
     }
-    parent_fd.sync_all().map_err(|e| {
-        SpoolError::internal("spool_claim_file_failed", format!("fsync claim dir: {e}"))
-    })?;
-    Ok(())
+    let proof = WrittenProof {
+        parent: parent_fd,
+        name,
+        identity,
+    };
+    if let Err(e) = proof.parent.sync_all() {
+        proof.remove_if_owned()?;
+        return Err(claim_io(e));
+    }
+    Ok(proof)
 }
 
 #[cfg(unix)]

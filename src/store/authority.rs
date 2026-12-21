@@ -1175,7 +1175,7 @@ impl AccountLock {
             }
             if require_existing_matching_routing && !existing.routing_matches_config(config)? {
                 bail!(
-                    "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+                    "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging or authorizing"
                 );
             }
         }
@@ -1373,14 +1373,14 @@ impl AccountLock {
         if require_existing_matching_routing {
             anyhow::ensure!(
                 store.routing_matches_config(config)?,
-                "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging"
+                "configured API routing does not match recorded journal routing; apply or revert routing separately before acknowledging or authorizing"
             );
             if let Some((_, ref expected_binding)) = store.binding {
                 let (db_id, db_seq) = store.database_identity()?;
                 anyhow::ensure!(
                     db_id == expected_binding.database_id
                         && db_seq == expected_binding.dispatch_sequence,
-                    "journal dispatch witness changed; recover or rerun to reselect before acknowledging"
+                    "journal dispatch witness changed; recover or rerun to reselect before acknowledging or authorizing"
                 );
             }
         } else if !nonmutating_existing {

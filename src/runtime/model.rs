@@ -258,8 +258,9 @@ impl ModelSlot {
                 drop(account);
                 let (sender, result) = oneshot::channel();
                 let wake = Arc::clone(&host.wake);
+                let preflight = flight.collect_for_host(&host.config_path, &host.config);
                 let task = tokio::spawn(async move {
-                    let _ = sender.send(flight.collect().await);
+                    let _ = sender.send(preflight.await);
                     wake.notify_one();
                 });
                 work.stage = Stage::Preflight { task, result };
@@ -371,8 +372,11 @@ impl ModelSlot {
             return Ok(());
         };
         host.reload()?;
+        let Some(permit_admit_before) = host.permit_admit_before()? else {
+            return Ok(());
+        };
         if !host.active(kind)?
-            || !host.permit_current()?
+            || std::time::Instant::now() >= permit_admit_before
             || !host.scoped_observation_current(kind, &observation)?
             || host.config.lane_revision(kind)? != work.producer.lane_config_revision
             || work.op.generation != host.store.control()?.generation
@@ -405,13 +409,21 @@ impl ModelSlot {
             }
             return Ok(());
         }
-        self.start_admitted(host, observation, deadline, account, lane)
+        self.start_admitted(
+            host,
+            observation,
+            deadline,
+            permit_admit_before,
+            account,
+            lane,
+        )
     }
     fn start_admitted(
         &mut self,
         host: &mut HostContext,
         observation: Observation,
         deadline: crate::solver::ExecutionDeadline,
+        permit_admit_before: std::time::Instant,
         account: AccountAdmissionGuard,
         lane: crate::store::LaneAdmissionGuard,
     ) -> Result<()> {
@@ -438,17 +450,12 @@ impl ModelSlot {
             .pending
             .take()
             .expect("pending model launch")
-            .start(deadline);
+            .start_before(deadline, permit_admit_before.min(observation.admit_before));
         match started {
             InferenceStart::Started(flight) => {
                 work.inference_spawned_at = Some(flight.inference_spawned_at());
-                drop(lane);
-                drop(account);
                 let (sender, result) = oneshot::channel();
-                let wake = Arc::clone(&host.wake);
-                let task = tokio::spawn(async move {
-                    flight.receive_into(sender, &wake).await;
-                });
+                let task = flight.spawn_receiver(sender, Arc::clone(&host.wake), (lane, account));
                 work.stage = Stage::Running { task, result };
                 self.work = Some(work);
             }

@@ -285,7 +285,8 @@ impl HostContext {
         else {
             return Ok(());
         };
-        let selected_lane = candidates[selected].operation.kind;
+        let candidate = &candidates[selected];
+        let selected_lane = candidate.operation.kind;
         self.clear_wait_transition(selected_lane);
         let ready = lanes
             .ready(selected_lane)
@@ -303,8 +304,8 @@ impl HostContext {
         let deadline = EffectDeadline::seconds(self.config.timeouts(selected_lane).http_seconds)?;
         let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
         let cutoff = crate::protocol::EffectDispatchCutoff {
-            observation_admit_before: Some(ready.observation.admit_before),
-            identity_permit_admit_before: permit_admit_before,
+            observation_admit_before: Some(candidate.observation_admit_before),
+            identity_permit_admit_before: Some(candidate.identity_permit_admit_before),
             stop: Some(self.stop.clone()),
         };
         let activity_kind = crate::protocol::ActivityKind::for_effect(selected_lane);

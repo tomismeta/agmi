@@ -154,28 +154,16 @@ impl Ui {
     }
 
     pub(crate) fn format_clock(&self, ts: i64) -> String {
-        let Ok(stamp) = Timestamp::from_second(ts) else {
-            return format!("{ts}");
-        };
-        let tz = if self.tz_utc {
-            TimeZone::UTC
-        } else {
-            TimeZone::try_system().unwrap_or(TimeZone::UTC)
-        };
-        let zoned = stamp.to_zoned(tz);
-        let offset_info = zoned.time_zone().to_offset_info(stamp);
-        let abbr = offset_info.abbreviation();
-        let time_str = zoned.strftime("%H:%M:%S");
-        if abbr.is_empty() {
-            format!("{time_str} {}", zoned.offset())
-        } else {
-            format!("{time_str} {abbr}")
-        }
+        self.format_zoned(ts, "%H:%M:%S")
     }
 
     pub(crate) fn format_datetime(&self, ts: i64) -> String {
+        self.format_zoned(ts, "%Y-%m-%d %H:%M:%S")
+    }
+
+    fn format_zoned(&self, ts: i64, pattern: &str) -> String {
         let Ok(stamp) = Timestamp::from_second(ts) else {
-            return format!("{ts}");
+            return "time unavailable".to_owned();
         };
         let tz = if self.tz_utc {
             TimeZone::UTC
@@ -185,7 +173,7 @@ impl Ui {
         let zoned = stamp.to_zoned(tz);
         let offset_info = zoned.time_zone().to_offset_info(stamp);
         let abbr = offset_info.abbreviation();
-        let dt_str = zoned.strftime("%Y-%m-%d %H:%M:%S");
+        let dt_str = zoned.strftime(pattern);
         if abbr.is_empty() {
             format!("{dt_str} {}", zoned.offset())
         } else {
@@ -194,7 +182,11 @@ impl Ui {
     }
 
     pub(crate) fn format_ts(&self, ts: i64) -> String {
-        format!("{} · {}", self.format_relative(ts), self.format_clock(ts))
+        format!(
+            "{} · {}",
+            self.format_relative(ts),
+            self.format_datetime(ts)
+        )
     }
 }
 

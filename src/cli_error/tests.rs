@@ -5,7 +5,7 @@ fn prerequisite_actions_progress_without_repeating_the_failed_status_check() {
         ("config_location_unavailable", ["init", "--help"]),
         ("config_invalid", ["config", "check"]),
     ] {
-        let mut report = crate::health_prerequisite(code);
+        let mut report = crate::diagnostic_prerequisite(code, None);
         diagnostics(&mut report, Some(Path::new("/selected/config.toml")));
         let actions = report["next_actions"].as_array().unwrap();
         assert!(actions.iter().any(|step| step["argv"]
@@ -117,6 +117,36 @@ fn paused_lane_actions_use_its_control_token_not_global_resume() {
 
 use super::human::{render_actions, render_wait, sanitized_step};
 use super::*;
+
+#[test]
+fn service_status_execution_error_points_to_the_prerequisite_not_itself() {
+    let error = Error::new(agmi::lifecycle::InstallerError {
+        evidence: json!({"failure_code":"missing_prerequisite","stage":"preflight"}),
+    });
+    let service = |action: &str| crate::Command::Service {
+        action: action.to_owned(),
+        dry_run: false,
+    };
+    let report = execution_for(&error, None, &service("status"));
+    let mut rendered = String::new();
+    render_actions(
+        &mut rendered,
+        &report["next_actions"],
+        &ui::Ui::fixed(1_700_000_000),
+    );
+    assert!(rendered.contains("systemctl"), "{rendered}");
+    assert!(!rendered.contains("agmi service status"), "{rendered}");
+
+    let error = Error::new(agmi::lifecycle::InstallerError {
+        evidence: json!({"failure_code":"service_state_unavailable","stage":"status"}),
+    });
+    let report = execution_for(&error, None, &service("status"));
+    assert_eq!(report["next_actions"][0]["kind"], "instruction");
+    assert_eq!(
+        execution_for(&error, None, &service("start"))["next_actions"][0]["argv"],
+        json!(["agmi", "service", "status"])
+    );
+}
 
 #[test]
 fn installer_failures_sanitize_context_and_scope_repair_actions() {
@@ -351,7 +381,7 @@ fn identity_repair_guidance_explains_limits_without_fabricating_a_wait() {
     assert!(actions.iter().any(|step| {
         step["message"]
             .as_str()
-            .is_some_and(|message| message.contains("does not verify identity"))
+            .is_some_and(|message| message.contains("cannot verify identity"))
     }));
     assert!(actions.iter().all(|step| step["kind"] != "wait"));
 }
@@ -385,8 +415,8 @@ fn missing_retry_deadline_does_not_present_a_timed_wait() {
     assert!(!unknown.contains("null"));
     assert!(!unknown.contains("timestamp"));
     let timed = render_wait(&json!(1_700_000_000), &ui);
-    assert!(timed.contains("1700000000"));
-    assert!(timed.contains("reported deadline"));
+    assert!(timed.contains("2023-11-14 22:13:20 UTC"));
+    assert!(timed.contains("not a promise of progress"));
     let mut rendered = String::new();
     render_actions(
         &mut rendered,
@@ -397,8 +427,7 @@ fn missing_retry_deadline_does_not_present_a_timed_wait() {
         &ui,
     );
     assert!(rendered.contains("1. Retry time unknown; inspect local evidence."));
-    assert!(rendered.contains("2. Wait until"));
-    assert!(rendered.contains("1700000000"));
+    assert!(rendered.contains("2. Retry eligible in 1m · 2023-11-14 22:13:20 UTC"));
     assert!(!rendered.contains("null"));
 }
 
@@ -578,19 +607,17 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     });
     let rendered_status = render_human("status", &status_data, &ui);
     assert!(
-        rendered_status.contains(
-            "Local status: [clear] initialized=true paused=false · epoch 420 (unanswered)"
-        )
+        rendered_status.contains("Local status: [clear] initialized=true paused=false")
+            && rendered_status.contains("epoch 420 (observed answered=false, freshness unknown)")
     );
     assert!(rendered_status.contains("heartbeat 5s ago · observation 12s ago"));
-    assert!(rendered_status.contains("AnswerLoop: op #77 · epoch 420 · active · slot 2/5 (sharpen) · incumbent=yes · deadline in 5m · 14:16:40 UTC · prelaunch_fault=executable_unavailable"));
-    assert!(rendered_status.contains("next in 1m · 14:12:40 UTC"));
+    assert!(rendered_status.contains("AnswerLoop: op #77 · epoch 420 · active · slot 2/5 (sharpen) · incumbent=yes · deadline in 5m · 2026-12-04 14:16:40 UTC · prelaunch_fault=executable_unavailable"));
+    assert!(rendered_status.contains("next in 1m · 2026-12-04 14:12:40 UTC"));
     assert!(
         !rendered_status.contains("SECRET_TOKEN_XYZ"),
         "control token must never leak in human output"
     );
     assert!(rendered_status.contains("agmi lane show judge"));
-    // W5A-03: status_brief must never fall through to unsanitized root next_actions.
     let rendered_brief = render_human("status_brief", &status_data, &ui);
     assert!(
         !rendered_brief.contains("SECRET_TOKEN_XYZ")
@@ -625,12 +652,19 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         "warnings": ["acknowledged_historical_uncertainty", "settlement_window_closed"]
     });
     let rendered_health = render_human("health", &health_data, &ui);
-    assert!(rendered_health.contains("Health: healthy"));
-    assert!(rendered_health.contains("Local:         controller=ok · disk=4096 MiB free · reload=ok · answerloop_prelaunch_fault=native_auth_unavailable"));
+    assert!(rendered_health.contains("Health: clear"));
+    assert!(rendered_health.contains("Local:         controller=clear · disk=4096 MiB free · reload=ok · answerloop_prelaunch_fault=native_auth_unavailable"));
     assert!(
         rendered_health.contains("Upstream:      identity=verified · reads=clear · restrictions=0")
     );
-    assert!(rendered_health.contains("Retained risk: unresolved_effects=1 · model_attempts=0 · retained_background=1 (nonblocking remote ops, not active polls) · notes=acknowledged_historical_uncertainty,settlement_window_closed"));
+    assert!(rendered_health.contains("Tracked: unknown = 1 unresolved remote effects + 0 unresolved model attempts + unknown confirmed awaiting checkpoint finality"));
+    assert!(rendered_health.contains(
+        "Fresh-work impact (overlapping): 1 nonblocking remote records, not active polls."
+    ));
+    assert!(rendered_health.contains("Warning: acknowledged_historical_uncertainty"));
+    assert!(rendered_health.contains(
+        "Warning: settlement_window_closed · receipt polling ended; confirmed is not final"
+    ));
 
     // 3. doctor: linger warning + itemized repair receipt
     let doctor_data = json!({
@@ -652,8 +686,12 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     assert!(rendered_doctor.contains(
         "Doctor: local assessment (local evidence only); unattended=yes; repair_outcome=applied"
     ));
-    assert!(rendered_doctor.contains("Linger: disabled — systemd user linger disabled"));
-    assert!(rendered_doctor.contains("applied: op #19 historical_refusal_retired"));
+    assert!(
+        rendered_doctor
+            .contains("Linger: disabled · review login persistence with the installation owner")
+    );
+    assert!(rendered_doctor.contains("applied: op #19"));
+    assert!(rendered_doctor.contains("historical_refusal_retired"));
 
     // 4. reads, operations_list, epoch, logs, agents
     let rendered_reads = render_human(
@@ -663,7 +701,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     );
     assert!(rendered_reads.contains("Recorded reads: 1"));
     assert!(rendered_reads.contains(
-        "answer/discovery · idle · HTTP 200 · next in 30s · 14:12:10 UTC · last_ok 10s ago"
+        "answer/discovery · idle · HTTP 200 · next in 30s · 2026-12-04 14:12:10 UTC · last_ok 10s ago"
     ));
 
     let rendered_ops = render_human(
@@ -744,7 +782,10 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         &json!({"dry_run": true, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 0, "unowned_temp_entries": 2, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": semver::Version::new(1, 0, 0).to_string(), "size_bytes": 5_242_880}]}),
         &ui,
     );
-    assert!(rendered_prune.contains("Release prune preview (dry run): keep=2 · kept=2 · would_prune=1 (5.0 MiB) · would_sweep_orphans=0"));
+    assert!(
+        rendered_prune
+            .contains("Release prune preview (dry run): keep=2 · kept=2 · would_prune=1 (5.0 MiB)")
+    );
     assert!(rendered_prune.contains("Unowned staging entries preserved: 2 (not deleted by prune; inspect and remove manually if blocking a managed rollback/handoff)"));
     assert!(rendered_prune.contains("No files were deleted."));
 
@@ -753,9 +794,10 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         &json!({"dry_run": false, "keep": 2, "kept_count": 2, "pruned_count": 1, "reclaimed_bytes": 5_242_880, "orphans_swept": 0, "would_sweep_orphans": 0, "unowned_temp_entries": 1, "pruned": [{"id": format!("r-{}", "c".repeat(64)), "version": semver::Version::new(1, 0, 0).to_string(), "size_bytes": 5_242_880}]}),
         &ui,
     );
-    assert!(rendered_prune_apply.contains(
-        "Release prune complete: keep=2 · kept=2 · pruned=1 (5.0 MiB) · orphans_swept=0"
-    ));
+    assert!(
+        rendered_prune_apply
+            .contains("Release prune complete: keep=2 · kept=2 · pruned=1 (5.0 MiB)")
+    );
     assert!(rendered_prune_apply.contains("Unowned staging entries preserved: 1 (not deleted by prune; inspect and remove manually if blocking a managed rollback/handoff)"));
 
     let rendered_sim = render_human(
@@ -771,6 +813,8 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         "health_summary",
         &json!({
             "healthy": true,
+            "severity": "clear",
+            "operator_decision": {"action": "none", "scope": "all", "reason": "clear"},
             "current_epoch": {"epoch": 161, "answered": true},
             "controller": {"state": "running", "heartbeat_age_seconds": 8, "state_free_mib": 4096},
             "participation": {"status": "operational", "hosted_identity": "verified", "lanes": {"answer": {"state": "ok", "progress": "idle"}, "judge": {"state": "ok", "progress": "idle"}, "mine": {"state": "ok", "progress": "idle"}}},
@@ -780,12 +824,13 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         }),
         &ui,
     );
-    assert!(rendered_summary.contains("Health summary: healthy · epoch 161 (answered)"));
+    assert!(rendered_summary.contains("Health summary: clear"));
+    assert!(rendered_summary.contains("epoch 161 (observed answered=true, freshness unknown)"));
     assert!(
         rendered_summary.contains("Controller:   running · heartbeat 8s ago · disk 4096 MiB free")
     );
     assert!(rendered_summary.contains(
-        "Historical:   retained · unresolved_effects=3 · model_attempts=1 · retained_background=2 (nonblocking remote ops, not active polls)"
+        "Tracked: unknown = 3 unresolved remote effects + 1 unresolved model attempts + unknown confirmed awaiting checkpoint finality"
     ));
 
     let rendered_triage = render_human(
@@ -1102,14 +1147,15 @@ fn render_human_covers_fleet_ox_enhancements() {
         "controller": {"state": "stopped", "component_state": "blocked", "heartbeat_age_seconds": 300, "state_free_mib": 1024},
         "participation": {"status": "blocked", "hosted_identity": "verified", "lanes": {}},
         "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "operator_decision": {"action": "act", "scope": "controller", "reason": "controller_stopped"},
         "issues": ["controller_stopped"],
         "warnings": [],
         "next_actions": []
     });
     let rendered_local = render_human("health_summary", &local_fault, &ui);
     assert!(
-        rendered_local.contains("Local fault · operator action required"),
-        "expected Local fault axis on line 1:\n{rendered_local}"
+        rendered_local.starts_with("ACT · controller · controller_stopped · epoch 162"),
+        "expected ACT header on line 1:\n{rendered_local}"
     );
 
     let upstream_wait = json!({
@@ -1126,15 +1172,16 @@ fn render_human_covers_fleet_ox_enhancements() {
             }
         },
         "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "operator_decision": {"action": "wait", "scope": "answer", "reason": "api_dependency_unavailable", "next_at": 1_700_000_600},
         "issues": ["api_dependency_unavailable"],
         "warnings": [],
         "next_actions": []
     });
     let rendered_wait = render_human("health_summary", &upstream_wait, &ui);
     assert!(
-        rendered_wait.contains("Upstream wait · next")
-            && rendered_wait.contains("no operator action"),
-        "expected Upstream wait axis on line 1:\n{rendered_wait}"
+        rendered_wait.starts_with("WAIT · answer · api_dependency_unavailable · epoch 162")
+            && rendered_wait.contains("Next: answer eligible"),
+        "expected WAIT header on line 1:\n{rendered_wait}"
     );
 
     // 2. recover inspect richer slot timeline (slots ratio, candidate linkage, route diff, grades).
@@ -1443,26 +1490,25 @@ fn dirty_state_operator_ux_contracts() {
             }
         },
         "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "operator_decision": {"action": "wait", "scope": "judge", "reason": "api_dependency_unavailable", "next_at": 1_700_000_016},
         "next_actions": [{"kind": "wait", "until": 1_700_000_016, "authorization_required": false}]
     });
     let rendered_wait = render_human("health_summary", &wait_summary, &skewed_ui);
     assert!(
-        rendered_wait.contains(
-            "Health summary: degraded · epoch 165 (answered) · Upstream wait · next in 16s"
-        )
-    );
-    assert!(rendered_wait.contains("no operator action"));
-    assert!(!rendered_wait.contains("attention required"));
-    assert!(
-        rendered_wait.contains("Wait until in 16s"),
+        rendered_wait.starts_with("WAIT · judge · api_dependency_unavailable · epoch 165")
+            && rendered_wait.contains("Retry eligible in 16s"),
         "{rendered_wait}"
     );
 
     let mut mixed_blocker = wait_summary.clone();
     mixed_blocker["controller"]["reload_blocked"] = json!(true);
+    mixed_blocker["operator_decision"] =
+        json!({"action": "act", "scope": "controller", "reason": "config_reload_blocked"});
     let rendered_mixed = render_human("health_summary", &mixed_blocker, &skewed_ui);
-    assert!(rendered_mixed.contains("Health summary: attention required"));
-    assert!(rendered_mixed.contains("Local fault · operator action required"));
+    assert!(
+        rendered_mixed.starts_with("ACT · controller · config_reload_blocked · epoch 165"),
+        "{rendered_mixed}"
+    );
 
     // 3. Human `commands` prints compact 1-line summary (no pretty-JSON dump).
     let discovery = json!({
@@ -1617,7 +1663,8 @@ fn dirty_state_operator_ux_contracts() {
         "{rendered_ep}"
     );
     assert!(
-        rendered_ep.contains("--close-epoch <published-close> --refresh"),
+        rendered_ep.contains("`agmi epoch --refresh`")
+            && rendered_ep.contains("--close-epoch <published-close>"),
         "{rendered_ep}"
     );
 
@@ -1665,28 +1712,31 @@ fn dirty_state_operator_ux_contracts() {
         },
         "issues": ["api_dependency_unavailable", "challenge_observation_stale"]
     });
-    let rendered_sustained = render_human("health_summary", &sustained_upstream, &wave2_ui);
+    let mut sustained_case = sustained_upstream.clone();
+    sustained_case["operator_decision"] =
+        json!({"action": "wait", "scope": "participation", "reason": "api_dependency_unavailable"});
+    let rendered_sustained = render_human("health_summary", &sustained_case, &wave2_ui);
     assert!(
-        rendered_sustained.contains("degraded (sustained upstream)")
-            && rendered_sustained.contains("Sustained upstream outage · automatic retry active")
+        rendered_sustained.starts_with("WAIT · participation · api_dependency_unavailable")
             && !rendered_sustained.contains("Local/lane blocker"),
         "{rendered_sustained}"
     );
-    // Partial-inventory pagination (`work_evidence_unavailable` alone) must NOT claim an outage (W2-03).
     let mut partial_inv = sustained_upstream.clone();
     partial_inv["issues"] = json!(["work_evidence_unavailable"]);
+    partial_inv["operator_decision"] = json!({"action": "review", "scope": "participation", "reason": "work_evidence_unavailable"});
     let rendered_partial_inv = render_human("health_summary", &partial_inv, &wave2_ui);
     assert!(
-        rendered_partial_inv.contains("Local/lane blocker · operator action required")
+        rendered_partial_inv.starts_with("REVIEW · participation · work_evidence_unavailable")
             && !rendered_partial_inv.contains("Sustained upstream outage"),
         "{rendered_partial_inv}"
     );
-    // A blocked lane in `participation.lanes` must fall back to local/lane blocker (W2-03).
     let mut blocked_lane_summary = sustained_upstream.clone();
     blocked_lane_summary["participation"]["lanes"]["answer"]["state"] = json!("blocked");
+    blocked_lane_summary["operator_decision"] =
+        json!({"action": "act", "scope": "answer", "reason": "admission_blocked"});
     let rendered_blocked_lane = render_human("health_summary", &blocked_lane_summary, &wave2_ui);
     assert!(
-        rendered_blocked_lane.contains("Local/lane blocker · operator action required")
+        rendered_blocked_lane.starts_with("ACT · answer · admission_blocked")
             && !rendered_blocked_lane.contains("Sustained upstream outage"),
         "{rendered_blocked_lane}"
     );
@@ -1695,9 +1745,11 @@ fn dirty_state_operator_ux_contracts() {
         "api_dependency_unavailable",
         "model_attempt_budget_exhausted"
     ]);
+    mixed_local_fault["operator_decision"] =
+        json!({"action": "act", "scope": "answer", "reason": "model_attempt_budget_exhausted"});
     let rendered_mixed = render_human("health_summary", &mixed_local_fault, &wave2_ui);
     assert!(
-        rendered_mixed.contains("Local/lane blocker · operator action required")
+        rendered_mixed.starts_with("ACT · answer · model_attempt_budget_exhausted")
             && !rendered_mixed.contains("Sustained upstream outage"),
         "{rendered_mixed}"
     );
@@ -1843,7 +1895,7 @@ fn dirty_state_operator_ux_contracts() {
         rendered_svc.contains(
             "Health timer: active/waiting; unit_file_state linked; release r-aaaaaaaaaaaaaa"
         ) && !rendered_svc.contains("(not enabled for boot")
-            && rendered_svc.contains("1. agmi service enable [explicit authorization required]"),
+            && !rendered_svc.contains("agmi service enable"),
         "{rendered_svc}"
     );
 
@@ -1922,7 +1974,7 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     let rendered_summary = render_human("health_summary", &missing_summary, &ui);
     assert!(
         rendered_summary.contains(
-            "unresolved_effects=unknown · model_attempts=unknown · awaiting_finality=unknown · total=unknown · retained_background=unknown (nonblocking remote ops, not active polls)"
+            "Tracked: unknown = unknown unresolved remote effects + unknown unresolved model attempts + unknown confirmed awaiting checkpoint finality"
         ),
         "{rendered_summary}"
     );
@@ -1943,7 +1995,7 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     let rendered_health = render_human("health", &missing_health, &ui);
     assert!(
         rendered_health.contains(
-            "unresolved_effects=unknown · model_attempts=unknown · retained_background=unknown (nonblocking remote ops, not active polls)"
+            "Tracked: unknown = unknown unresolved remote effects + unknown unresolved model attempts + unknown confirmed awaiting checkpoint finality"
         ),
         "{rendered_health}"
     );
@@ -2009,9 +2061,10 @@ fn service_enable_advice_requires_usable_pair_and_matches_single_typed_action() 
         "plan": {"arguments": ["service", "status"]},
         "installation": {"stage": "status", "activation": "not_started", "service": "unknown"},
         "manager": {
-            "controller": {"load": "loaded", "active": "active", "substate": "running", "unit_file_state": "disabled", "error": null},
-            "health_probe": {"load": "loaded", "active": "inactive", "substate": "dead", "unit_file_state": "static", "error": null},
-            "health_timer": {"load": "loaded", "active": "active", "substate": "waiting", "unit_file_state": "disabled", "error": null}
+            "installed_release": "r-test",
+            "controller": {"load": "loaded", "loaded_release": "r-test", "active": "active", "substate": "running", "unit_file_state": "disabled", "error": null},
+            "health_probe": {"load": "loaded", "loaded_release": "r-test", "active": "inactive", "substate": "dead", "unit_file_state": "static", "error": null},
+            "health_timer": {"load": "loaded", "loaded_release": "r-test", "active": "active", "substate": "waiting", "unit_file_state": "disabled", "error": null}
         }
     });
     both_disabled["next_actions"] = service_actions(&both_disabled);
@@ -2128,6 +2181,25 @@ fn local_evidence_unavailable_health_report_renders_unknown_restrictions() {
             "{rendered}"
         );
     }
+}
+
+#[test]
+fn update_readiness_distinguishes_undetermined_evidence_from_operator_action() {
+    let rendered = render_human(
+        "update",
+        &json!({
+            "update": {"status": "current"},
+            "readiness": {
+                "operator_decision": {"action":"review", "scope":"account", "reason":"evidence_unavailable"},
+                "operator_action_required": true
+            }
+        }),
+        &ui::Ui::fixed(1_700_000_000),
+    );
+    assert!(
+        rendered.contains("Readiness: REVIEW · account · evidence_unavailable\nLegacy operator_action_required=true (operator required or undetermined; see decision above)."),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -2425,11 +2497,7 @@ fn doctor_compact_collapses_non_repair_ineligible_rows_while_verbose_and_repair_
         "{compact}"
     );
     assert!(
-        compact.contains("eligible: op #11 submit_429_pre_enqueue"),
-        "{compact}"
-    );
-    assert!(
-        compact.contains("skipped: op #12 writer_active"),
+        compact.contains("skipped: op #12 locked · writer_active"),
         "{compact}"
     );
     assert!(
@@ -2590,13 +2658,14 @@ fn status_and_reads_distinguish_retired_from_decay_eligible_and_never_claim_due_
     );
     assert!(
         rendered.contains(
-            "Background follow-up: 9 retained nonblocking remote operations (2 retired 14d 404) (not active polls)"
+            "Fresh-work impact (overlapping): 9 nonblocking remote records, not active polls."
         ),
         "{rendered}"
     );
     assert!(
-        rendered
-            .contains("Pending work: total=10 · current=1 · blocking=1 · retained_background=9"),
+        rendered.contains(
+            "Pending work: total=10 · current=1 · blocking=1 · retained_background=9 (2 retired 14d 404)"
+        ),
         "{rendered}"
     );
 
@@ -3320,7 +3389,7 @@ fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verb
         "{rendered}"
     );
     assert!(
-        rendered.contains("Repairs: not requested (eligible=0, outside_repair_scope=74)"),
+        rendered.contains("Repairs: not requested (0 eligible; 74 outside local repair scope)"),
         "{rendered}"
     );
     assert!(
@@ -3330,13 +3399,13 @@ fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verb
         "{rendered}"
     );
     assert!(
-        rendered
-            .contains("Core: ok; none required (controller_recent); managed/continuous/running"),
+        rendered.contains(
+            "Core: clear; none required (controller_recent); owner=managed mode=continuous process=running"
+        ),
         "{rendered}"
     );
     assert!(!rendered.contains("Core: ready=true"), "{rendered}");
 
-    // When a core issue is present and components.controller was omitted, do NOT claim Core: ok.
     let mut degraded_core = report.clone();
     degraded_core["components"]
         .as_object_mut()
@@ -3345,7 +3414,8 @@ fn doctor_compact_surfaces_release_refusal_reason_clear_repairs_core_ok_and_verb
     degraded_core["issues"] = json!(["controller_stale"]);
     let degraded_rendered = render_human("doctor", &degraded_core, &ui);
     assert!(
-        degraded_rendered.contains("Core: ready=true") && !degraded_rendered.contains("Core: ok"),
+        degraded_rendered.contains("Core: ready=true")
+            && !degraded_rendered.contains("Core: clear"),
         "{degraded_rendered}"
     );
 
@@ -3419,8 +3489,8 @@ fn triage_mixed_epoch_labels_unbound_doctor_json_routing_and_subcommand_missing_
     assert!(
         root_actions
             .iter()
-            .any(|step| step["argv"] == json!(["agmi", "recover", "triage"])),
-        "doctor --json root next_actions must include recover triage: {root_actions:?}"
+            .any(|step| step["argv"] == json!(["agmi", "operations", "list"])),
+        "doctor --json root next_actions must follow root intervention without cross-lane union: {root_actions:?}"
     );
     let unbound_diag = doctor_json["diagnostics"]
         .as_array()
@@ -3532,8 +3602,15 @@ fn w5a_lane_control_errors_distinguish_continuity_from_stale_token() {
             !text.contains("desired.control_token"),
             "{expected_code} must not recommend lane token reread: {text}"
         );
-        assert!(text.contains(".agmi-account-locks"), "{text}");
-        assert!(text.contains("never delete"), "{text}");
+        assert!(
+            text.contains("Preserve all journal, WAL and lock files"),
+            "{text}"
+        );
+        assert!(
+            text.contains("verify externally all writers stopped"),
+            "{text}"
+        );
+        assert!(text.contains("rebind"), "{text}");
     }
 }
 
@@ -3580,17 +3657,15 @@ fn w5a_status_brief_and_passive_runtime_revision_rendering() {
     });
     let full = render_human("status", &data, &ui);
     assert!(
-        full.contains(
-            "Runtime revision: abcdef012345 (compare with `agmi config check`; reload=ok)"
-        ),
+        full.contains("Effective runtime revision: abcdef012345 · reload=ok."),
         "{full}"
     );
     let brief = render_human("status_brief", &data, &ui);
     assert!(brief.contains("Status: [clear] paused=false"), "{brief}");
-    assert!(brief.contains("rev abcdef012345"), "{brief}");
+    assert!(brief.contains("effective config abcdef012345"), "{brief}");
     assert!(brief.contains("op #2594 (confirmed, epoch 214)"), "{brief}");
     assert!(brief.contains("last progress 1m ago"), "{brief}");
-    assert!(brief.lines().count() <= 5, "{brief}");
+    assert!(brief.lines().count() <= 8, "{brief}");
 }
 
 #[test]
@@ -3620,17 +3695,24 @@ fn w5a_health_summary_unmanaged_controller_and_no_false_warmup_masking() {
             }
         },
         "historical_reconciliation": {"status": "clear", "unresolved_effects": 0, "unresolved_model_attempts": 0, "background_remote_work": 0},
+        "operator_decision": {"action": "review", "scope": "judge", "reason": "work_evidence_unavailable"},
         "issues": ["work_evidence_unavailable"],
         "warnings": [],
         "next_actions": []
     });
     let rendered = render_human("health_summary", &summary, &ui);
     assert!(
+        rendered.starts_with("REVIEW · judge · work_evidence_unavailable · epoch 214"),
+        "{rendered}"
+    );
+    assert!(
         rendered.contains("unmanaged installation · process unverified · heartbeat 3s ago"),
         "{rendered}"
     );
-    assert!(rendered.contains("· rev 112233445566"), "{rendered}");
-    assert!(rendered.contains("attention required"), "{rendered}");
+    assert!(
+        rendered.contains("· effective config 112233445566"),
+        "{rendered}"
+    );
     assert!(!rendered.contains("warming up"), "{rendered}");
     assert!(!rendered.contains("no operator action"), "{rendered}");
 }
@@ -3667,17 +3749,17 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "warnings": [],
         "next_actions": []
     });
-    let stale_out = render_human("health_summary", &e214_stale, &ui);
-    assert!(stale_out.contains("attention required"), "{stale_out}");
+    let mut stale_case = e214_stale.clone();
+    stale_case["operator_decision"] = json!({"action": "review", "scope": "participation", "reason": "challenge_observation_stale"});
+    let stale_out = render_human("health_summary", &stale_case, &ui);
     assert!(
-        stale_out.contains("Participation evidence stale · inspect reads"),
+        stale_out.starts_with("REVIEW · participation · challenge_observation_stale · epoch 214"),
         "{stale_out}"
     );
     assert!(!stale_out.contains("Local/lane blocker"), "{stale_out}");
     assert!(!stale_out.contains("Local fault"), "{stale_out}");
     assert!(!stale_out.contains("no operator action"), "{stale_out}");
 
-    // 2. Explicit upstream outage on unmanaged host with fresh heartbeat (incl. upstream-blocked lanes).
     let mut unmanaged_outage = e214_stale.clone();
     unmanaged_outage["issues"] = json!([
         "api_dependency_unavailable",
@@ -3696,11 +3778,11 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "intervention": "automatic_recovery",
         "reason": "shared_server_restriction"
     });
+    unmanaged_outage["operator_decision"] =
+        json!({"action": "wait", "scope": "answer", "reason": "shared_server_restriction"});
     let outage_out = render_human("health_summary", &unmanaged_outage, &ui);
-    assert!(outage_out.contains("degraded (upstream)"), "{outage_out}");
     assert!(
-        outage_out
-            .contains("Upstream unavailable · controller heartbeat recent (unmanaged process)"),
+        outage_out.starts_with("WAIT · answer · shared_server_restriction · epoch 214"),
         "{outage_out}"
     );
     assert!(!outage_out.contains("Local/lane blocker"), "{outage_out}");
@@ -3709,7 +3791,6 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "{outage_out}"
     );
 
-    // 3. Mixed genuine local operator_required fault MUST stay Local/lane blocker!
     let mut mixed_local = unmanaged_outage.clone();
     mixed_local["participation"]["lanes"]["judge"] = json!({
         "state": "degraded",
@@ -3717,29 +3798,32 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "intervention": "operator_required",
         "reason": "read_authentication_failed"
     });
+    mixed_local["operator_decision"] =
+        json!({"action": "act", "scope": "judge", "reason": "read_authentication_failed"});
     let mixed_out = render_human("health_summary", &mixed_local, &ui);
-    assert!(mixed_out.contains("attention required"), "{mixed_out}");
-    assert!(mixed_out.contains("Local/lane blocker"), "{mixed_out}");
+    assert!(
+        mixed_out.starts_with("ACT · judge · read_authentication_failed · epoch 214"),
+        "{mixed_out}"
+    );
 
-    // 4. Genuine controller local fault (stale/unhealthy controller) MUST stay Local fault!
     let mut dead_ctrl = e214_stale.clone();
     dead_ctrl["controller"]["component_state"] = json!("degraded");
+    dead_ctrl["operator_decision"] =
+        json!({"action": "act", "scope": "controller", "reason": "controller_degraded"});
     let dead_out = render_human("health_summary", &dead_ctrl, &ui);
-    assert!(dead_out.contains("attention required"), "{dead_out}");
     assert!(
-        dead_out.contains("Local fault · operator action required"),
+        dead_out.starts_with("ACT · controller · controller_degraded · epoch 214"),
         "{dead_out}"
     );
 
-    // 5. Broken continuity surfaces plain-language recover rebind guidance in health --summary!
     let mut continuity = e214_stale.clone();
     continuity["controller"]["component_state"] = json!("unknown");
     continuity["issues"] = json!(["lane_control_state_missing"]);
+    continuity["operator_decision"] =
+        json!({"action": "act", "scope": "controller", "reason": "lane_control_state_missing"});
     let cont_out = render_human("health_summary", &continuity, &ui);
-    assert!(cont_out.contains("attention required"), "{cont_out}");
     assert!(
-        cont_out
-            .contains("Authority continuity broken · preserve files and run agmi recover rebind"),
+        cont_out.starts_with("ACT · controller · lane_control_state_missing · epoch 214"),
         "{cont_out}"
     );
 
@@ -3780,28 +3864,26 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "warnings": [],
         "next_actions": []
     });
-    let oneshot_summary = agmi::health::summary_report(&oneshot_full);
+    let mut oneshot_summary = agmi::health::summary_report(&oneshot_full);
+    oneshot_summary["operator_decision"] =
+        json!({"action": "review", "scope": "answer", "reason": "shared_server_restriction"});
     let oneshot_out = render_human("health_summary", &oneshot_summary, &ui);
     assert!(
-        oneshot_out.contains("degraded (upstream restriction)"),
+        oneshot_out.contains("shared_server_restriction")
+            && oneshot_out.contains("foreground, once")
+            && !oneshot_out.contains("automatic retry active"),
         "{oneshot_out}"
     );
-    assert!(
-        oneshot_out.contains("one-shot process")
-            && !oneshot_out.contains("automatic retry active")
-            && !oneshot_out.contains("Local/lane blocker"),
-        "{oneshot_out}"
-    );
-    // W5D-01 residual: `run_mode: "unknown"` must ALSO never advertise "automatic retry active"!
     let mut unknown_mode_full = oneshot_full;
     unknown_mode_full["intervention"]["controller"]["run_mode"] = json!("unknown");
-    let unknown_mode_summary = agmi::health::summary_report(&unknown_mode_full);
+    let mut unknown_mode_summary = agmi::health::summary_report(&unknown_mode_full);
+    unknown_mode_summary["operator_decision"] =
+        json!({"action": "review", "scope": "answer", "reason": "shared_server_restriction"});
     let unknown_mode_out = render_human("health_summary", &unknown_mode_summary, &ui);
     assert!(
-        unknown_mode_out.contains("degraded (upstream restriction)")
-            && unknown_mode_out.contains("unmanaged process")
-            && !unknown_mode_out.contains("automatic retry active")
-            && !unknown_mode_out.contains("Local/lane blocker"),
+        unknown_mode_out.contains("shared_server_restriction")
+            && unknown_mode_out.contains("foreground, unknown")
+            && !unknown_mode_out.contains("automatic retry active"),
         "{unknown_mode_out}"
     );
 
@@ -3839,31 +3921,33 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "warnings": [],
         "next_actions": []
     });
-    let id503_summary = agmi::health::summary_report(&identity_503_full);
+    let mut id503_summary = agmi::health::summary_report(&identity_503_full);
+    id503_summary["operator_decision"] =
+        json!({"action": "review", "scope": "controller", "reason": "hosted_identity_unavailable"});
     let id503_out = render_human("health_summary", &id503_summary, &ui);
-    assert!(id503_out.contains("degraded (upstream)"), "{id503_out}");
     assert!(
-        id503_out
-            .contains("Upstream unavailable · controller heartbeat recent (unmanaged process)")
+        id503_out.contains("hosted_identity_unavailable")
             && !id503_out.contains("Local fault")
             && !id503_out.contains("Local/lane blocker"),
         "{id503_out}"
     );
-    // Cold-start stale without outage: `challenge_unobserved` + `answer_evidence_unavailable` -> stale evidence!
     let mut cold_stale = e214_stale.clone();
     cold_stale["issues"] = json!(["challenge_unobserved", "answer_evidence_unavailable"]);
+    cold_stale["operator_decision"] =
+        json!({"action": "review", "scope": "answer", "reason": "challenge_unobserved"});
     let cold_out = render_human("health_summary", &cold_stale, &ui);
     assert!(
-        cold_out.contains("Participation evidence stale · inspect reads")
+        cold_out.starts_with("REVIEW · answer · challenge_unobserved · epoch 214")
             && !cold_out.contains("Local/lane blocker"),
         "{cold_out}"
     );
-    // Bare `answer_evidence_unavailable` WITHOUT `challenge_unobserved` remains fail-closed!
     let mut bare_ans = e214_stale;
     bare_ans["issues"] = json!(["answer_evidence_unavailable"]);
+    bare_ans["operator_decision"] =
+        json!({"action": "act", "scope": "answer", "reason": "answer_evidence_unavailable"});
     let bare_out = render_human("health_summary", &bare_ans, &ui);
     assert!(
-        bare_out.contains("Local/lane blocker · operator action required"),
+        bare_out.starts_with("ACT · answer · answer_evidence_unavailable · epoch 214"),
         "{bare_out}"
     );
 }

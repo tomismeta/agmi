@@ -132,6 +132,7 @@ fn capture_tracked(command: &mut Command, cancellable: bool, started: &mut bool)
         let out = scope.spawn(move || read_bounded_drain(stdout, CAPTURE_LIMIT));
         let err = scope.spawn(move || read_bounded_drain(stderr, CAPTURE_LIMIT));
         let mut forwarded = false;
+        let mut forward_error = None;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -144,11 +145,21 @@ fn capture_tracked(command: &mut Command, cancellable: bool, started: &mut bool)
             }
             let signal = CANCELLED.load(Ordering::Relaxed);
             if cancellable && signal != 0 && !forwarded {
-                let _ = crate::os::process::kill_process(child.id(), signal);
+                if let Err(error) = crate::os::process::kill_process(child.id(), signal)
+                    && error.raw_os_error() != Some(libc::ESRCH)
+                {
+                    forward_error = Some(error);
+                }
                 forwarded = true;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        if let Some(error) = forward_error {
+            let mut evidence = installer_evidence(None);
+            evidence["failure_code"] = json!("interrupted");
+            evidence["signal_forward_failed"] = json!(true);
+            return Err(anyhow::Error::new(error).context(InstallerError { evidence }));
+        }
         let stdout = out
             .join()
             .map_err(|_| anyhow::anyhow!("child stdout reader failed"))??;
@@ -283,6 +294,13 @@ struct BootstrapRecovery {
     disable_command_succeeded: bool,
     definitions_restored: bool,
     manager_reload_succeeded: bool,
+}
+
+fn startup_config(path: &Path) -> Result<crate::config::Config> {
+    let config = crate::config::Config::load(path)?;
+    config.validate()?;
+    config.load_origin_policy(path)?;
+    Ok(config)
 }
 
 struct Installation {
@@ -1626,6 +1644,9 @@ impl Installation {
                     .and_then(Path::to_str)
                     .context("missing service preflight")?;
                 self.loaded(id)?;
+                self.failure = "configuration_invalid";
+                startup_config(&self.config)?;
+                self.failure = "service_failed";
                 checkpoint()?;
                 self.cancel_pending_update(pending_nonce)?;
                 if action == "enable" && self.normalize_wants_links()? {
@@ -2762,7 +2783,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
         Installation::new(std::env::var_os("HOME").context("HOME unavailable")?.into())?;
     installation.migration_only = request.migration_only;
     installation.migrate = request.migrate;
-    installation.expected_token = request.expected_token.map(str::to_owned);
+    installation.expected_token = request.expected_token().map(str::to_owned);
     // Keep all owned input and lock paths alive until post-switch cleanup is done.
     let mut private = None;
     let result = (|| -> Result<Option<Value>> {
@@ -2775,7 +2796,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 && record.header.source == request.target
                 && record.header.source != record.header.target
                 && request.proposal.is_none()
-                && request.expected_token.is_none()
+                && request.expected_token().is_none()
                 && !request.migrate
                 && !request.migration_only
         };
@@ -2862,10 +2883,9 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 crate::decision::lifecycle::Selection::Foreign
             };
             let current = migration::inspect_upgrade(&installation.config)?;
-            let raw_seal = migration::status(&current.state_dir).ok();
-            let blocking_seal = raw_seal
-                .as_ref()
-                .is_some_and(|seal| seal_blocks_update_cleanup(seal, &record));
+            let seal = migration::status(&current.state_dir)?;
+            validate_continuation(&record, &request, &current, &seal)?;
+            let blocking_seal = seal_blocks_update_cleanup(&seal, &record);
             let config_committed = current.kind == UpgradeKind::Compatible
                 && current.journal_format.is_none()
                 && record.payload["database_id"].is_null()
@@ -3096,8 +3116,17 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.action == "service" && matches!(request.target, "start" | "restart" | "enable");
         installation.lock =
             Some(installation.prepare(request.action != "stage" && !positive_service)?);
-        let pending_nonce =
-            update_state::read(&installation.root)?.map(|record| record.header.nonce);
+        let pending_record = update_state::read(&installation.root)?;
+        if let Some(record) = &pending_record
+            && request.action != "service"
+            && (request.expected_token().is_some() || request.proposal.is_some())
+        {
+            installation.failure = "migration_conflict";
+            let current = migration::inspect_upgrade(&installation.config)?;
+            let seal = migration::status(&current.state_dir)?;
+            validate_continuation(record, &request, &current, &seal)?;
+        }
+        let pending_nonce = pending_record.map(|record| record.header.nonce);
         let selected = positive_service
             .then(|| installation.preflight_positive_service())
             .transpose()?;
@@ -3129,7 +3158,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             }
             installation.manager_loaded_context()?;
         }
-        if request.expected_token.is_some() {
+        if request.expected_token().is_some() {
             installation.failure = "migration_conflict";
             ensure!(
                 fs::read_link(installation.root.join("current"))? == Path::new(request.target),
@@ -3215,11 +3244,20 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 installation.stop_on_failure = false;
             }
             if installation.phase == "migration" {
-                let status = installation
+                match installation
                     .state_dir
-                    .as_ref()
-                    .and_then(|state| migration::status(state).ok());
-                installation.record_migration_failure(status, request.expected_token);
+                    .as_deref()
+                    .map(migration::status)
+                    .transpose()
+                {
+                    Ok(status) => {
+                        installation.record_migration_failure(status, request.expected_token())
+                    }
+                    Err(_) => {
+                        installation.failure = "recovery_required";
+                        installation.migration["phase"] = json!("recovery_required");
+                    }
+                }
             }
             if installation.transaction.is_some() {
                 let cancelled = installation
@@ -3233,7 +3271,9 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             if let Some(le) = error.downcast_ref::<crate::lifecycle::LifecycleError>()
                 && matches!(
                     le.code,
-                    "update_deferred_active_answerloop" | "update_drain_check_unavailable"
+                    "update_deferred_active_answerloop"
+                        | "update_drain_check_unavailable"
+                        | "update_private_approval_unsupported"
                 )
             {
                 return Err(error);
@@ -3253,6 +3293,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                         "candidate_unavailable" => "candidate_unavailable",
                         "candidate_execution_unavailable" => "candidate_execution_unavailable",
                         "insufficient_space" => "insufficient_space",
+                        "interrupted" => "interrupted",
                         _ => installation.failure,
                     };
                 }
@@ -3266,6 +3307,13 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 installation.manager = installation.manager_snapshot();
             }
             let mut evidence = installation.evidence(false);
+            if let Some(error) = error.downcast_ref::<InstallerError>() {
+                for key in ["signal_forward_failed", "malformed_json_lines"] {
+                    if let Some(value) = error.evidence.get(key) {
+                        evidence[key] = value.clone();
+                    }
+                }
+            }
             if installation.manager.is_object() {
                 evidence["manager"] = std::mem::take(&mut installation.manager);
             }

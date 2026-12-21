@@ -474,6 +474,52 @@ pub struct TombstoneRecord {
     pub terminalized_at_ms: u64,
 }
 
+impl ResponseRecord {
+    fn is_bound(&self, id: &str, payload_sha256: &str) -> bool {
+        self.request_id == id
+            && self.payload_sha256 == payload_sha256
+            && match self.kind {
+                ResponseKind::Ok => {
+                    self.artifact
+                        .as_ref()
+                        .is_some_and(|s| s.len() <= MAX_ARTIFACT_BYTES)
+                        && self.fail_reason.is_none()
+                        && self.run_id.as_deref().is_none_or(valid_run_id)
+                }
+                ResponseKind::Fail => {
+                    self.artifact.is_none()
+                        && self.run_id.is_none()
+                        && !self.tools_used
+                        && !self.fallback_used
+                        && self.fail_reason.as_deref().is_some_and(valid_fail_reason)
+                }
+            }
+            && self.response_sha256
+                == compute_response_sha256(&ResponseDigestInput {
+                    request_id: id,
+                    payload_sha256,
+                    kind: self.kind,
+                    artifact: self.artifact.as_deref(),
+                    fail_reason: self.fail_reason.as_deref(),
+                    tools_used: self.tools_used,
+                    fallback_used: self.fallback_used,
+                    run_id: self.run_id.as_deref(),
+                })
+    }
+}
+
+fn valid_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_fail_reason(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= 128 && !reason.chars().any(char::is_control)
+}
+
 pub struct ResponseDigestInput<'a> {
     pub request_id: &'a str,
     pub payload_sha256: &'a str,

@@ -77,6 +77,31 @@ pub struct Options<'a> {
     pub force: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub expected_token: String,
+    pub accept_risk_change: Option<String>,
+}
+
+pub fn read_approval(path: &Path) -> Result<Approval> {
+    let invalid = || failure("update_invalid_arguments");
+    let bytes = crate::fs_util::read_bounded_regular(path, 1024, true).map_err(|_| invalid())?;
+    let approval: Approval = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    ensure!(
+        approval
+            .expected_token
+            .strip_prefix("agmi.atomic-migration.v1:")
+            .is_some_and(|hash| hex(hash, 64))
+            && approval
+                .accept_risk_change
+                .as_ref()
+                .is_none_or(|risk| risk == &approval.expected_token),
+        invalid()
+    );
+    Ok(approval)
+}
+
 enum ActiveRunsProbe {
     Absent,
     SkipForHandoff,
@@ -1256,6 +1281,12 @@ fn report(options: &Options<'_>, source: &str) -> Value {
     };
     json!({"success":true,"update":{"status":"not_started","reason":"not_started","source":source,
         "check":options.check,"dry_run":options.dry_run,"migrate":options.migrate,"repository":"tomismeta/agmi",
+        "stopped":options.stopped,"migration_only":options.migration_only,
+        "proposal_preparation":options.proposal.is_some() && options.expected_token.is_none(),
+        "migration_intent":if options.check { "not_requested" }
+            else if options.migration_only { "stopped_bootstrap_without_conversion" }
+            else if options.migrate { "boot_disabled_maintenance_only_if_converting" }
+            else { "ordinary_update" },
         "trust":trust},
         "repair":{"status":if options.repair && options.dry_run {"planned"} else if options.repair {"pending"} else {"not_requested"}},
         "compatibility":{"classification":"not_assessed","migration_required":false,"target_journal_format":null},
@@ -1472,6 +1503,7 @@ fn allowed_action_argv(argv: &Value, authorized: Option<bool>, inspection_only: 
             },
             [cmd, arg] => match (cmd.as_str(), arg.as_str()) {
                 (Some("operations"), Some("list"))
+                | (Some("recover"), Some("triage"))
                 | (Some("config"), Some("show" | "check"))
                 | (Some("service"), Some("status")) => true,
                 (Some("doctor"), Some("--repair")) => !inspection_only && authorized == Some(true),
@@ -1479,7 +1511,8 @@ fn allowed_action_argv(argv: &Value, authorized: Option<bool>, inspection_only: 
                 _ => false,
             },
             [cmd, sub, arg] => {
-                (cmd == "recover" && sub == "authorize" && arg == "--help")
+                (cmd == "operations" && sub == "list" && arg == "--outstanding")
+                    || (cmd == "recover" && sub == "authorize" && arg == "--help")
                     || (cmd == "lane"
                         && sub == "show"
                         && matches!(arg.as_str(), Some("answer" | "judge" | "mine")))
@@ -1544,6 +1577,7 @@ fn repair_detail(row: &Value) -> Option<Value> {
     let id = row["operation_id"].as_i64().filter(|id| *id > 0)?;
     Some(json!({
         "operation_id":id,
+        "retry_not_before":nonnegative(&row["retry_not_before"]),
         "kind":safe_enum(&row["kind"], &["answer", "judge", "mine"], "unknown"),
         "classification":safe_enum(&row["classification"],
             &["legacy_429_policy_refusal", "submit_429_pre_enqueue", "submit_503_halt_middleware"], "unavailable"),
@@ -1592,21 +1626,31 @@ fn repair_receipt(data: &Value) -> Value {
     } else {
         None
     };
-    let verified = repairs["restoration"]["verified"].as_bool();
+    let restoration = &repairs["restoration"];
+    let verified = restoration["verified"].as_bool();
     let mut receipt = json!({
         "status":observed.unwrap_or("unknown"),
         "outcome":observed.unwrap_or("unknown"),
         "receipt_status":if observed.is_some() {"complete"} else {"unavailable"},
         "preview":safe_enum(&repairs["preview"], &["complete","unavailable"], "unknown"),
+        "execution_receipt_fits":repairs["execution_receipt_fits"].as_bool(),
         "execution":safe_enum(&repairs["execution"],
             &["not_requested","not_needed","not_started","complete","partial"], "unknown"),
         "restoration_verified":verified,
         "restoration":{
             "verified":verified,
-            "runtime":safe_enum(&repairs["restoration"]["runtime"],
+            "runtime":safe_enum(&restoration["runtime"],
                 &["unknown", "unchanged", "restored", "caller_managed", "stopped"], "unknown"),
-            "manager_action":safe_enum(&repairs["restoration"]["manager_action"],
+            "manager_action":safe_enum(&restoration["manager_action"],
                 &["none", "runtime_stop", "runtime_stop_attempted"], "unrecognized"),
+            "prior_runtime":enum_member(&restoration["prior_runtime"], &["active","inactive","failed","unknown"]),
+            "health_timer":enum_member(&restoration["health_timer"], &["unchanged","unverified"]),
+            "enablement":enum_member(&restoration["enablement"], &["unchanged","unverified"]),
+            "pause_state":enum_member(&restoration["pause_state"], &["unchanged"]),
+            "reason":enum_member(&restoration["reason"], &["noncanonical_config","unsupported_host",
+                "installation_absent","canonical_user_systemd","canonical_installation_unverified"]),
+            "failure_code":enum_member(&restoration["failure_code"], &["none","preflight_failed","restoration_failed",
+                "repair_runtime_unavailable","repair_runtime_stop_failed","repair_interrupted"]),
         },
         "evidence_limit":"Retained local evidence only; no new network verification was performed. Identity normalization retains legacy uncertainty and recorded rejection; it does not verify identity or repair credentials. Refusal response bodies were not retained. Legacy 429 repairs apply the developer's all-429 pre-enqueue refusal contract; hidden body contradictions cannot be ruled out.",
     });
@@ -1629,6 +1673,7 @@ fn repair_receipt(data: &Value) -> Value {
             truncated |= visible < rows.len();
             receipt[key] = Value::Array(projected);
         }
+        receipt["omitted"][key] = json!(count.and_then(|n| n.checked_sub(visible as u64)));
         truncated |= count.is_some_and(|count| count > visible as u64);
     }
     receipt["details_truncated"] = json!(if truncated {
@@ -1653,10 +1698,37 @@ fn doctor_outcome(report: &mut Value, data: &Value, repair: bool, exited: bool) 
         }
     }
     let mut readiness = json!({"evidence":"local_only","source":"selected_executable"});
-    for key in ["healthy", "attention_required", "initialized", "paused"] {
+    for key in [
+        "healthy",
+        "attention_required",
+        "operator_action_required",
+        "initialized",
+        "paused",
+    ] {
         if let Some(value) = data[key].as_bool() {
             readiness[key] = json!(value);
         }
+    }
+    let decision = &data["operator_decision"];
+    if let Some(action) = enum_member(
+        &decision["action"],
+        &["act", "review", "wait", "monitor", "none"],
+    ) && let Some(scope) = enum_member(
+        &decision["scope"],
+        &[
+            "controller",
+            "account",
+            "answer",
+            "judge",
+            "mine",
+            "unknown",
+        ],
+    ) {
+        readiness["operator_decision"] = json!({
+            "action":action,"scope":scope,
+            "reason":diagnostic_reason(&decision["reason"]).unwrap_or("activated_doctor_reason_unrecognized"),
+            "next_at":nonnegative(&decision["next_at"])
+        });
     }
     let identity = crate::health::hosted_identity(data);
     readiness["hosted_identity"] = identity.value();
@@ -1790,6 +1862,18 @@ fn doctor_outcome(report: &mut Value, data: &Value, repair: bool, exited: bool) 
     // completed update/repair. A missing report, unlike unhealthy data, is failure.
     report["update"]["doctor_exit_success"] = json!(exited);
 }
+fn diagnostic_target_matches(report: &mut Value, target: Option<&str>, selected: &str) -> bool {
+    if target.is_some_and(|target| selected != target) {
+        outcome(
+            report,
+            false,
+            "conflict",
+            "update_diagnostic_target_changed",
+        );
+        return false;
+    }
+    true
+}
 fn qualify_diagnosis(
     report: &mut Value,
     before: &installer::InstalledIdentity,
@@ -1811,7 +1895,7 @@ async fn diagnose(report: &mut Value, repair: bool, target: Option<&str>) {
     let result = async {
         let (current, _) = installed()?;
         ensure!(
-            target.is_none_or(|target| current.release == target),
+            diagnostic_target_matches(report, target, &current.release),
             failure("update_diagnostic_target_changed")
         );
         let args = if repair {
@@ -1837,6 +1921,9 @@ async fn diagnose(report: &mut Value, repair: bool, target: Option<&str>) {
             &current,
             after.as_ref().map(|(identity, _)| identity),
         );
+        if let Some((after, _)) = after {
+            diagnostic_target_matches(report, target, &after.release);
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1940,6 +2027,14 @@ fn installer_outcome(
 ) {
     let installation = result.get("installation").unwrap_or(result);
     report["installation"] = lifecycle::installer_evidence(Some(installation));
+    if !success {
+        if let Some(count) = installation["malformed_json_lines"].as_u64() {
+            report["installation"]["malformed_json_lines"] = json!(count);
+        }
+        if installation["signal_forward_failed"] == true {
+            report["installation"]["signal_forward_failed"] = json!(true);
+        }
+    }
     let metadata = lifecycle::installer_evidence(Some(result));
     for key in ["compatibility", "migration", "restoration"] {
         if let Some(value) = metadata
@@ -1977,6 +2072,9 @@ fn installer_outcome(
         && result["private"] == true
         && let Some(preview) = result.get("preview").filter(|value| value.is_object())
     {
+        if preview["risk_change_required"] == true {
+            report["migration"]["risk_change_required"] = json!(true);
+        }
         report["private"] = json!(true);
         report["preview"] = preview.clone();
     }
@@ -2075,7 +2173,9 @@ fn install(
             if let Some(lifecycle_err) = error.downcast_ref::<lifecycle::LifecycleError>()
                 && matches!(
                     lifecycle_err.code,
-                    "update_deferred_active_answerloop" | "update_drain_check_unavailable"
+                    "update_deferred_active_answerloop"
+                        | "update_drain_check_unavailable"
+                        | "update_private_approval_unsupported"
                 )
             {
                 return Err(error);
@@ -2094,21 +2194,19 @@ fn install(
         ))
 }
 
-// Own this private file until the synchronous installer (including handoff) ends.
-// The public CLI has already consumed explicit stdin; children receive only a path.
 fn migration_arguments(
     options: &Options<'_>,
     arguments: &mut Vec<String>,
-) -> Result<Option<tempfile::NamedTempFile>> {
+) -> Result<[Option<tempfile::NamedTempFile>; 2]> {
     if options.migrate {
         arguments.push("--migrate".into());
     }
-    let proposal = if let Some(value) = options
-        .proposal
-        .filter(|_| !options.dry_run && !options.check)
-    {
+    if options.dry_run || options.check {
+        return Ok([None, None]);
+    }
+    let mut private_argument = |flag: &str, value: &Value| -> Result<tempfile::NamedTempFile> {
         let mut file = tempfile::Builder::new()
-            .prefix("agmi-update-proposal-")
+            .prefix("agmi-update-")
             .tempfile()
             .map_err(|_| failure("update_proposal_unavailable"))?;
         #[cfg(unix)]
@@ -2132,23 +2230,28 @@ fn migration_arguments(
             .flush()
             .map_err(|_| failure("update_proposal_unavailable"))?;
         arguments.extend([
-            "--proposal".into(),
+            flag.into(),
             file.path()
                 .to_str()
                 .ok_or_else(|| failure("update_proposal_unavailable"))?
                 .into(),
         ]);
-        Some(file)
-    } else {
-        None
+        Ok(file)
     };
-    if let Some(token) = options.expected_token {
-        arguments.extend(["--expected-token".into(), token.into()]);
-    }
-    if let Some(token) = options.accept_risk_change {
-        arguments.extend(["--accept-risk-change".into(), token.into()]);
-    }
-    Ok(proposal)
+    let proposal = options
+        .proposal
+        .map(|value| private_argument("--proposal", value))
+        .transpose()?;
+    let approval = options
+        .expected_token
+        .map(|token| {
+            private_argument(
+                "--approval-file",
+                &json!({"expected_token":token,"accept_risk_change":options.accept_risk_change}),
+            )
+        })
+        .transpose()?;
+    Ok([proposal, approval])
 }
 
 fn cancelled_source_reselection_requested(
@@ -2318,7 +2421,7 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
                 "operator_selected_local"
             },
         );
-        let _proposal = migration_arguments(&options, &mut arguments)?;
+        let _private_inputs = migration_arguments(&options, &mut arguments)?;
         let verified_noop = pending.is_none()
             && release.is_some()
             && !options.repair
@@ -2354,10 +2457,22 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
             && !options.migrate
             && report["installation"]["operation_mode"] != "maintenance"
         {
-            // If a later-phase crash recovery skipped pre-install drain and `--repair`
-            // may now stop the restored service, drain before repair runs.
             let _repair_fence = if options.repair && !needs_drain {
-                drain_before_update(config_path, &options).await?.0
+                match drain_before_update(config_path, &options).await {
+                    Ok((fence, _)) => fence,
+                    Err(error) => {
+                        let reason = error
+                            .downcast_ref::<lifecycle::LifecycleError>()
+                            .map_or("update_drain_check_unavailable", |error| error.code);
+                        report["success"] = json!(false);
+                        report["update"]["doctor_status"] = json!("not_run");
+                        report["repair"] = json!({
+                            "status":"not_run","outcome":"not_run","execution":"not_started",
+                            "reason":reason,"details":lifecycle::update_deferral_details(&error)
+                        });
+                        return Ok(report);
+                    }
+                }
             } else {
                 None
             };
@@ -2540,7 +2655,7 @@ async fn complete_discovery(
                 if options.stopped {
                     arguments.push("--stopped".into());
                 }
-                let _proposal = migration_arguments(&options, &mut arguments)?;
+                let _private_inputs = migration_arguments(&options, &mut arguments)?;
                 let may_stop_controller = options.repair
                     || options.stopped
                     || options.migrate
@@ -2656,7 +2771,7 @@ async fn complete_discovery(
     if options.stopped {
         arguments.push("--stopped".into());
     }
-    let _proposal = migration_arguments(&options, &mut arguments)?;
+    let _private_inputs = migration_arguments(&options, &mut arguments)?;
     let (_drain_fence, remaining_drain) = drain_before_update(config_path, &options).await?;
     append_drain_arguments(&options, remaining_drain, &mut arguments);
     if install(

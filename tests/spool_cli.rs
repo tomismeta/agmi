@@ -349,8 +349,9 @@ fn spool_cli_end_to_end_exit_codes_stdin_and_zero_config_touch() {
     let slot3 = spool.preflight_reserve().unwrap();
     let id_late = "33333333-3333-4333-8333-333333333333";
     let mut late_req = sample_request(id_late, now_unix_ms(), 30_000);
-    late_req.claim_deadline_unix_ms = now_unix_ms().saturating_sub(1);
+    late_req.claim_deadline_unix_ms = now_unix_ms().saturating_add(200);
     let waiter3 = spool.publish_request(slot3, &late_req).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
     let claim3 = temp.path().join("claim3.tok");
     let out = run_spool(
         &home,

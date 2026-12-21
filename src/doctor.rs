@@ -100,6 +100,7 @@ fn compact_origin_policy_summary(policy: &Value) -> Option<Value> {
         "file_revision",
         "effective_revision",
         "runtime_policy_revision",
+        "runtime_application",
         "note",
     ] {
         if let Some(text) = obj
@@ -262,7 +263,6 @@ fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
         "assessment_scope",
         "effects",
         "process_observation",
-        "writer_authority",
         "effective_runtime",
         "historical_uncertainty",
         "uncertainty_summary",
@@ -309,20 +309,6 @@ fn trim_non_essential_for_budget(report: &mut Value, limit: usize) -> bool {
         if cleared && json_serialized_len(report) <= limit {
             return true;
         }
-    }
-    let cleared_root_actions = report
-        .get_mut("next_actions")
-        .and_then(Value::as_array_mut)
-        .is_some_and(|list| {
-            if !list.is_empty() && !list.iter().any(|a| a["authorization_required"] == true) {
-                list.clear();
-                true
-            } else {
-                false
-            }
-        });
-    if cleared_root_actions && json_serialized_len(report) <= limit {
-        return true;
     }
     for key in [
         "next_observation",
@@ -411,6 +397,7 @@ pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
         .and_then(|v| health::compact_origin_delivery(v, false));
     let saved_origin_policy = report
         .get("origin_policy")
+        .filter(|policy| policy["status"] != "invalid")
         .and_then(compact_origin_policy_summary);
     health::compact_diagnostics(report);
     if report["release_advisory"]
@@ -497,7 +484,12 @@ pub fn compact_diagnostics_with_release_advisory(report: &mut Value) {
     }
     if !json_fits_compact_budget(report) {
         if let Some(obj) = report.as_object_mut() {
-            obj.remove("origin_policy");
+            if obj
+                .get("origin_policy")
+                .is_some_and(|policy| policy["status"] != "invalid")
+            {
+                obj.remove("origin_policy");
+            }
             obj.remove("origin_delivery");
             obj.remove("release_advisory");
         }
@@ -540,6 +532,7 @@ pub(crate) fn known_repair_reason(reason: &str) -> Option<&str> {
             | "repair_report_invalid"
             | "repair_action_failed"
             | "repair_runtime_unavailable"
+            | "origin_policy_invalid"
             | "repair_runtime_stop_failed"
             | "repair_runtime_restore_failed"
             | "repair_interrupted"
@@ -570,6 +563,9 @@ fn repair_row(row: &Value) -> Value {
     if let Some(id) = row["operation_id"].as_i64() {
         projected["operation_id"] = json!(id);
     }
+    if let Some(floor) = row["retry_not_before"].as_i64().filter(|ts| *ts > 0) {
+        projected["retry_not_before"] = json!(floor);
+    }
     projected
 }
 
@@ -584,8 +580,11 @@ fn finish_repairs(
 ) -> Value {
     let eligible = rows(&preview, "eligible").len();
     let ineligible = rows(&preview, "ineligible").len();
-    let oversized =
-        repair && eligible.saturating_mul(2).saturating_add(ineligible) > REPAIR_ROW_BUDGET;
+    let fits = eligible.saturating_mul(2).saturating_add(ineligible) <= REPAIR_ROW_BUDGET;
+    let oversized = repair && !fits;
+    preview["execution_receipt_fits"] = json!(fits);
+    preview["eligible_shown"] = json!(if oversized { 0 } else { eligible });
+    preview["eligible_omitted"] = json!(if oversized { eligible } else { 0 });
     preview["preview"] = json!("complete");
     preview["execution"] = json!(if !repair {
         "not_requested"
@@ -595,17 +594,17 @@ fn finish_repairs(
         "not_started"
     });
     preview["details_truncated"] = json!(oversized);
-    let mut by_reason: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut by_reason = std::collections::BTreeMap::<&str, u64>::new();
     for row in rows(&preview, "ineligible") {
         let reason = row["reason"]
             .as_str()
             .and_then(known_repair_reason)
             .unwrap_or("unavailable");
-        *by_reason.entry(reason.to_owned()).or_insert(0) += 1;
+        *by_reason.entry(reason).or_insert(0) += 1;
     }
     if !by_reason.is_empty() {
-        let mut grouped: Vec<(String, u64)> = by_reason.into_iter().collect();
-        grouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut grouped: Vec<_> = by_reason.into_iter().collect();
+        grouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         preview["ineligible_summary"] = Value::Array(
             grouped
                 .into_iter()
@@ -667,10 +666,30 @@ fn finish_repairs(
         .as_object_mut()
         .expect("store repair preview object")
         .remove("config_revision");
+    let mut limits = serde_json::Map::new();
     for key in REPAIR_ARRAYS {
         for row in preview[key].as_array_mut().into_iter().flatten() {
             *row = repair_row(row);
+            if let Some(class) = row["classification"].as_str()
+                && !limits.contains_key(class)
+            {
+                let limit = match class {
+                    "legacy_429_policy_refusal" => {
+                        "Legacy 429 policy: original body not retained; hidden contradictions cannot be ruled out. No new network verification."
+                    }
+                    "legacy_identity_evidence_normalization" => {
+                        "Ambiguous local legacy failure; cause unknown. No identity verification or credential repair."
+                    }
+                    _ => {
+                        "Retained positive submit-refusal classification; original body not retained. No new network verification."
+                    }
+                };
+                limits.insert(class.to_owned(), json!(limit));
+            }
         }
+    }
+    if !limits.is_empty() {
+        preview["evidence_limit"] = Value::Object(limits);
     }
     preview
 }
@@ -725,7 +744,7 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 "field": field,
                 "actionable_error": true,
                 "shipped_minepoa": shipped_minepoa,
-                "note": "Companion .origins.toml is invalid or does not match config.toml; inspect with `agmi config check` and repair or remove it with `agmi config apply --origins`.",
+                "note": "Saved .origins.toml is invalid or mismatched. Have its owner restore a valid companion before restarting or authorizing repair.",
             });
             push_unique_str(&mut report["issues"], "origin_policy_invalid");
             push_unique_str(
@@ -739,26 +758,20 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 report["operational_now"] = json!("degraded");
                 report["severity"] = json!("degraded");
             }
-            if report["intervention"]["unattended"] == true {
-                report["intervention"]["unattended"] = json!(false);
-                report["intervention"]["status"] = json!("operator_required");
-                report["intervention"]["reason"] = json!("origin_policy_invalid");
-                report["intervention"]["next_action"] = json!("repair_config");
-                report["operator_action_required"] = json!(true);
-            }
-            let fix_step = json!({
-                "kind": "instruction",
-                "disposition": "inspect",
-                "authorization_required": false,
-                "message": "Repair or remove the invalid .origins.toml companion with `agmi config apply --origins --expected-revision <file_revision> --expected-origins-revision <origins_file_revision>`."
+            let mut root = report["intervention"].take();
+            let mut controller = root["controller"].take();
+            controller["ready"] = json!(false);
+            controller["reason"] = json!("origin_policy_invalid");
+            controller["status"] = json!("operator_required");
+            controller["next_action"] = json!("repair_config");
+            controller["next_at"] = Value::Null;
+            report["intervention"] = json!({
+                "status":"operator_required","reason":"origin_policy_invalid","owner":"controller",
+                "unattended":false,"next_action":"repair_config","next_at":null,"retry_floor":null,
+                "observed_at":null,"evidence_fresh":null,"evidence":"local_only_not_a_success_guarantee",
+                "controller":controller,"lanes":root["lanes"]
             });
-            if let Some(actions) = report["next_actions"].as_array_mut() {
-                if !actions.contains(&fix_step) {
-                    actions.push(fix_step);
-                }
-            } else {
-                report["next_actions"] = json!([fix_step]);
-            }
+            report["operator_action_required"] = json!(true);
         }
         Ok(loaded) => {
             let runtime_matches = runtime_policy_revision
@@ -774,11 +787,7 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 if report["severity"] == "clear" {
                     report["severity"] = json!("warning");
                 }
-                let drift_note = if shipped_minepoa {
-                    "config.toml trusts multiple origins while .origins.toml is missing; failover stays primary-only. Inspect with `agmi config check`; recreate with `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing` or narrow origin trust."
-                } else {
-                    "config.toml trusts multiple origins while .origins.toml is missing; failover stays primary-only. Inspect with `agmi config check`; recreate with `agmi config apply --origins --expected-revision <file_revision> --expected-origins-revision missing` or narrow origin trust."
-                };
+                let drift_note = "Saved config trusts multiple origins but .origins.toml is missing. Saved policy is primary-only; review origin trust with the owner.";
                 report["origin_policy"] = json!({
                     "status": "warning",
                     "reason": "multi_origin_trust_without_companion",
@@ -821,11 +830,11 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                 if runtime_mismatch {
                     obj["reason"] = json!("origin_policy_reload_pending");
                     obj["note"] = json!(
-                        "On-disk .origins.toml revision differs from the running controller's loaded revision; the prior policy stays enforced until the next reload cycle or controller restart."
+                        "Saved .origins.toml differs from the last reported revision; runtime application unverified."
                     );
                 } else {
                     obj["note"] = json!(
-                        "Fallback origins are active for reads and pre-dispatch failover; uncertain writes are never replayed across origins."
+                        "Saved fallbacks cover reads and pre-dispatch failover only; no replay of uncertain writes. Runtime application unverified."
                     );
                 }
                 report["origin_policy"] = obj;
@@ -838,18 +847,11 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
                     }
                 }
                 let note = if runtime_mismatch {
-                    "On-disk primary-only policy revision differs from the running controller's loaded revision; the prior policy stays enforced until the next reload cycle or controller restart.".to_owned()
-                } else if shipped_minepoa && !loaded.configured {
-                    "Primary-only trust (avoids second-origin exposure); inspect with `agmi config check` or opt in to mirror failover for read/pre-dispatch resilience (never replaying uncertain writes) via `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing`.".to_owned()
-                } else if shipped_minepoa && loaded.configured {
-                    format!(
-                        "Companion .origins.toml has zero fallbacks (primary-only); inspect with `agmi config check` or enable mirror failover via `agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision {}`.",
-                        loaded.file_revision
-                    )
+                    "Saved primary-only policy differs from the last reported revision; runtime application unverified."
                 } else if loaded.configured {
-                    "Companion .origins.toml is present with zero fallback origins; primary-only operation is active.".to_owned()
+                    "Saved .origins.toml has zero fallbacks; primary-only policy. Runtime application unverified."
                 } else {
-                    "Only the canonical origin is authorized; primary-only operation is active (avoids multi-origin trust).".to_owned()
+                    "No saved companion; primary-only trust avoids second-origin exposure. Mirror optional, never replaying uncertain writes. Runtime application unverified."
                 };
                 let mut obj = json!({
                     "status": "disabled",
@@ -871,12 +873,23 @@ fn attach_origin_policy(path: &Path, config: &Config, report: &mut Value) {
             }
         }
     }
+    report["origin_policy"]["runtime_application"] = json!("unverified");
+}
+
+pub(crate) fn validate_repair_origins(path: &Path) -> anyhow::Result<()> {
+    let _guard = crate::admin::lock_config_directory(path)?;
+    Config::load_metadata(path)?
+        .load_origin_policy(path)
+        .map_err(|_| store::RefusalRecoveryError("origin_policy_invalid"))?;
+    Ok(())
 }
 
 pub fn check(path: &Path, repair: bool) -> Value {
     let repairs = match store::doctor_repairs(path, None) {
         Ok(preview) => finish_repairs(preview, repair, |preview| {
+            validate_repair_origins(path)?;
             lifecycle::with_repair_runtime(path, || {
+                validate_repair_origins(path)?;
                 let mut report = json!({});
                 report["repairs"] = store::doctor_repairs(path, Some(preview))?;
                 Ok(report)
@@ -893,7 +906,7 @@ pub fn check(path: &Path, repair: bool) -> Value {
             {
                 prelaunch_storms = storms;
             }
-            let checked = health::check(path, &current, health::Options::default())
+            let checked = health::check_for_doctor(path, &current)
                 .unwrap_or_else(|_| unknown_report("local_evidence_unavailable"));
             loaded_config = Some(current);
             checked
@@ -929,15 +942,31 @@ pub fn check(path: &Path, repair: bool) -> Value {
     if let Some(current) = &loaded_config {
         attach_origin_policy(path, current, &mut report);
     }
+    if let Some(count) = prelaunch_storms
+        .last()
+        .and_then(|row| row["corrupt_evidence_count"].as_u64())
+    {
+        report["prelaunch_corrupt_evidence_count"] = json!(count);
+        prelaunch_storms.pop();
+    }
     if !prelaunch_storms.is_empty() {
         report["prelaunch_storms"] = Value::Array(prelaunch_storms);
     }
-    if let Some(linger) = check_systemd_linger() {
-        report["linger"] = linger;
+    if cfg!(target_os = "linux")
+        && report["selected_image"]["ownership"] == "managed"
+        && report["selected_image"]["state"] == "observed"
+    {
+        report["supervision"] = json!("systemd_user");
+        if let Some(linger) = check_systemd_linger() {
+            report["linger"] = linger;
+        }
+        if let Some(autostart) = check_systemd_autostart() {
+            report["service_autostart"] = autostart;
+        }
+    } else {
+        report["supervision"] = json!("caller_managed");
     }
-    if let Some(autostart) = check_systemd_autostart() {
-        report["service_autostart"] = autostart;
-    }
+    health::finalize_diagnostics(&mut report);
     report
 }
 
@@ -1050,8 +1079,8 @@ fn parse_systemd_autostart_full(
     let service_active = service_parsed.is_some_and(|(active, _)| active);
     let state = service_parsed.map(|(_, s)| s);
     let timer_parsed = timer_stdout.and_then(parse_systemd_unit_active_state);
-    let timer_state = timer_parsed.filter(|(active, _)| *active).map(|(_, s)| s);
-    let timer_not_enabled = timer_state.is_some_and(|s| s != "enabled");
+    let timer_state = timer_parsed.map(|(_, s)| s);
+    let timer_not_enabled = timer_parsed.is_some_and(|(active, s)| active && s != "enabled");
     let has_dangling = !dangling_wants.is_empty();
     if !service_active && !timer_not_enabled && !has_dangling {
         return None;
@@ -1064,7 +1093,7 @@ fn parse_systemd_autostart_full(
             "agmi.service is active but UnitFileState is '{s}'; it will not auto-start after reboot"
         ));
     }
-    if let Some(t_state) = timer_state.filter(|s| *s != "enabled") {
+    if let Some(t_state) = timer_state.filter(|_| timer_not_enabled) {
         problems.push(format!(
             "agmi-health.timer is active but UnitFileState is '{t_state}'"
         ));
@@ -1082,12 +1111,17 @@ fn parse_systemd_autostart_full(
     } else if any_masked {
         format!("{} (unmask unit before enabling)", problems.join("; "))
     } else {
-        format!("{} (run `agmi service enable`)", problems.join("; "))
+        format!(
+            "{} (review with the installation owner)",
+            problems.join("; ")
+        )
     };
     let mut out = json!({
         "checked": true,
         "enabled": enabled,
+        "status": if enabled { "enabled" } else { "needs_review" },
         "unit_file_state": state.unwrap_or("unavailable"),
+        "timer_active": timer_parsed.map(|(active, _)| active),
         "note": note,
     });
     if let Some(t_state) = timer_state {
@@ -1139,6 +1173,70 @@ fn check_systemd_autostart() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_saved_policy_supersedes_any_lane_wait_even_when_unattended_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(crate::fs_util::origins_companion_path(&path), b"invalid [").unwrap();
+        for unattended in [Value::Null, json!(false), json!(true)] {
+            let mut report = unknown_report("local_evidence_unavailable");
+            report["intervention"] = json!({
+                "unattended":unattended,"owner":"judge","status":"automatic_recovery",
+                "reason":"read_backoff","next_at":123,"retry_floor":"server",
+                "next_observation":{"operation_id":123},"resolution":"polling_not_guaranteed",
+                "controller":{"owner":"managed","ready":true}
+            });
+            attach_origin_policy(&path, &Config::default(), &mut report);
+            health::finalize_diagnostics(&mut report);
+            compact_report(&mut report);
+            assert_eq!(
+                report["operator_decision"],
+                json!({"action":"act","scope":"controller",
+                "reason":"origin_policy_invalid","next_at":null})
+            );
+            let root = &report["intervention"];
+            assert_eq!(root["owner"], "controller");
+            assert_eq!(root["unattended"], false);
+            for key in ["next_at", "retry_floor", "next_observation", "resolution"] {
+                assert!(root[key].is_null(), "{key}");
+            }
+            assert_eq!(report["origin_policy"]["status"], "invalid");
+            assert_eq!(report["operator_action_required"], true);
+        }
+    }
+
+    #[test]
+    fn preview_reports_hidden_candidates_and_retained_legacy_evidence_without_authorizing_execution()
+     {
+        let mut preview = failed_repairs("unused", false);
+        preview["failure"] = Value::Null;
+        preview["eligible"] = Value::Array((1..=6).map(|id| json!({
+            "operation_id":id,"kind":"judge","classification":"legacy_429_policy_refusal",
+            "eligible":true,"applied":false,"reason":"eligible","retry_not_before":42
+        })).collect());
+        let mut report = unknown_report("local_evidence_unavailable");
+        report["repairs"] = finish_repairs(preview, false, |_| unreachable!());
+        compact_report(&mut report);
+        let repairs = &report["repairs"];
+        assert_eq!(repairs["counts"]["eligible"], 6);
+        assert_eq!(repairs["eligible_shown"], 4);
+        assert_eq!(repairs["eligible_omitted"], 2);
+        assert_eq!(repairs["eligible"][0]["retry_not_before"], 42);
+        assert!(
+            repairs["evidence_limit"]["legacy_429_policy_refusal"]
+                .as_str()
+                .unwrap()
+                .contains("hidden contradictions")
+        );
+        assert_eq!(repairs["execution_receipt_fits"], true);
+        let mut preview = failed_repairs("unused", false);
+        preview["failure"] = Value::Null;
+        preview["eligible"] = Value::Array(vec![Value::Null; REPAIR_ROW_BUDGET / 2 + 1]);
+        let repairs = finish_repairs(preview, false, |_| unreachable!());
+        assert!(repairs["failure"].is_null());
+        assert_eq!(repairs["execution_receipt_fits"], false);
+    }
 
     #[test]
     fn failed_scan_without_requested_repair_retains_failure_and_diagnostic_shape() {
@@ -1288,7 +1386,7 @@ mod tests {
             linked["note"]
                 .as_str()
                 .unwrap()
-                .contains("agmi service enable")
+                .contains("installation owner")
         );
 
         let enabled =
@@ -1533,9 +1631,8 @@ mod tests {
         assert_eq!(single_report["origin_policy"]["file_revision"], "missing");
         let single_note = single_report["origin_policy"]["note"].as_str().unwrap();
         assert!(
-            single_note.contains("inspect with `agmi config check`")
-                && single_note.contains("--expected-origins-revision missing")
-                && !single_note.contains("to restore"),
+            single_note.contains("No saved companion")
+                && single_note.contains("application unverified"),
             "{single_note}"
         );
 
@@ -1548,11 +1645,7 @@ mod tests {
         );
         let drift_note = drift_report["origin_policy"]["note"].as_str().unwrap();
         assert!(
-            drift_note.contains("Inspect with `agmi config check`")
-                && drift_note.contains(
-                    "agmi config apply --minepoa-mirror enable --expected-revision <file_revision> --expected-origins-revision missing"
-                )
-                && !drift_note.contains("Run `agmi config check` to restore"),
+            drift_note.contains(".origins.toml is missing") && drift_note.contains("primary-only"),
             "{drift_note}"
         );
 
@@ -1572,9 +1665,8 @@ mod tests {
         );
         let existing_note = existing_report["origin_policy"]["note"].as_str().unwrap();
         assert!(
-            existing_note.contains("inspect with `agmi config check`")
-                && existing_note.contains(&format!("--expected-origins-revision {expected_rev}"))
-                && !existing_note.contains("--expected-origins-revision missing"),
+            existing_note.contains("zero fallbacks")
+                && existing_note.contains("application unverified"),
             "{existing_note}"
         );
         assert!(
@@ -1590,7 +1682,7 @@ mod tests {
             existing_report["origin_policy"]["note"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("--expected-origins-revision {expected_rev}")),
+                .contains("zero fallbacks"),
             "note must stay within compact_origin_policy_summary length cap: {}",
             existing_report["origin_policy"]
         );

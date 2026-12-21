@@ -19,6 +19,14 @@ pub(crate) fn human(kind: &str, data: &Value) -> std::io::Result<()> {
 
 pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
     let mut out = String::new();
+    let diagnostic = matches!(
+        kind,
+        "health" | "health_summary" | "doctor" | "doctor_verbose" | "status" | "status_brief"
+    );
+    if diagnostic {
+        let at = data["sampled_at"].as_i64().or(data["checked_at"].as_i64());
+        common::render_operator(&mut out, data, &common::anchor_ui(at, ui));
+    }
     match kind {
         "health" => health::render_health(&mut out, data, ui),
         "health_summary" => health::render_health_summary(&mut out, data, ui),
@@ -54,6 +62,9 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "recovery_ack" => recover::render_recovery_ack(&mut out, data, ui),
         "recovery_triage" => recover::render_recovery_triage(&mut out, data, ui),
         "recovery_rebind" => recover::render_recovery_rebind(&mut out, data, ui),
+        "recovery_resolve" if data["target_request_attempted"].is_boolean() => {
+            recover::render_resolve(&mut out, data, ui);
+        }
         "releases_list" => update::render_releases_list(&mut out, data, ui),
         "releases_prune" => update::render_releases_prune(&mut out, data, ui),
         "simulate_answer" => simulate::render_simulate_answer(&mut out, data, ui),
@@ -65,7 +76,7 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
                 str_or(&data["run_mode"], "unknown")
             );
         }
-        "lane_show" | "lane_pause" | "lane_resume" => render_lane_control(&mut out, data),
+        "lane_show" | "lane_pause" | "lane_resume" => render_lane_control(&mut out, data, ui),
         "lane_webhook_test" => {
             let lane = str_or(&data["lane"], "?");
             let endpoint = str_or(&data["endpoint"], "?");
@@ -154,17 +165,39 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
             );
         }
         _ => {
-            let _ = writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(data).expect("JSON serializes")
-            );
+            if kind == "build_info" {
+                let _ = writeln!(
+                    out,
+                    "Build revision: {} (executable, not configuration)",
+                    str_or(&data["commit"], "unknown")
+                );
+            }
+            if matches!(
+                kind,
+                "config_check" | "config" | "config_apply" | "guidance_set" | "guidance"
+            ) {
+                out.push_str("File revision: saved bytes (edit token). Effective revision: configuration + guidance. Compare `agmi config check` with fresh `agmi status` effective_runtime.revision; per-call application unverified.\n");
+            }
+            if matches!(kind, "config_apply" | "guidance_set")
+                && data["saved"] == false
+                && let Some(fields) = data.as_object()
+            {
+                out.push_str("Dry run: snapshot validated only. No changes saved or applied.\n");
+                for (name, value) in fields {
+                    if name != "note" {
+                        let _ = writeln!(out, "{name}: {value}");
+                    }
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(data).expect("JSON serializes")
+                );
+            }
         }
     }
-    if !matches!(
-        kind,
-        "health" | "health_summary" | "doctor" | "doctor_verbose" | "status" | "status_brief"
-    ) {
+    if !diagnostic {
         render_actions(&mut out, &data["next_actions"], ui);
     }
     out
@@ -340,7 +373,7 @@ pub(super) fn sanitized_step(step: &Value) -> Value {
 pub(super) fn render_wait(until: &Value, ui: &Ui) -> String {
     match until.as_i64() {
         Some(dl) => format!(
-            "Wait until {} (Unix timestamp {dl}; reported deadline)",
+            "Retry eligible {} (not a promise of progress)",
             ui.format_ts(dl)
         ),
         None => "Retry time unknown; inspect local evidence.".to_owned(),
@@ -354,7 +387,118 @@ pub(super) fn render_actions(out: &mut String, actions: &Value, ui: &Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli_error::views::{self, HealthSummaryView};
+
+    #[test]
+    fn invalid_origin_policy_displaces_lane_wait_and_requires_owner_authorization() {
+        use crate::cli_error::{InvocationContext, diagnostics_for};
+        let mut report = json!({
+            "operator_decision":{"action":"act","scope":"controller","reason":"origin_policy_invalid","next_at":null},
+            "origin_policy":{"status":"invalid"},
+            "repair_requested":false, "repairs":{"eligible":[{"operation_id":4}]},
+            "intervention":{"controller":{"state":"running","run_mode":"continuous","ready":true}},
+            "work":{"answer":{"intervention":{"status":"automatic_recovery","next_at":20_000}}},
+            "next_actions":[{"kind":"wait","until":20_000}]
+        });
+        let path = std::path::Path::new("/selected/config.toml");
+        diagnostics_for(&mut report, Some(path), InvocationContext::Doctor);
+        let steps = &report["next_actions"];
+        assert_eq!(
+            steps[0]["argv"],
+            json!([
+                "agmi",
+                "--config",
+                "/selected/config.toml",
+                "config",
+                "check"
+            ])
+        );
+        assert_eq!(steps[0]["authorization_required"], false);
+        assert_eq!(steps[1]["authorization_required"], true);
+        let out = render_human("doctor", &report, &Ui::fixed(10_000));
+        assert!(
+            out.contains("restore or replace .origins.toml")
+                && out.contains("[explicit authorization required]"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("Retry eligible")
+                && !out.contains("--repair")
+                && !out.contains("config apply"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn doctor_reports_the_skipped_outcome_and_dangling_timer_without_a_second_preview() {
+        let row = json!({"operation_id":12,"classification":"legacy_429_policy_refusal","kind":"refusal"});
+        let mut skipped = row.clone();
+        skipped["reason"] = json!("refusal_recovery_conflict");
+        let report = json!({
+            "repair_requested":true,
+            "service_autostart":{"checked":true,"enabled":false,"unit_file_state":"enabled",
+                "timer_unit_file_state":"linked","dangling_wants_links":["agmi-health.timer"]},
+            "repairs":{"eligible":[row],"skipped":[skipped],"counts":{"eligible":1,"skipped":1},
+                "evidence_limit":{"legacy_429_policy_refusal":"No new network verification."},
+                "restoration":{"runtime":"unchanged","manager_action":"none"}}
+        });
+        let out = render_human("doctor", &report, &Ui::fixed(10_000));
+        assert!(
+            out.contains("Autostart: needs review · service=enabled · timer=linked"),
+            "{out}"
+        );
+        assert_eq!(out.matches("op #12").count(), 1, "{out}");
+        assert!(
+            out.contains("skipped: op #12") && out.contains("refusal_recovery_conflict"),
+            "{out}"
+        );
+        assert!(
+            out.contains("No new network verification.") && !out.contains("Restoration:"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn only_a_fresh_current_challenge_conflicts_with_a_confirmed_receipt() {
+        let ui = Ui::fixed(10_000);
+        let mut report = json!({
+            "current_epoch":{"epoch":44,"answered":false,"evidence_fresh":true},
+            "work":{"answer":{"model":{"state":"confirmed","scope":"current_work"}}}
+        });
+        assert!(render_human("status_brief", &report, &ui).contains("Disagreement:"));
+        report["work"]["answer"]["model"]["scope"] = json!("historical_epoch");
+        assert!(!render_human("status_brief", &report, &ui).contains("Disagreement:"));
+        report["work"]["answer"]["model"]["scope"] = json!("current_work");
+        report["current_epoch"]["evidence_fresh"] = json!(false);
+        assert!(!render_human("status_brief", &report, &ui).contains("Disagreement:"));
+    }
+
+    #[test]
+    fn skipped_recovery_and_uninitialized_triage_never_claim_new_evidence() {
+        let ui = Ui::fixed(1_700_000_000);
+        let out = render_human(
+            "recovery_resolve",
+            &json!({
+                "operation_id":31, "target_request_attempted":false, "skip_reason":"operation_poll",
+                "evidence":"retained_journal","active_restriction":"operation_poll","retry_at":1_700_000_060
+            }),
+            &ui,
+        );
+        assert!(
+            out.contains("Target request: skipped (operation_poll)")
+                && out.contains("Evidence: retained_journal")
+                && out.contains("retry eligible in 1m"),
+            "{out}"
+        );
+        let out = render_human(
+            "recovery_triage",
+            &json!({"journal_initialized":false,"total_unresolved":0}),
+            &ui,
+        );
+        assert!(
+            out.contains("journal not initialized") && !out.contains("clear"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn past_epoch_current_unbound_renders_past_label_not_current() {
@@ -395,11 +539,11 @@ mod tests {
             "healthy": false,
             "controller": {"component_state": "ok", "state": "running", "reload_blocked": false},
             "participation": {"status": "degraded_waiting_automatically", "wait_kind": "active_in_flight"},
+            "operator_decision":{"action":"wait","scope":"account","reason":"active_in_flight","next_at":null},
             "next_actions": [],
             "lanes": {}
         });
-        let view: HealthSummaryView = views::from_value(&data);
-        let headline = health::summary_binding_axis(&view, &Ui::fixed(10_000));
+        let headline = render_human("health_summary", &data, &Ui::fixed(10_000));
         assert!(
             headline.contains("Upstream request in flight"),
             "{headline}"
@@ -534,7 +678,7 @@ mod tests {
                         "linked_retry_ids": [2622],
                         "linked_retry_state": "confirmed"
                     }],
-                    "recovery_path": "Bound to a remote job_id/txid; controller polls automatically."
+                    "recovery_path": "Bound job(s) retired after 14d+ HTTP 404; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
                 },
                 "historical_bound": {
                     "count": 1,
@@ -562,7 +706,8 @@ mod tests {
             "{triage_out}"
         );
         assert!(
-            !triage_out.contains("controller polls automatically"),
+            !triage_out.contains("controller polls automatically")
+                && triage_out.contains("requires a stopped controller and writer ownership; network read, may write the journal, never replays"),
             "retired bound jobs must never claim automatic controller polling:\n{triage_out}"
         );
         assert!(
@@ -595,7 +740,7 @@ mod tests {
         });
         let triage_mixed_out = render_human("recovery_triage", &triage_mixed, &ui);
         assert!(
-            triage_mixed_out.contains("1 actively polled, 2 retired (14d 404)"),
+            triage_mixed_out.contains("1 poll-eligible, 2 retired (14d 404)"),
             "{triage_mixed_out}"
         );
 
@@ -770,6 +915,8 @@ mod tests {
 
         // U5: automatic linked Answer retry cooldown never shouts "operator action required".
         let retry_wait_summary = json!({
+            "operator_decision":{"action":"wait","scope":"answer","reason":"uncertain_answer_retry_delay","next_at":1_700_000_600},
+            "operator_action_required":false,
             "healthy": false,
             "sampled_at": 1_700_000_000,
             "checked_at": 1_700_000_000,
@@ -803,9 +950,9 @@ mod tests {
         });
         let retry_wait_out = render_human("health_summary", &retry_wait_summary, &ui);
         assert!(
-            retry_wait_out.contains("Automatic policy retry wait · next in 10m")
-                && retry_wait_out.contains("no operator action")
-                && !retry_wait_out.contains("operator action required"),
+            retry_wait_out.starts_with("WAIT · answer · uncertain_answer_retry_delay")
+                && retry_wait_out.contains("answer eligible in 10m")
+                && retry_wait_out.contains("operator_action_required=false"),
             "{retry_wait_out}"
         );
         assert!(
@@ -814,6 +961,7 @@ mod tests {
         );
 
         let retry_wait_health = json!({
+            "operator_decision":retry_wait_summary["operator_decision"],
             "healthy": false,
             "sampled_at": 1_700_000_000,
             "checked_at": 1_700_000_000,
@@ -827,7 +975,8 @@ mod tests {
         });
         let retry_wait_health_out = render_human("health", &retry_wait_health, &ui);
         assert!(
-            retry_wait_health_out.contains("Health: waiting on automatic policy retry")
+            retry_wait_health_out.starts_with("WAIT · answer · uncertain_answer_retry_delay")
+                && retry_wait_health_out.contains("answer eligible in 10m")
                 && !retry_wait_health_out.contains("attention required"),
             "{retry_wait_health_out}"
         );
@@ -1107,8 +1256,8 @@ mod tests {
         });
         let doctor_out = render_human("doctor", &doctor_policy, &ui);
         assert!(
-            doctor_out.contains("Origin fallback: enabled · 1 alternate origin (reads/pre-dispatch failover only; uncertain writes never replayed across origins)")
-                && doctor_out.contains("disk abcdef12 != running 12345678"),
+            doctor_out.contains("Origin fallback: saved enabled · 1 alternate origin (reads/pre-dispatch failover only; uncertain writes never replayed across origins)")
+                && doctor_out.contains("saved effective abcdef12 · last reported 12345678 · revisions differ; application unverified"),
             "{doctor_out}"
         );
     }
@@ -1232,7 +1381,6 @@ mod tests {
             })
         };
 
-        // Missing companion on shipped MinePOA uses `--expected-origins-revision missing`.
         let missing_out = render_human(
             "doctor",
             &base_doctor(json!({
@@ -1245,12 +1393,11 @@ mod tests {
             &ui,
         );
         assert!(
-            missing_out.contains("inspect with `agmi config check`")
-                && missing_out.contains("--expected-origins-revision missing"),
+            missing_out.contains("primary-only (no mirror required) · file revision missing")
+                && !missing_out.contains("config apply"),
             "{missing_out}"
         );
 
-        // Existing zero-fallback companion uses its actual file_revision (never `missing`).
         let rev = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
         let existing_out = render_human(
             "doctor",
@@ -1265,14 +1412,12 @@ mod tests {
             &ui,
         );
         assert!(
-            existing_out.contains("inspect with `agmi config check`")
-                && existing_out.contains(&format!("--expected-origins-revision {rev}"))
-                && !existing_out.contains("--expected-origins-revision missing"),
+            existing_out.contains("primary-only (companion present, zero fallbacks)")
+                && existing_out.contains(&format!("file revision {rev}"))
+                && !existing_out.contains("file revision missing"),
             "{existing_out}"
         );
 
-        // Multi-origin trust without companion describes `agmi config check` as read-only inspection
-        // and points to `agmi config apply ... --expected-origins-revision missing`.
         let drift_out = render_human(
             "doctor",
             &base_doctor(json!({
@@ -1286,11 +1431,11 @@ mod tests {
             &ui,
         );
         assert!(
-            drift_out.contains("inspect with `agmi config check`")
-                && drift_out.contains(
-                    "agmi config apply --minepoa-mirror enable --expected-revision <rev> --expected-origins-revision missing"
-                )
-                && !drift_out.contains("to restore"),
+            drift_out.contains(
+                "multiple origins trusted without .origins.toml; saved policy is primary-only"
+            ) && drift_out.contains("file revision missing")
+                && drift_out.contains("application unverified")
+                && !drift_out.contains("config apply"),
             "{drift_out}"
         );
     }
@@ -1582,8 +1727,8 @@ mod tests {
         });
         let hs_out = render_human("health_summary", &health_summary, &ui);
         assert!(
-            hs_out.contains("Observability: missing_usage_telemetry, slow_slot (max_slot=1m 35s, usage_coverage=partial (1/3)) (read-only; non-gating)")
-                && hs_out.contains("Network windows: primary only · 15m: #0 primary 9/10 ok [edge_unavailable=1] (<=250ms:8 250ms-1s:2) · 1h: #0 primary 39/40 ok [edge_unavailable=1] (<=250ms:35 250ms-1s:5)"),
+            hs_out.contains("Observability: missing_usage_telemetry, slow_slot (max_slot=1m 35s (slow_slot >=90s), usage_coverage=partial (1/3)) (read-only; non-gating)")
+                && hs_out.contains("Network windows: per-origin wire attempts (latency includes failures) · primary only · 15m: #0 primary 9/10 ok [edge_unavailable=1] (<=250ms:8 250ms-1s:2) · 1h: #0 primary 39/40 ok [edge_unavailable=1] (<=250ms:35 250ms-1s:5)"),
             "{hs_out}"
         );
 
@@ -1594,7 +1739,7 @@ mod tests {
         });
         let reads_out = render_human("reads", &reads, &ui);
         assert!(
-            reads_out.contains("Network windows: primary only · 15m: #0 primary 9/10 ok"),
+            reads_out.contains("Network windows: per-origin wire attempts (latency includes failures) · primary only · 15m: #0 primary 9/10 ok"),
             "{reads_out}"
         );
     }
@@ -1621,7 +1766,7 @@ mod tests {
         let hs_out = render_human("health_summary", &hs, &ui);
         assert!(
             hs_out.contains(
-                "Disposition:  dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
+                "Disposition: dispatch_in_flight=1 · review_or_blocking=2 · auto_wait=3 · retained_risk=4 (total=10)"
             ),
             "{hs_out}"
         );
@@ -1716,6 +1861,8 @@ mod tests {
             "recent": true,
             "requested_epochs": 2,
             "returned_epochs": 1,
+            "per_epoch_limit": 1,
+            "private": true,
             "epochs": [
                 {
                     "work_epoch": 42,
@@ -1737,7 +1884,8 @@ mod tests {
             recent_out.contains("Recent local epochs: 1/2 local work epoch(s)")
                 && recent_out.contains("work=42")
                 && recent_out.contains("page_rows=1")
-                && recent_out.contains("truncated (more: --before 99)")
+                && recent_out
+                    .contains("agmi epoch --work-epoch 42 --before 99 --limit 1 --private")
                 && recent_out.contains("answers=1 (dispatched=1, unsent=0)")
                 && recent_out.contains("highlights=[slow_slot]"),
             "{recent_out}"
@@ -1971,7 +2119,8 @@ mod tests {
             triage_out.contains("#2515 (unordered: timeout; 503:http_5xx(body:invalid_json))")
                 && !triage_out.contains("timeout -> 503")
                 && triage_out.contains("#2518 (HTTP 200 · outcome=included)")
-                && triage_out.contains("pollable bound ops incl. checkpoint receipts"),
+                && triage_out
+                    .contains("eligible follow-ups incl. checkpoint receipts, not active reads"),
             "{triage_out}"
         );
 
@@ -1996,9 +2145,8 @@ mod tests {
     fn v060_wave1_ox_fixes_restriction_banner_verbose_cap_logs_order_epoch_note_and_lock_error() {
         let ui = Ui::fixed(1_700_000_000);
 
-        // 1. Pure shared_server_restriction renders as upstream restriction (never Local/lane blocker),
-        //    while any operator_required degraded lane or unknown controller stays attention required.
         let full_report = json!({
+            "operator_decision":{"action":"monitor","scope":"account","reason":"shared_server_restriction","next_at":null},
             "healthy": false,
             "checked_at": 1_700_000_000,
             "current_epoch": 210,
@@ -2027,13 +2175,14 @@ mod tests {
         let summary_restricted = agmi::health::summary_report(&full_report);
         let restricted_out = render_human("health_summary", &summary_restricted, &ui);
         assert!(
-            restricted_out.contains("degraded (upstream restriction)")
-                && restricted_out.contains("Upstream retry restriction · automatic retry active")
+            restricted_out.starts_with("MONITOR · account · shared_server_restriction")
+                && !restricted_out.contains("automatic retry active")
                 && !restricted_out.contains("Local/lane blocker"),
             "{restricted_out}"
         );
 
         let mut auth_failed_report = full_report.clone();
+        auth_failed_report["operator_decision"] = json!({"action":"act","scope":"answer","reason":"read_authentication_failed","next_at":null});
         auth_failed_report["components"]["answer"]["state"] = json!("degraded");
         auth_failed_report["work"]["answer"]["intervention"] = json!({
             "status": "operator_required",
@@ -2042,7 +2191,7 @@ mod tests {
         let summary_auth_failed = agmi::health::summary_report(&auth_failed_report);
         let auth_failed_out = render_human("health_summary", &summary_auth_failed, &ui);
         assert!(
-            auth_failed_out.contains("attention required")
+            auth_failed_out.starts_with("ACT · answer · read_authentication_failed")
                 && !auth_failed_out.contains("automatic retry active"),
             "{auth_failed_out}"
         );
@@ -2052,7 +2201,7 @@ mod tests {
         let summary_unknown_ctrl = agmi::health::summary_report(&unknown_ctrl_report);
         let unknown_ctrl_out = render_human("health_summary", &summary_unknown_ctrl, &ui);
         assert!(
-            unknown_ctrl_out.contains("attention required")
+            unknown_ctrl_out.starts_with("MONITOR")
                 && !unknown_ctrl_out.contains("automatic retry active"),
             "{unknown_ctrl_out}"
         );

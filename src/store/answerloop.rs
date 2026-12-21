@@ -2419,8 +2419,12 @@ impl Store {
                     "incumbent_slot_id": r.get::<_, Option<i64>>(5)?,
                     "challenger_slot_id": r.get::<_, Option<i64>>(6)?,
                     "presentation_order": r.get::<_, Option<String>>(7)?,
-                    "requested_route": serde_json::from_str::<Value>(&req_raw).unwrap_or(Value::String(req_raw)),
-                    "observed_route": obs_raw.map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw))),
+                    "requested_route": serde_json::from_str::<Value>(&req_raw)
+                        .unwrap_or_else(|_| json!({"corrupt": true, "encoded_raw": req_raw})),
+                    "observed_route": obs_raw.map(|raw| {
+                        serde_json::from_str::<Value>(&raw)
+                            .unwrap_or_else(|_| json!({"corrupt": true, "encoded_raw": raw}))
+                    }),
                     "invocation_id": r.get::<_, String>(10)?,
                     "launch_at": r.get::<_, Option<i64>>(11)?,
                     "completed_at": r.get::<_, Option<i64>>(12)?,

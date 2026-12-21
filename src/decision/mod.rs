@@ -10,4 +10,6 @@ pub(crate) mod pacing;
 pub(crate) mod read_demand;
 pub(crate) mod rebind;
 pub(crate) mod reconciliation;
+pub(crate) mod spool_arbiter;
+pub(crate) mod store_control;
 pub(crate) mod update_policy;

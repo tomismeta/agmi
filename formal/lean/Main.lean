@@ -1273,6 +1273,201 @@ private def parseConcurrencyWindow (j : Json) : Except String Agmi.CircuitBreake
 private def encodeConcurrencyWindow (w : Agmi.CircuitBreaker.ConcurrencyWindow) : Json :=
   Json.arr #[encodeU8 w.limit, encodeU8 w.good, encodeOption encodeU64 w.lastCut]
 
+namespace SP
+
+open Agmi.SpoolArbiter
+
+private def parseEnum (values : Array α) (j : Json) : Except String α := do
+  let n := (← parseU8 j).val
+  if h : n < values.size then
+    pure values[n]
+  else
+    throw "invalid SP enum ordinal"
+
+private def parseIo : Json → Except String IoOutcome :=
+  parseEnum (α := IoOutcome) #[.durable, .notCreated, .visibleUncertain, .alreadyExists, .failedUnknown]
+
+private def parseCleanup : Json → Except String CleanupOutcome :=
+  parseEnum (α := CleanupOutcome) #[.unlinked, .alreadyAbsent, .synced, .failed, .uncertain]
+
+private def parseCleanupPhase : Json → Except String CleanupPhase :=
+  parseEnum (α := CleanupPhase) #[.live, .tombstoneDurable, .liveEntriesRemoved, .dependenciesRemoved,
+    .dependenciesSynced, .tombstoneRemoved]
+
+private def encodePhase (p : CleanupPhase) : Json :=
+  encodeU8 (match p with
+    | .live => 0
+    | .tombstoneDurable => 1
+    | .liveEntriesRemoved => 2
+    | .dependenciesRemoved => 3
+    | .dependenciesSynced => 4
+    | .tombstoneRemoved => 5)
+
+private def parseDeadline (j : Json) : Except String TimeBand := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 5 then
+      throw "SP deadline expects 5 elements"
+    let now ← parseU64 elems[0]!
+    let cutoff ← parseU64 elems[1]!
+    let expires ← parseU64 elems[2]!
+    let minClaim ← parseU64 elems[3]!
+    let remaining ← parseU64 elems[4]!
+    pure (timeBand now cutoff expires minClaim remaining)
+  | _ => throw "expected array for SP deadline"
+
+private def encodeTime (t : TimeBand) : Json :=
+  encodeU8 (match t with | .claimable => 0 | .pastClaimCutoff => 1 | .expired => 2)
+
+private def parseObs (j : Json)
+    (parseTime : Json → Except String TimeBand :=
+      parseEnum (α := TimeBand) #[.claimable, .pastClaimCutoff, .expired]) :
+    Except String Observation := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 12 then
+      throw "SP.Observation expects 12 elements"
+    let publication ← parseEnum (α := Publication)
+      #[.absent, .indexOnly, .visibleUncertain, .visibleDurable, .retired] elems[0]!
+    let arbiter ← parseEnum (α := Arbiter)
+      #[.missing, .void, .claim, .corrupt, .unreadable] elems[1]!
+    let binding ← parseEnum (α := ClaimBinding) #[.matching, .foreign, .unknown] elems[2]!
+    let waiter ← parseEnum (α := Waiter) #[.alive, .dead, .unknown] elems[3]!
+    let response ← parseEnum (α := ResponseObs)
+      #[.missing, .boundOnTime, .boundLate, .malformed, .unbound, .unreadable] elems[4]!
+    let terminal ← parseEnum (α := Terminal)
+      #[.none, .done, .late, .void, .abandoned, .corrupt] elems[5]!
+    let replay ← parseEnum (α := ReplayRelation) #[.identical, .different, .unknown] elems[6]!
+    let time ← parseTime elems[7]!
+    let policy ← parseEnum (α := TimeoutPolicy) #[.free, .hold] elems[8]!
+    let rootMatches ← parseBool elems[9]!
+    let requestMatches ← parseBool elems[10]!
+    let indexReadable ← parseBool elems[11]!
+    pure (Observation.mk publication arbiter binding waiter response terminal replay time
+      policy rootMatches requestMatches indexReadable)
+  | _ => throw "expected array for SP.Observation"
+
+private def encodeObs (o : Observation) : Json :=
+  Json.arr #[
+    encodeU8 (match o.publication with
+      | .absent => 0 | .indexOnly => 1 | .visibleUncertain => 2 | .visibleDurable => 3 | .retired => 4),
+    encodeU8 (match o.arbiter with
+      | .missing => 0 | .void => 1 | .claim => 2 | .corrupt => 3 | .unreadable => 4),
+    encodeU8 (match o.binding with | .matching => 0 | .foreign => 1 | .unknown => 2),
+    encodeU8 (match o.waiter with | .alive => 0 | .dead => 1 | .unknown => 2),
+    encodeU8 (match o.response with
+      | .missing => 0 | .boundOnTime => 1 | .boundLate => 2
+      | .malformed => 3 | .unbound => 4 | .unreadable => 5),
+    encodeU8 (match o.terminal with
+      | .none => 0 | .done => 1 | .late => 2 | .void => 3 | .abandoned => 4 | .corrupt => 5),
+    encodeU8 (match o.replay with | .identical => 0 | .different => 1 | .unknown => 2),
+    encodeTime o.time,
+    encodeU8 (match o.policy with | .free => 0 | .hold => 1),
+    Json.bool o.rootMatches, Json.bool o.requestMatches, Json.bool o.indexReadable]
+
+private def parseProtocolState (j : Json) : Except String ProtocolState := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 4 then
+      throw "SP.ProtocolState expects 4 elements"
+    let obs ← parseObs elems[0]!
+    let phase ← parseCleanupPhase elems[1]!
+    let everClaimed ← parseBool elems[2]!
+    let everVisible ← parseBool elems[3]!
+    pure { obs, phase, everClaimed, everVisible }
+  | _ => throw "expected array for SP.ProtocolState"
+
+private def parseEvent (j : Json) : Except String Agmi.SpoolArbiter.Event := do
+  match j with
+  | Json.arr elems =>
+    if elems.isEmpty then
+      throw "empty SP.Event"
+    match (← parseU8 elems[0]!).val, elems.size with
+    | 0, 4 => pure (.publish (← parseIo elems[1]!) (← parseU8 elems[2]!) (← parseU8 elems[3]!))
+    | 1, 2 => pure (.claim (← parseIo elems[1]!))
+    | 2, 2 => pure (.withdraw (← parseIo elems[1]!))
+    | 3, 1 => pure .respond
+    | 4, 1 => pure .collect
+    | 5, 1 => pure .crash
+    | 6, 1 => pure .timeout
+    | 7, 2 => pure (.recover (← parseBool elems[1]!))
+    | 8, 2 => pure (.cleanup (← parseCleanup elems[1]!))
+    | _, _ => throw "invalid SP.Event"
+  | _ => throw "expected array for SP.Event"
+
+private def encodeMeta (s : ProtocolState) : Json :=
+  let state := Json.arr #[encodeObs s.obs, encodePhase s.phase,
+    Json.bool s.everClaimed, Json.bool s.everVisible]
+  Json.arr #[state, Json.bool (supportedState s), Json.bool (notStarted s),
+    Json.bool (terminalFence s.obs), Json.str (toString (progressRank s.phase))]
+
+private def encodeCleanup (a : CleanupAction) : Json :=
+  let (code, next) : Fin 256 × Option CleanupPhase := match a with
+    | .advance p => (0, some p)
+    | .retrySamePhase => (1, none)
+    | .stopUncertain => (2, none)
+  Json.arr #[encodeU8 code, encodeOption encodePhase next]
+
+end SP
+
+private def encodeShift (s : Shift) : Json :=
+  let ord : Nat := match s with
+    | .exact => 0
+    | .uniform => 1
+    | .partialRefresh => 2
+    | .unsupported => 3
+  Json.arr #[Json.num ord]
+
+private def parseLaneGate (j : Json) : Except String Agmi.StoreControl.LaneGate := do
+  match j with
+  | Json.arr elems =>
+    if elems.size != 3 then
+      throw "SC.LaneGate expects 3 elements"
+    let device ← parseI64 elems[0]!
+    let liveDevice ← parseI64 elems[1]!
+    let inodeMatches ← parseBool elems[2]!
+    pure { device, liveDevice, inodeMatches }
+  | _ => throw "expected array for SC.LaneGate"
+
+private def encodeLaneCas (d : Agmi.StoreControl.LaneCasDecision) : Json :=
+  let code : Fin 256 := match d.outcome with
+    | .invalidRevision => 0
+    | .stale => 1
+    | .noop => 2
+    | .overflow => 3
+    | .committed => 4
+    | .commitUncertain => 5
+  Json.arr #[encodeU8 code, encodeI64 d.revision, Json.bool d.paused]
+
+private def parseSeal (j : Json) : Except String Agmi.StoreControl.SealObservation := do
+  match j with
+  | Json.arr elems =>
+    if elems.isEmpty then
+      throw "empty SC.SealObservation"
+    match (← parseU8 elems[0]!).val, elems.size with
+    | 0, 1 => pure .absent
+    | 1, 1 => pure .unreadable
+    | 2, 7 =>
+      let source ← parseI64 elems[1]!
+      let target ← parseOption parseI64 elems[2]!
+      let exactKeys ← parseBool elems[3]!
+      let evidenceValid ← parseBool elems[4]!
+      let tokenMatches ← parseBool elems[5]!
+      let complete ← parseBool elems[6]!
+      pure (.present { source, target, exactKeys, evidenceValid, tokenMatches, complete })
+    | _, _ => throw "invalid SC.SealObservation"
+  | _ => throw "expected array for SC.SealObservation"
+
+private def encodeSeal (a : Agmi.StoreControl.SealAdmissibility) : Json :=
+  let (code, complete, target) : Fin 256 × Option Bool × Option Agmi.Fairness.I64 := match a with
+    | .absent => (0, none, none)
+    | .unreadable => (1, none, none)
+    | .invalid => (2, none, none)
+    | .tokenMismatch c => (3, some c, none)
+    | .recoverable t => (4, none, some t)
+  Json.arr #[encodeU8 code, encodeOption Json.bool complete, encodeOption encodeI64 target,
+    Json.bool (Agmi.StoreControl.blocksCleanup a)]
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -1744,6 +1939,100 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
     let first ← parseOption parseU64 args[3]!
     let candidate ← parseOption parseU64 args[4]!
     pure (Json.bool (Agmi.CircuitBreaker.keepCandidate effect isFirst now first candidate))
+  | "SP.publish" =>
+    if args.size != 1 then
+      throw "SP.publish expects 1 argument"
+    let outcome ← SP.parseIo args[0]!
+    pure (encodeU8 (match Agmi.SpoolArbiter.classifyPublish outcome with
+      | .notStarted => 0 | .«await» => 1 | .unknown => 2))
+  | "SP.claim" =>
+    if args.size != 1 then
+      throw "SP.claim expects 1 argument"
+    let obs ← SP.parseObs args[0]! SP.parseDeadline
+    let code : Fin 256 := match Agmi.SpoolArbiter.claimAction obs with
+      | .publish => 0 | .confirmOwner => 1 | .tooLate => 2 | .gone => 3
+      | .lost => 4 | .conflict => 5 | .fault => 6
+    pure (Json.arr #[SP.encodeTime obs.time, encodeU8 code])
+  | "SP.withdraw" =>
+    if args.size != 2 then
+      throw "SP.withdraw expects 2 arguments"
+    let obs ← SP.parseObs args[0]!
+    let outcome ← SP.parseIo args[1]!
+    pure (encodeU8 (match Agmi.SpoolArbiter.withdrawAction obs outcome with
+      | .provenVoid => 0 | .claimedOrUncertain => 1 | .fault => 2))
+  | "SP.collect" =>
+    if args.size != 1 then
+      throw "SP.collect expects 1 argument"
+    let obs ← SP.parseObs args[0]!
+    pure (encodeU8 (match Agmi.SpoolArbiter.collectAction obs with
+      | .wait => 0 | .recordDone => 1 | .recordLate => 2 | .rejectUnknown => 3))
+  | "SP.replay" =>
+    if args.size != 1 then
+      throw "SP.replay expects 1 argument"
+    let obs ← SP.parseObs args[0]!
+    pure (encodeU8 (match Agmi.SpoolArbiter.replayAction obs with
+      | .acknowledge => 0 | .conflict => 1 | .void => 2 | .fault => 3 | .publish => 4))
+  | "SP.recover" =>
+    if args.size != 2 then
+      throw "SP.recover expects 2 arguments"
+    let obs ← SP.parseObs args[0]!
+    let confirmed ← parseBool args[1]!
+    pure (encodeU8 (match Agmi.SpoolArbiter.recoveryAction obs confirmed with
+      | .retain => 0 | .voidDead => 1 | .terminalizeLate => 2
+      | .abandonExpired => 3 | .quarantine => 4 | .refuse => 5))
+  | "SP.cleanup" =>
+    if args.size != 2 then
+      throw "SP.cleanup expects 2 arguments"
+    let phase ← SP.parseCleanupPhase args[0]!
+    let outcome ← SP.parseCleanup args[1]!
+    pure (SP.encodeCleanup (Agmi.SpoolArbiter.cleanupStep phase outcome))
+  | "SP.meta" =>
+    if args.size != 2 then
+      throw "SP.meta expects 2 arguments"
+    let state ← SP.parseProtocolState args[0]!
+    let event ← SP.parseEvent args[1]!
+    pure (SP.encodeMeta (Agmi.SpoolArbiter.stepTransition state event))
+  | "SC.anchor" =>
+    if args.size != 2 then
+      throw "SC.anchor expects 2 arguments"
+    let writer ← parseOption parseBool args[0]!
+    let admission ← parseOption parseBool args[1]!
+    pure (encodeShift (Agmi.StoreControl.classifyAnchorShift writer admission))
+  | "SC.lane" =>
+    if args.size != 8 then
+      throw "SC.lane expects 8 arguments"
+    let answer ← parseLaneGate args[0]!
+    let judge ← parseLaneGate args[1]!
+    let mine ← parseLaneGate args[2]!
+    let stateValid ← parseBool args[3]!
+    let shiftPermitted ← parseBool args[4]!
+    let parentMatches ← parseBool args[5]!
+    let bindingMatches ← parseBool args[6]!
+    let anchorsMatch ← parseBool args[7]!
+    pure (encodeShift (Agmi.StoreControl.classifyLaneShift
+      { answer, judge, mine, stateValid, shiftPermitted, parentMatches, bindingMatches, anchorsMatch }))
+  | "SC.combine" =>
+    if args.size != 3 then
+      throw "SC.combine expects 3 arguments"
+    let lane ← parseShift args[0]!
+    let anchor ← parseShift args[1]!
+    let version ← parseI64 args[2]!
+    pure (encodeShift (Agmi.StoreControl.combineSourceShifts lane anchor version))
+  | "SC.cas" =>
+    if args.size != 5 then
+      throw "SC.cas expects 5 arguments"
+    let revision ← parseI64 args[0]!
+    let paused ← parseBool args[1]!
+    let requested ← parseBool args[2]!
+    let tokenMatches ← parseBool args[3]!
+    let postCommitVerified ← parseBool args[4]!
+    pure (encodeLaneCas (Agmi.StoreControl.decideLaneCas
+      { revision, paused, requested, tokenMatches, postCommitVerified }))
+  | "SC.seal" =>
+    if args.size != 1 then
+      throw "SC.seal expects 1 argument"
+    let obs ← parseSeal args[0]!
+    pure (encodeSeal (Agmi.StoreControl.classifySealAdmissibility obs))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

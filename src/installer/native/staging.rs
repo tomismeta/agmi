@@ -291,12 +291,21 @@ pub(super) struct Request<'a> {
     pub(super) migration_only: bool,
     pub(super) migrate: bool,
     pub(super) proposal: Option<&'a str>,
-    pub(super) expected_token: Option<&'a str>,
-    pub(super) accept_risk_change: Option<&'a str>,
+    pub(super) approval: Option<(&'a str, crate::update::Approval)>,
     pub(super) force: bool,
     pub(super) drain_seconds: Option<u64>,
 }
 impl<'a> Request<'a> {
+    pub(super) fn expected_token(&self) -> Option<&str> {
+        self.approval
+            .as_ref()
+            .map(|(_, a)| a.expected_token.as_str())
+    }
+
+    pub(super) fn accept_risk_change(&self) -> Option<&str> {
+        self.approval.as_ref()?.1.accept_risk_change.as_deref()
+    }
+
     pub(super) fn parse(arguments: &'a [String]) -> Result<Self> {
         let action = arguments.first().context("missing action")?.as_str();
         let target = arguments.get(1).context("missing target")?.as_str();
@@ -309,8 +318,7 @@ impl<'a> Request<'a> {
             migration_only: false,
             migrate: false,
             proposal: None,
-            expected_token: None,
-            accept_risk_change: None,
+            approval: None,
             force: false,
             drain_seconds: None,
         };
@@ -344,25 +352,9 @@ impl<'a> Request<'a> {
                 "--proposal" if request.proposal.is_none() => {
                     request.proposal = Some(rest.next().context("missing proposal path")?);
                 }
-                "--expected-token" if request.expected_token.is_none() => {
-                    let token = rest.next().context("missing expected token")?;
-                    ensure!(
-                        token
-                            .strip_prefix("agmi.atomic-migration.v1:")
-                            .is_some_and(|hash| hex(hash, 64)),
-                        "invalid expected token"
-                    );
-                    request.expected_token = Some(token);
-                }
-                "--accept-risk-change" if request.accept_risk_change.is_none() => {
-                    let token = rest.next().context("missing risk approval")?;
-                    ensure!(
-                        token
-                            .strip_prefix("agmi.atomic-migration.v1:")
-                            .is_some_and(|hash| hex(hash, 64)),
-                        "invalid risk approval"
-                    );
-                    request.accept_risk_change = Some(token);
+                "--approval-file" if action == "activate" && request.approval.is_none() => {
+                    let path = rest.next().context("missing approval path")?;
+                    request.approval = Some((path, crate::update::read_approval(Path::new(path))?));
                 }
                 "--stopped" if matches!(action, "activate" | "update") && !stopped_seen => {
                     stopped_seen = true;
@@ -403,11 +395,7 @@ impl<'a> Request<'a> {
             "migration-only requires stopped activation"
         );
         ensure!(
-            (!request.migrate || !request.migration_only)
-                && (request.expected_token.is_none() || action == "activate")
-                && request
-                    .accept_risk_change
-                    .is_none_or(|token| request.expected_token == Some(token)),
+            !request.migration_only || (!request.migrate && request.approval.is_none()),
             "invalid migration request"
         );
         Ok(request)
@@ -444,12 +432,13 @@ pub(super) fn selected_replay_fence_capable(executable: &File, cancellable: bool
     }) || bound_dispute_capable(&executable_fd_path(executable), cancellable)
 }
 
-fn incoming_supports_drain_flags(binary: &Path) -> bool {
-    capture(Command::new(binary).args(["update", "--help"]), true).is_ok_and(|probe| {
-        probe.status.success()
-            && std::str::from_utf8(&probe.stdout)
-                .is_ok_and(|out| out.contains("--drain-seconds") && out.contains("--force"))
-    })
+fn incoming_update_help(binary: &Path) -> Option<String> {
+    let probe = capture(Command::new(binary).args(["update", "--help"]), true).ok()?;
+    if probe.status.success() {
+        String::from_utf8(probe.stdout).ok()
+    } else {
+        None
+    }
 }
 
 pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool) -> Result<Value> {
@@ -487,10 +476,13 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
     if request.migrate {
         command.arg("--migrate");
     }
-    if action == "update"
-        && (request.force || request.drain_seconds.is_some())
-        && incoming_supports_drain_flags(binary)
-    {
+    let drain = action == "update" && (request.force || request.drain_seconds.is_some());
+    let help = if drain || request.approval.is_some() {
+        incoming_update_help(binary).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if drain && help.contains("--drain-seconds") && help.contains("--force") {
         if request.force {
             command.arg("--force");
         }
@@ -498,17 +490,23 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
             command.args(["--drain-seconds", &secs.to_string()]);
         }
     }
-    for (flag, value) in [
-        ("--proposal", request.proposal),
-        ("--expected-token", request.expected_token),
-        ("--accept-risk-change", request.accept_risk_change),
-    ] {
-        if let Some(value) = value {
-            command.args([flag, value]);
-        }
+    if let Some(path) = request.proposal {
+        command.args(["--proposal", path]);
+    }
+    if let Some((path, _)) = &request.approval {
+        ensure!(
+            help.contains("--approval-file"),
+            crate::lifecycle::LifecycleError {
+                code: "update_private_approval_unsupported",
+                message: "The selected release cannot receive a private migration approval. No approval was sent.",
+            }
+        );
+        command.args(["--approval-file", path]);
     }
     let output = capture_tracked(&mut command, true, started).map_err(|error| {
-        if !*started
+        if error.is::<InstallerError>() {
+            error
+        } else if !*started
             && error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
@@ -522,14 +520,29 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
         }
     })?;
     if !output.status.success() {
-        // Preserve typed drain deferrals emitted by a drain-aware incoming binary
-        // instead of collapsing them into generic `installer_failed`.
-        for stream in [&output.stderr, &output.stdout] {
+        let mut malformed = 0usize;
+        let mut evidence = None;
+        let mut update = None;
+        let mut deferral = None;
+        for (stdout, stream) in [(false, &output.stderr), (true, &output.stdout)] {
             for line in stream.split(|byte| *byte == b'\n') {
-                if let Ok(value) = serde_json::from_slice::<Value>(line)
-                    && value["schema"] == "agmi.cli.v1"
-                    && value["type"] == "error"
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
+                    malformed += 1;
+                    continue;
+                };
+                if value["schema"] != "agmi.cli.v1" {
+                    continue;
+                }
+                if stdout
+                    && action == "update"
+                    && value["type"] == "update"
+                    && value["data"]["installation"].is_object()
                 {
+                    update = Some(value["data"].take());
+                } else if value["type"] == "error" && deferral.is_none() {
                     match value["error"]["code"].as_str() {
                         Some("update_deferred_active_answerloop") => {
                             let details = &value["error"]["details"];
@@ -547,49 +560,47 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
                                         || details["last_observed_run_deadline_at"].as_i64(),
                                     ),
                                 });
-                            return Err(crate::lifecycle::update_deferred_error_with_certainty(
-                                active,
-                                verified_current,
-                            ));
+                            deferral =
+                                Some(crate::lifecycle::update_deferred_error_with_certainty(
+                                    active,
+                                    verified_current,
+                                ));
                         }
                         Some("update_drain_check_unavailable") => {
-                            return Err(crate::lifecycle::LifecycleError {
+                            deferral = Some(crate::lifecycle::LifecycleError {
                                 code: "update_drain_check_unavailable",
                                 message: "Could not verify whether an AnswerLoop run is active (config or journal unreadable). Inspect host state or pass --force to override.",
                             }
                             .into());
+                        }
+                        Some("installer_failed") if !stdout && evidence.is_none() => {
+                            evidence = Some(installer_evidence(Some(&value["error"]["details"])));
                         }
                         _ => {}
                     }
                 }
             }
         }
-        // Newer update commands preserve partial activation in their stdout
-        // report even when subsequent diagnosis/repair exits unsuccessfully.
-        if let Ok(envelope) = serde_json::from_slice::<Value>(&output.stdout)
-            && action == "update"
-            && envelope["schema"] == "agmi.cli.v1"
-            && envelope["type"] == "update"
-            && envelope["data"]["installation"].is_object()
+        if malformed == 0
+            && let Some(error) = deferral
         {
-            let evidence = installer_evidence(Some(&envelope["data"]["installation"]));
-            if evidence["failure_code"] == "decision_required" {
-                return Ok(envelope["data"].clone());
-            }
-            if evidence["stage"] == "complete" && evidence["failure_code"] == "none" {
-                return Ok(envelope["data"].clone());
-            }
-            return Err(InstallerError { evidence }.into());
+            return Err(error);
         }
-        let evidence = output
-            .stderr
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find(|value| {
-                value["schema"] == "agmi.cli.v1" && value["error"]["code"] == "installer_failed"
-            })
-            .map(|value| installer_evidence(Some(&value["error"]["details"])))
-            .unwrap_or_else(|| installer_evidence(None));
+        if let Some(data) = update {
+            let installation = installer_evidence(Some(&data["installation"]));
+            if malformed == 0
+                && (installation["failure_code"] == "decision_required"
+                    || (installation["stage"] == "complete"
+                        && installation["failure_code"] == "none"))
+            {
+                return Ok(data);
+            }
+            evidence = Some(installation);
+        }
+        let mut evidence = evidence.unwrap_or_else(|| installer_evidence(None));
+        if malformed != 0 {
+            evidence["malformed_json_lines"] = json!(malformed);
+        }
         return Err(InstallerError { evidence }.into());
     }
     let mut envelope: Value =

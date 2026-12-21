@@ -146,7 +146,8 @@ impl Paths {
                 .join(config)
         };
         let parent = config.parent().ok_or_else(unsafe_file)?;
-        let parent = crate::fs_util::canonicalize_existing_prefix(parent);
+        let parent =
+            crate::fs_util::canonicalize_existing_prefix(parent).ok_or_else(unsafe_file)?;
         let name = config
             .file_name()
             .and_then(|name| name.to_str())
@@ -1470,8 +1471,38 @@ fn resume_inner(
         if status["current_credential_matches_registration"] == false {
             return Err(conflict());
         }
+        let (resume_plan, effects) = match status["stage"].as_str() {
+            Some("response_captured" | "created" | "configured") => (
+                "resumable_success",
+                json!([
+                    "validate the retained intent and complete successful response",
+                    "create-only local credential, identity metadata and network profile publication; no HTTP, proof search, init or participation"
+                ]),
+            ),
+            Some("rejected") => (
+                "resumable_rejection",
+                json!([
+                    "finalize the retained rejection locally with exit 0 and without publishing identity credentials",
+                    "no HTTP, proof search, init or participation"
+                ]),
+            ),
+            Some("clean") => (
+                "no_attempt",
+                json!([
+                    "no retained registration attempt is available to resume",
+                    "no HTTP, proof search, init or participation"
+                ]),
+            ),
+            _ => (
+                "unavailable",
+                json!([
+                    "retained registration state cannot be resumed locally without inspection",
+                    "no HTTP, proof search, init or participation"
+                ]),
+            ),
+        };
         return Ok(
-            json!({"stage":"plan","confirmed":false,"local_only":true,"status":status,"effects":["validate the retained intent and complete successful response","create-only local credential, identity metadata and network profile publication; no HTTP, proof search, init or participation"]}),
+            json!({"stage":"plan","confirmed":false,"local_only":true,"resume_plan":resume_plan,"status":status,"effects":effects}),
         );
     }
     let paths = Paths::new(config_path)?;

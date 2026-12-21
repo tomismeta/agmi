@@ -1146,7 +1146,8 @@ pub fn apply_with_guard(
         "revision":revision,"effective_revision":revision,
         "runtime_applied":null,"runtime_application":"unverified",
         "fence_acknowledged":false,
-        "note":"Saved desired configuration only, not a lane admission fence. Runtime status reports the effective loaded revision; dry-run validates a snapshot only."}),
+        "note":if dry_run { "Validated a configuration snapshot only; no changes or lane fence applied." }
+            else { "Saved desired configuration only, not a lane admission fence. Runtime status reports the effective loaded revision." }}),
     )
 }
 
@@ -1289,7 +1290,8 @@ pub fn apply_origins_with_guard(
         "runtime_applied": Value::Null,
         "runtime_application": "unverified",
         "fence_acknowledged": false,
-        "note": "Saved desired origin fallback policy only, not a lane admission fence. Runtime status reports the effective loaded policy revision; dry-run validates a snapshot only.",
+        "note": if dry_run { "Validated an origin fallback policy snapshot only; no changes or lane fence applied." }
+            else { "Saved desired origin fallback policy only, not a lane admission fence. Runtime status reports the effective loaded policy revision." },
     }))
 }
 
@@ -1538,7 +1540,8 @@ pub fn apply_minepoa_mirror_with_guard(
         "runtime_applied": Value::Null,
         "runtime_application": "unverified",
         "fence_acknowledged": false,
-        "note": "Saved desired MinePOA mirror policy only, not a lane admission fence. Runtime status reports the effective loaded policy revision; dry-run validates a snapshot only.",
+        "note": if dry_run { "Validated a MinePOA mirror policy snapshot only; no changes or lane fence applied." }
+            else { "Saved desired MinePOA mirror policy only, not a lane admission fence. Runtime status reports the effective loaded policy revision." },
     }))
 }
 fn model<'a>(config: &'a Config, kind: &str) -> Result<&'a crate::config::ModelConfig> {
@@ -1940,7 +1943,8 @@ pub fn guidance_set_with_guard(
         "candidate_config_file_revision":candidate_config_revision,
         "configured":configured || !dry_run,"runtime_applied":null,"runtime_application":"unverified",
         "fence_acknowledged":false,
-        "note":"Private guidance saved locally only; runtime status reports the effective loaded revision."}),
+        "note":if dry_run { "Validated a private guidance snapshot only; no changes applied." }
+            else { "Private guidance saved locally only; runtime status reports the effective loaded revision." }}),
     )
 }
 

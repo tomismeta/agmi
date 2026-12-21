@@ -56,7 +56,7 @@ pub(crate) enum SpoolCommand {
         spool_dir: Option<PathBuf>,
     },
     #[command(
-        about = "Perform a single non-looping wake check (exits 0 when work is ready, 15 when idle)"
+        about = "Check once: exit 0 for wake or requested wake_stuck; 15 for silent (not necessarily empty; JSON ok=false)"
     )]
     Poll {
         #[arg(long)]
@@ -66,7 +66,7 @@ pub(crate) enum SpoolCommand {
         wake_on_stuck: bool,
     },
     #[command(
-        about = "Atomically claim a request and write its private 0600 proof to --claim-file"
+        about = "Claim a request and write its private 0600 proof to --claim-file; --next can reconcile dead waiters even without a claim"
     )]
     Claim {
         #[arg(help = "Specific canonical UUIDv4 request ID (mutually exclusive with --next)")]
@@ -265,15 +265,23 @@ fn read_response_file(path: &PathBuf, spool_root: &Path) -> Result<String, Spool
     })
 }
 
-fn write_json_envelope(kind: &str, ok: bool, data: Value) -> i32 {
+fn write_stdout(
+    write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
+) -> Result<i32, SpoolError> {
+    let mut out = io::stdout().lock();
+    write(&mut out).and_then(|()| out.flush()).map_err(|err| {
+        SpoolError::internal("spool_stdout_failed", format!("stdout failed: {err}"))
+    })?;
+    Ok(SpoolExit::Ok.code())
+}
+
+fn write_line(line: std::fmt::Arguments<'_>) -> Result<i32, SpoolError> {
+    write_stdout(|out| writeln!(out, "{line}"))
+}
+
+fn write_json_envelope(kind: &str, ok: bool, data: Value) -> Result<i32, SpoolError> {
     let out = json!({"schema": SCHEMA, "ok": ok, "type": kind, "data": data});
-    if let Err(err) = writeln!(io::stdout().lock(), "{out}")
-        && err.kind() != io::ErrorKind::BrokenPipe
-    {
-        eprintln!("stdout write failed: {err}");
-        return SpoolExit::Internal.code();
-    }
-    SpoolExit::Ok.code()
+    write_line(format_args!("{out}"))
 }
 
 fn emit_error(err: &SpoolError, json_mode: bool) -> i32 {
@@ -369,21 +377,19 @@ fn run_unix(
             }
             let meta = spool::init_spool(&dir, settings)?;
             if json_mode {
-                Ok(write_json_envelope(
+                write_json_envelope(
                     "spool_init",
                     true,
                     json!({"spool_dir": dir.display().to_string(), "meta": meta}),
-                ))
+                )
             } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
+                write_line(format_args!(
                     "Initialized spool at {} (spool_id={}, slots={}, slot_on_timeout={})",
                     dir.display(),
                     meta.spool_id,
                     meta.slots,
                     meta.slot_on_timeout.as_str()
-                );
-                Ok(SpoolExit::Ok.code())
+                ))
             }
         }
         SpoolCommand::List { spool_dir } => {
@@ -391,29 +397,38 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             let report = spool.list()?;
             if json_mode {
-                Ok(write_json_envelope("spool_list", true, json!(report)))
-            } else {
-                let mut out = io::stdout().lock();
+                return write_json_envelope("spool_list", true, json!(report));
+            }
+            write_stdout(|out| {
                 if report.requests.is_empty() {
-                    let _ = writeln!(
+                    if report.corrupt_entries > 0 {
+                        return writeln!(
+                            out,
+                            "No readable active spool requests (claimed={}/{}, corrupt_entries={}).",
+                            report.active_claimed, report.slots, report.corrupt_entries
+                        );
+                    }
+                    return writeln!(
                         out,
                         "No active spool requests (claimed={}/{}).",
                         report.active_claimed, report.slots
                     );
-                } else {
-                    for item in &report.requests {
-                        let _ = writeln!(
-                            out,
-                            "{}  {:<7}  {:<18}  remaining={}s",
-                            item.request_id,
-                            item.task.as_str(),
-                            item.state,
-                            item.remaining_ms / 1000
-                        );
-                    }
                 }
-                Ok(SpoolExit::Ok.code())
-            }
+                for item in &report.requests {
+                    writeln!(
+                        out,
+                        "{}  {:<7}  {:<18}  remaining={}s",
+                        item.request_id,
+                        item.task.as_str(),
+                        item.state,
+                        item.remaining_ms / 1000
+                    )?;
+                }
+                if report.corrupt_entries > 0 {
+                    writeln!(out, "Warning: corrupt_entries={}", report.corrupt_entries)?;
+                }
+                Ok(())
+            })
         }
         SpoolCommand::Poll {
             spool_dir,
@@ -423,24 +438,28 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             let (exit, report) = spool.poll(*wake_on_stuck)?;
             if json_mode {
-                let write_rc =
-                    write_json_envelope("spool_poll", exit == SpoolExit::Ok, json!(report));
-                if write_rc != SpoolExit::Ok.code() {
-                    return Ok(write_rc);
-                }
+                write_json_envelope("spool_poll", exit == SpoolExit::Ok, json!(report))?;
             } else if exit == SpoolExit::Ok {
-                let mut out = io::stdout().lock();
                 if report.action == "wake" {
-                    let _ = writeln!(
-                        out,
-                        "wake request_id={} task={} remaining_ms={}",
+                    write_line(format_args!(
+                        "wake request_id={} task={} remaining_ms={} corrupt_entries={}",
                         report.request_id.as_deref().unwrap_or(""),
                         report.task.map_or("unknown", SpoolTask::as_str),
-                        report.remaining_ms.unwrap_or(0)
-                    );
+                        report.remaining_ms.unwrap_or(0),
+                        report.corrupt_entries
+                    ))?;
                 } else {
-                    let _ = writeln!(out, "wake_stuck stuck_claims={}", report.stuck_claims);
+                    write_line(format_args!(
+                        "wake_stuck stuck_claims={} corrupt_entries={}",
+                        report.stuck_claims, report.corrupt_entries
+                    ))?;
                 }
+            } else if report.corrupt_entries > 0 {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "spool corrupt_entries={}",
+                    report.corrupt_entries
+                );
             }
             Ok(exit.code())
         }
@@ -468,22 +487,21 @@ fn run_unix(
                 })?)
             };
             let report = spool.claim(selector, claim_file, worker)?;
-            if json_mode {
-                Ok(write_json_envelope("spool_claim", true, json!(report)))
+            let result = if json_mode {
+                write_json_envelope("spool_claim", true, json!(report))
             } else {
-                let line = serde_json::to_string(&report).map_err(|e| {
-                    SpoolError::internal("spool_serialize_failed", format!("serialize claim: {e}"))
-                })?;
-                if let Err(err) = writeln!(io::stdout().lock(), "{line}")
-                    && err.kind() != io::ErrorKind::BrokenPipe
-                {
-                    return Err(SpoolError::internal(
-                        "spool_stdout_failed",
-                        format!("write claim output: {err}"),
-                    ));
-                }
-                Ok(SpoolExit::Ok.code())
-            }
+                write_stdout(|out| {
+                    serde_json::to_writer(&mut *out, &report).map_err(io::Error::other)?;
+                    writeln!(out)
+                })
+            };
+            result.map_err(|mut err| {
+                err.message.push_str(&format!(
+                    "; a published claim may already exist for {}. Keep the claim file and check spool list before retrying.",
+                    report.request_id
+                ));
+                err
+            })
         }
         SpoolCommand::Show {
             id,
@@ -493,19 +511,16 @@ fn run_unix(
             let dir = resolve_dir(spool_dir.as_ref(), default_root_spool)?;
             let spool = SpoolDir::open(&dir)?;
             let bytes = spool.show(id, claim_file)?;
-            let mut out = io::stdout().lock();
             if json_mode {
                 let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
                     SpoolError::internal("spool_request_corrupt", format!("parse request: {e}"))
                 })?;
-                Ok(write_json_envelope("spool_show", true, val))
+                write_json_envelope("spool_show", true, val)
             } else {
-                out.write_all(&bytes)
-                    .and_then(|()| out.write_all(b"\n"))
-                    .map_err(|e| {
-                        SpoolError::internal("spool_stdout_failed", format!("write stdout: {e}"))
-                    })?;
-                Ok(SpoolExit::Ok.code())
+                write_stdout(|out| {
+                    out.write_all(&bytes)?;
+                    writeln!(out)
+                })
             }
         }
         SpoolCommand::Needed { id, spool_dir } => {
@@ -513,11 +528,11 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             spool.needed(id)?;
             if json_mode {
-                Ok(write_json_envelope(
+                write_json_envelope(
                     "spool_needed",
                     true,
                     json!({"request_id": id, "needed": true}),
-                ))
+                )
             } else {
                 Ok(SpoolExit::Ok.code())
             }
@@ -536,7 +551,7 @@ fn run_unix(
             let artifact = read_response_file(response_file, &dir)?;
             let record = spool.respond(id, claim_file, artifact, *tools_used, run_id.clone())?;
             if json_mode {
-                Ok(write_json_envelope(
+                write_json_envelope(
                     "spool_respond",
                     true,
                     json!({
@@ -545,15 +560,12 @@ fn run_unix(
                         "response_sha256": record.response_sha256,
                         "tools_used": record.tools_used,
                     }),
-                ))
+                )
             } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
+                write_line(format_args!(
                     "Recorded response for {} (sha256={})",
-                    record.request_id,
-                    record.response_sha256
-                );
-                Ok(SpoolExit::Ok.code())
+                    record.request_id, record.response_sha256
+                ))
             }
         }
         SpoolCommand::Fail {
@@ -566,7 +578,7 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             let record = spool.fail(id, claim_file, reason.clone())?;
             if json_mode {
-                Ok(write_json_envelope(
+                write_json_envelope(
                     "spool_fail",
                     true,
                     json!({
@@ -574,15 +586,13 @@ fn run_unix(
                         "fail_reason": record.fail_reason,
                         "response_sha256": record.response_sha256,
                     }),
-                ))
+                )
             } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
+                write_line(format_args!(
                     "Recorded failure for {} (reason={})",
                     record.request_id,
                     record.fail_reason.as_deref().unwrap_or("")
-                );
-                Ok(SpoolExit::Ok.code())
+                ))
             }
         }
         SpoolCommand::Abandon {
@@ -594,10 +604,9 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             let tomb = spool.abandon(id, *confirm)?;
             if json_mode {
-                Ok(write_json_envelope("spool_abandon", true, json!(tomb)))
+                write_json_envelope("spool_abandon", true, json!(tomb))
             } else {
-                let _ = writeln!(io::stdout().lock(), "Abandoned spool request {id}.");
-                Ok(SpoolExit::Ok.code())
+                write_line(format_args!("Abandoned spool request {id}."))
             }
         }
         SpoolCommand::Repair { spool_dir } => {
@@ -605,17 +614,17 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             let report = spool.repair()?;
             if json_mode {
-                Ok(write_json_envelope("spool_repair", true, json!(report)))
+                write_json_envelope("spool_repair", true, json!(report))
             } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "Spool repair complete (responses={}, voids={}, unclaimed={}, abandoned={}).",
+                write_line(format_args!(
+                    "Spool repair complete (responses={}, voids={}, unclaimed={}, abandoned={}, repaired_orphans={}, corrupt_entries={}).",
                     report.terminalized_responses,
                     report.terminalized_voids,
                     report.voided_unclaimed,
-                    report.expired_abandoned
-                );
-                Ok(SpoolExit::Ok.code())
+                    report.expired_abandoned,
+                    report.repaired_orphans,
+                    report.corrupt_entries
+                ))
             }
         }
         SpoolCommand::Gc { spool_dir } => {
@@ -627,16 +636,12 @@ fn run_unix(
                 TMP_GC_MIN_AGE_SECONDS,
             )?;
             if json_mode {
-                Ok(write_json_envelope("spool_gc", true, json!(report)))
+                write_json_envelope("spool_gc", true, json!(report))
             } else {
-                let _ = writeln!(
-                    io::stdout().lock(),
+                write_line(format_args!(
                     "Spool GC complete (pruned_ids={}, pruned_tmp={}, retained_tombstones={}).",
-                    report.pruned_ids,
-                    report.pruned_tmp,
-                    report.retained_tombstones
-                );
-                Ok(SpoolExit::Ok.code())
+                    report.pruned_ids, report.pruned_tmp, report.retained_tombstones
+                ))
             }
         }
         SpoolCommand::Health { spool_dir } => {
@@ -644,7 +649,7 @@ fn run_unix(
             let spool = SpoolDir::open(&dir)?;
             let report = spool.health()?;
             if json_mode {
-                Ok(write_json_envelope("spool_health", true, json!(report)))
+                write_json_envelope("spool_health", true, json!(report))
             } else {
                 let unclaimed_suffix = if report.oldest_unclaimed_age_s.is_empty() {
                     String::new()
@@ -656,8 +661,7 @@ fn run_unix(
                         .collect();
                     format!(", oldest_unclaimed={}", parts.join(" "))
                 };
-                let _ = writeln!(
-                    io::stdout().lock(),
+                write_line(format_args!(
                     "Spool {} (slots={}, active_requests={}, active_claims={}, stuck_claims={}, corrupt={}{})",
                     report.spool_id,
                     report.slots,
@@ -666,8 +670,7 @@ fn run_unix(
                     report.stuck_claims,
                     report.corrupt_entries,
                     unclaimed_suffix
-                );
-                Ok(SpoolExit::Ok.code())
+                ))
             }
         }
     }

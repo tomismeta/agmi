@@ -37,6 +37,7 @@ fn format_http_category(status: Option<u64>, category: &str) -> String {
 fn read_floor_source_label(source: &str) -> Option<&'static str> {
     Some(match source {
         "operation_cadence" => "operation cadence",
+        "operation_backoff" => "operation retry floor",
         "reconciliation_service" => "reconciliation service",
         "server_restriction" => "server restriction",
         "read_backoff" => "local backoff",
@@ -160,9 +161,15 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
             next_at > ui.now_unix || row.effective_due_in_seconds.is_some_and(|secs| secs > 0);
         let floor_note = is_future
             .then(|| {
-                row.floor_source
-                    .as_deref()
-                    .and_then(read_floor_source_label)
+                if row.confirmed_finality == Some(true)
+                    && row.floor_source.as_deref() == Some("operation_cadence")
+                {
+                    Some("checkpoint poll cadence")
+                } else {
+                    row.floor_source
+                        .as_deref()
+                        .and_then(read_floor_source_label)
+                }
             })
             .flatten();
         let note = match (base_note, floor_note) {
@@ -215,6 +222,13 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
     if let Some(activity) = &view.request_activity {
         render_request_activity(out, activity, ui);
     }
+    if view.request_activity.is_none() {
+        let _ = writeln!(out, "Read pressure: unavailable (no recorded telemetry).");
+    }
+    let _ = writeln!(
+        out,
+        "Read schedule: advisory idle wakes and historical rechecks; omitted when unavailable or empty. Eligibility is not a dispatch promise."
+    );
     if !view.read_schedule.is_empty() {
         let mut idle_parts = Vec::new();
         let mut hist_parts = Vec::new();
@@ -225,7 +239,7 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
             let hist = row
                 .historical_count
                 .filter(|&n| n > 0)
-                .map(|n| format!(" hist={n}"))
+                .map(|n| format!(" historical={n}"))
                 .unwrap_or_default();
             if let Some(wake_at) = row.wake_at {
                 let paired = if row.paired == Some(true) {
@@ -404,6 +418,7 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
         let _ = write!(out, " · polling inactive");
     }
     let _ = writeln!(out, ")");
+    let mut shown = 0;
     for row in bg
         .iter()
         .copied()
@@ -411,13 +426,14 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
         .take(3)
     {
         render_read_row(out, row, ui);
+        shown += 1;
     }
     let _ = writeln!(
         out,
         "  {}",
         ui.dim(&format!(
-            "Re-run with --all to list all {} background operation reads.",
-            bg.len()
+            "{shown} sample rows shown · {} omitted. Re-run with --all to list all {} background operation reads.",
+            bg.len() - shown, bg.len()
         ))
     );
 }

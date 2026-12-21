@@ -251,16 +251,11 @@ pub(in super::super) fn managed_overlap_config_path(
     }
     let canon = match crate::config::Config::load_metadata(&canonical_cfg) {
         Ok(c) => c,
-        // Ambiguous canonical managed config fails closed by enforcing managed overlap.
         Err(_) => return Ok(Some(canonical_cfg)),
     };
     let same_account = canon.network.chain == config.network.chain
         && canon.network.address == config.network.address;
-    let same_state = resolve_missing(&canon.state_dir)
-        .ok()
-        .zip(resolve_missing(&config.state_dir).ok())
-        .is_some_and(|(a, b)| a == b);
-    if same_account || same_state {
+    if same_account || resolve_missing(&canon.state_dir)? == resolve_missing(&config.state_dir)? {
         Ok(Some(canonical_cfg))
     } else {
         Ok(None)
@@ -756,6 +751,7 @@ impl Installation {
         let result = (|| {
             checkpoint()?;
             if intent.runtime == "active" {
+                crate::doctor::validate_repair_origins(&self.config)?;
                 let _stop_exclusion = self.acquire_stop_exclusion().inspect_err(|_| {
                     failure = Some("repair_runtime_unavailable");
                 })?;

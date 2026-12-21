@@ -98,13 +98,14 @@ impl OmpSession {
         }
     }
 
-    pub(super) async fn stop_and_observe(&mut self) -> bool {
+    pub(super) async fn stop_and_observe(&mut self) {
         self.stdin.take();
-        let stopped = self.child.stop_and_observe().await;
+        if !self.child.stop_and_observe().await {
+            eprintln!("agmi: could not confirm OMP process exit after termination");
+        }
         if let Some(task) = self.stderr.take() {
             task.abort();
         }
-        stopped
     }
 
     async fn read_line(&mut self, limit: usize, eof_code: &'static str) -> Result<Vec<u8>> {
@@ -533,6 +534,8 @@ pub(super) async fn dispatch(
     model: &ModelConfig,
     invocation_id: &str,
     deadline: ExecutionDeadline,
+    admit_before: Option<std::time::Instant>,
+    guards: impl Send,
 ) -> Result<DispatchOutcome> {
     let (provider_ref, model_ref) = model
         .omp_selection()
@@ -545,7 +548,21 @@ pub(super) async fn dispatch(
             .stdin
             .as_mut()
             .ok_or_else(|| native_failure(PIPE_FAILED))?;
-        let write_fut = write_line(stdin, &session.dispatch_line);
+        let write_fut = async {
+            let _guards = guards;
+            let write = write_line(stdin, &session.dispatch_line);
+            let Some(before) = admit_before else {
+                return write.await;
+            };
+            if std::time::Instant::now() >= before {
+                return Err(not_started("model_launch_no_longer_current"));
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(before.into()) => Err(native_failure("model_launch_no_longer_current")),
+                result = write => result,
+            }
+        };
         let read_fut = read_bounded_line(&mut session.stdout, 2 * 1024 * 1024, PIPE_FAILED);
         tokio::pin!(write_fut, read_fut);
         let mut write_done = false;
@@ -554,7 +571,12 @@ pub(super) async fn dispatch(
             tokio::select! {
                 res = &mut write_fut, if !write_done => {
                     write_done = true;
-                    write_failed = res.is_err();
+                    if let Err(error) = res {
+                        if failure_code(&error) != PIPE_FAILED {
+                            return Err(error);
+                        }
+                        write_failed = true;
+                    }
                 }
                 res = &mut read_fut => break res?,
                 res = async { session.stderr.as_mut().expect("guarded").await }, if session.stderr.is_some() => {
@@ -600,7 +622,7 @@ pub(super) async fn cleanup(mut session: OmpSession, deadline: ExecutionDeadline
     let grace =
         Duration::from_millis(250).min(deadline.at.saturating_duration_since(Instant::now()));
     if grace.is_zero() || !matches!(timeout(grace, session.child.wait()).await, Ok(Ok(_))) {
-        let _ = session.stop_and_observe().await;
+        session.stop_and_observe().await;
     }
     drop(session);
 }

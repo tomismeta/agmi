@@ -218,7 +218,7 @@ enum FlightProcess {
         protocol: NativeProtocol,
         input: Vec<u8>,
     },
-    Omp(Box<omp::OmpSession>),
+    Omp(Box<omp::OmpSession>, Option<std::time::Instant>),
     Spool(Box<spool::ActiveSpool>),
 }
 pub(crate) struct InferenceFlight {
@@ -647,7 +647,40 @@ impl PreflightFlight {
     pub fn preflight_started_at(&self) -> i64 {
         self.started_at
     }
-    pub async fn collect(mut self) -> PreflightCompletion {
+    pub async fn collect(self) -> PreflightCompletion {
+        self.collect_with_reserved(None).await
+    }
+
+    pub(crate) fn collect_for_host(
+        self,
+        config_path: &Path,
+        config: &crate::config::Config,
+    ) -> impl Future<Output = PreflightCompletion> + use<> {
+        let paths = matches!(self.process, PreflightProcess::Spool).then(|| {
+            (
+                config_path.to_owned(),
+                config.network.credential_file.clone(),
+                config.state_dir.clone(),
+            )
+        });
+        async move {
+            let reserved = paths
+                .as_ref()
+                .map(
+                    |(config_path, credential_file, state_dir)| crate::fs_util::ReservedContext {
+                        config_path,
+                        credential_file,
+                        state_dir,
+                    },
+                );
+            self.collect_with_reserved(reserved.as_ref()).await
+        }
+    }
+
+    pub(super) async fn collect_with_reserved(
+        mut self,
+        reserved: Option<&crate::fs_util::ReservedContext<'_>>,
+    ) -> PreflightCompletion {
         let facts = evidence(NativePhase::Preflight, Some(self.started_at), None);
         let deadline = self.deadline;
         let policy = self.request.policy_prompt();
@@ -745,6 +778,7 @@ impl PreflightFlight {
                         &self.prompt,
                         &self.invocation_id,
                         self.execution_deadline,
+                        reserved,
                     )?;
                     Some(PendingTransport::Spool(Box::new(pending)))
                 }
@@ -784,7 +818,7 @@ impl PreflightFlight {
                     PreflightProcess::Hermes(child) => drop(child),
                     PreflightProcess::Omp(mut session) => {
                         if tokio::time::Instant::now() < deadline {
-                            let _ = session.stop_and_observe().await;
+                            session.stop_and_observe().await;
                         }
                         drop(session);
                     }
@@ -866,16 +900,25 @@ impl PendingLaunch {
     pub(crate) fn has_live_preflight_child(&self) -> bool {
         matches!(self.transport, PendingTransport::Omp(_))
     }
+    #[cfg(test)]
     pub fn start(self, deadline: ExecutionDeadline) -> InferenceStart {
-        self.start_inner(deadline, true)
+        self.start_inner(deadline, true, None)
+    }
+    pub(crate) fn start_before(
+        self,
+        deadline: ExecutionDeadline,
+        admit_before: std::time::Instant,
+    ) -> InferenceStart {
+        self.start_inner(deadline, true, Some(admit_before))
     }
     pub fn start_with_launch_deadline(self, deadline: ExecutionDeadline) -> InferenceStart {
-        self.start_inner(deadline, false)
+        self.start_inner(deadline, false, None)
     }
     fn start_inner(
         self,
         deadline: ExecutionDeadline,
         require_pending_match: bool,
+        admit_before: Option<std::time::Instant>,
     ) -> InferenceStart {
         let PendingLaunch {
             transport,
@@ -916,7 +959,7 @@ impl PendingLaunch {
                     )));
                 }
                 InferenceStart::Started(Box::new(InferenceFlight {
-                    process: FlightProcess::Omp(session),
+                    process: FlightProcess::Omp(session, admit_before),
                     model,
                     request,
                     invocation_id,
@@ -940,7 +983,8 @@ impl PendingLaunch {
                 }
                 #[cfg(unix)]
                 {
-                    match spool::publish(*pending, &request, &invocation_id, deadline) {
+                    match spool::publish(*pending, &request, &invocation_id, deadline, admit_before)
+                    {
                         Ok(active) => InferenceStart::Started(Box::new(InferenceFlight {
                             process: FlightProcess::Spool(Box::new(active)),
                             model,
@@ -1055,7 +1099,13 @@ impl PendingLaunch {
                         &request,
                     )));
                 }
-                match spawn_native(&executable, arg0.as_deref(), &args, &scratch.0) {
+                match spawn_native_before(
+                    &executable,
+                    arg0.as_deref(),
+                    &args,
+                    &scratch.0,
+                    admit_before,
+                ) {
                     Ok(child) => InferenceStart::Started(Box::new(InferenceFlight {
                         process: FlightProcess::Native {
                             child: Box::new(child),
@@ -1091,14 +1141,27 @@ impl InferenceFlight {
     pub(crate) async fn receive(self) -> ReceivedInference {
         let (sender, mut receiver) = tokio::sync::oneshot::channel();
         let wake = tokio::sync::Notify::new();
-        self.receive_into(sender, &wake).await;
+        self.receive_into(sender, &wake, ()).await;
         receiver.try_recv().expect("receive_into always publishes")
     }
 
-    pub(crate) async fn receive_into(
+    pub(crate) fn spawn_receiver(
+        self,
+        sender: tokio::sync::oneshot::Sender<ReceivedInference>,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+        guards: impl Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let handoff = matches!(self.process, FlightProcess::Omp(..)).then_some(guards);
+        tokio::spawn(async move {
+            self.receive_into(sender, &wake, handoff).await;
+        })
+    }
+
+    async fn receive_into(
         self,
         sender: tokio::sync::oneshot::Sender<ReceivedInference>,
         wake: &tokio::sync::Notify,
+        guards: impl Send,
     ) {
         let InferenceFlight {
             process,
@@ -1165,10 +1228,11 @@ impl InferenceFlight {
                     wake.notify_one();
                 }
             }
-            FlightProcess::Omp(mut session) => {
+            FlightProcess::Omp(mut session, admit_before) => {
                 if deadline.remaining_before_spawn().is_none() {
                     let requested_at = now();
                     session.request_kill();
+                    drop(guards);
                     facts.cancellation = CancellationEvidence {
                         requested_at: Some(requested_at),
                         local_process_stop: LocalProcessStop::Unknown,
@@ -1185,12 +1249,21 @@ impl InferenceFlight {
                         ),
                     )));
                     wake.notify_one();
-                    let _ = session.stop_and_observe().await;
+                    session.stop_and_observe().await;
                     drop(session);
                     drop(scratch);
                     return;
                 }
-                match omp::dispatch(&mut session, &model, &invocation_id, deadline).await {
+                match omp::dispatch(
+                    &mut session,
+                    &model,
+                    &invocation_id,
+                    deadline,
+                    admit_before,
+                    guards,
+                )
+                .await
+                {
                     Ok(omp::DispatchOutcome::Terminal(received)) => {
                         // Publish the immutable terminal BEFORE awaiting bounded cleanup so
                         // shutdown during child exit can never lose an already-received answer.
@@ -1222,6 +1295,9 @@ impl InferenceFlight {
                     Err(error) => {
                         let requested_at = now();
                         session.request_kill();
+                        if !execution_may_have_started(&error) {
+                            facts.inference_spawned_at = None;
+                        }
                         facts.cancellation = CancellationEvidence {
                             requested_at: Some(requested_at),
                             local_process_stop: LocalProcessStop::Unknown,
@@ -1237,7 +1313,7 @@ impl InferenceFlight {
                             deadline,
                         }));
                         wake.notify_one();
-                        let _ = session.stop_and_observe().await;
+                        session.stop_and_observe().await;
                         drop(session);
                         drop(scratch);
                     }

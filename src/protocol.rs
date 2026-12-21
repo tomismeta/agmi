@@ -1101,13 +1101,15 @@ impl Protocol {
         } else {
             routing_kernel::RequestKind::ReadNonGet
         };
+        let effect_allowed = || {
+            plan.effect_cutoff
+                .as_ref()
+                .is_none_or(EffectDispatchCutoff::allows_send)
+        };
         let step_guard = |now: Instant| routing_kernel::StepGuard {
             fence_allows_secondary: router.fence().secondary_attempt_allowed(plan.fence_token),
             deadline_remaining: !deadline_at.saturating_duration_since(now).is_zero(),
-            effect_cutoff_valid: plan
-                .effect_cutoff
-                .as_ref()
-                .is_none_or(|cutoff| cutoff.allows_preconnect_advance(now)),
+            effect_cutoff_valid: effect_allowed(),
         };
 
         loop {
@@ -1129,7 +1131,9 @@ impl Protocol {
                     return Err(error);
                 }
             };
-            if let Some(activity) = &plan.activity {
+            if let Some(activity) = &plan.activity
+                && effect_allowed()
+            {
                 activity.record_dispatch_once();
                 activity.record_attempt();
             }
@@ -1146,6 +1150,9 @@ impl Protocol {
                     Ok(res) => Ok(res),
                     Err(_) => Err(()),
                 }
+            } else if !effect_allowed() {
+                router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
+                return Err(anyhow::Error::new(ReadFailure::Request));
             } else {
                 Ok(client.execute(request).await)
             };

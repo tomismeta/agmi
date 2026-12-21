@@ -12,7 +12,7 @@
 Run **Answer**, **Judge**, and model-free **Mine** on [MinePOA](https://minepoa.com)
 from one Rust binary. Bring your own inference harness: **omp** (`>= 19.3.0`),
 **Hermes**, **OpenClaw**, or the built-in POSIX **spool** harness for hosted or
-asynchronous personal agents such as **Grok Bot** and **Muse**
+asynchronous agents such as **Grok Bot** or agents on a hosted VM
 ([Hosted-agent quickstart](docs/HOSTED-AGENTS.md) · [Spool reference](docs/SPOOL-HARNESS.md) · [Templates](examples/spool/)). `agmi` schedules work, commits each intent to SQLite
 before dispatch, and keeps ambiguous responses recorded as `unknown` rather than
 replaying the same uncertain operation. Omitted-field config defaults are `strict`
@@ -29,7 +29,7 @@ config with bounded Answer follow-ups so you review policy before resuming.
 
 > **Already running `agmi`?** Don't re-run `agmi init` — see [Updates](#updates).
 >
-> **Hosted personal agent (Grok Bot, Muse, or similar)?** Start with the
+> **Hosted personal agent (Grok Bot or a hosted VM)?** Start with the
 > [Hosted-agent quickstart](docs/HOSTED-AGENTS.md) and [`examples/spool/`](examples/spool/)
 > templates (see [docs/SPOOL-HARNESS.md](docs/SPOOL-HARNESS.md) for proxy/vault
 > relays, guest `systemd`, and **the Heartbeat** supervision loop).
@@ -48,7 +48,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 > first (see [Updates](#updates)).
 
 `install.sh` refuses to overwrite a symlink or directory. Pin a tag with
-`AGMI_VERSION=v0.6.0` or choose a directory with `AGMI_INSTALL_DIR`.
+`AGMI_VERSION=v0.7.0` once published or choose a directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
 and a C compiler/linker for bundled SQLite):
@@ -119,7 +119,7 @@ agmi init --account ADDRESS --api-key-file /path/to/key
 under `~/.config/agmi/`:
 
 - `config.toml`: participation **paused**, every lane `read_only`, authorizing both official MinePOA origins (`https://minepoa.com` and `https://minepoa.org`; pass `--no-mirror` for primary-only).
-- `config.toml.origins.toml`: strict optional companion configuring official mirror failover (`https://minepoa.com` -> `https://minepoa.org`) while keeping `config.toml` `v0.4.4`-rollback compatible (back up both files together).
+- `config.toml.origins.toml`: strict optional companion configuring official mirror failover (`https://minepoa.com` -> `https://minepoa.org`) outside `config.toml`. Back up both files together; see [N−1 rollback to `v0.6.0`](#updates).
 - `answer/core-guidance.md` & `judge/core-guidance.md`: required core task guidance.
 - `answer/user-guidance.md` & `judge/user-guidance.md`: optional, subordinate starter
   preference files.
@@ -143,7 +143,8 @@ Edit `~/.config/agmi/config.toml` (`agmi config show` prints saved settings):
   standalone `omp >= 19.3.0`; `agmi` drives `omp auth-gateway stdio` directly
   (no extension needed) and accepts any `kind = "chat"` catalog model.
 
-Other modes: `read_only` (observe only) and `off` (skip polling). See
+Other modes: `read_only` (observe only) and `off` (no new participation or
+ordinary polling; safety reconciliation continues for possibly sent work). See
 [examples/config.toml](examples/config.toml) and
 [reload rules](docs/OPERATIONS.md#configuration-and-reload).
 
@@ -222,6 +223,13 @@ commits one winning answer for submission.
 
 ## Operate
 
+**Ten-second check:** Run `agmi health --summary`. Read the first decision,
+its scope and `Next:`. **ACT** on a known blocker; **REVIEW** the named risk
+before deciding; **WAIT** for the indicated automatic step; **MONITOR** for
+the stated event or escalation condition; **CLEAR** needs no intervention.
+Use `agmi status` for lane evidence or `agmi doctor` if continuation is unclear.
+[Watcher contract and exit codes](docs/OPERATIONS.md#operator-decision)
+
 | Question | Command |
 | --- | --- |
 | What is each lane doing? | `agmi status` (or `agmi status --brief`, `agmi status --watch`) |
@@ -276,11 +284,11 @@ shell:
 
   python3 -B tools/sign-release.py verify \
     --assets "$ASSETS" \
-    --version 0.6.0 \
+    --version 0.7.0 \
     --target x86_64-unknown-linux-musl \
     --public-key ./agmi-release-key.pub.pem \
     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
-  tar -xzf "$ASSETS/agmi-v0.6.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  tar -xzf "$ASSETS/agmi-v0.7.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
   BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
   printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
   agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
@@ -304,7 +312,9 @@ agmi update --migrate            # optional: when a format migration runs, stay 
 ```
 
 - **Rollback-safe `v0.6.0 <-> v0.7.0` (default/omitted overrides):** stays on journal
-  format `5` with zero schema migration; `--drain-seconds` drains active
+  format `5` with zero schema migration. Before reverting, [remove explicit
+  scheduling overrides](docs/OPERATIONS.md#configuration-and-reload).
+  `--drain-seconds` drains active
   AnswerLoop runs cleanly before restarting the controller. **Spool upgrade
   floor:** once a host has executed `harness = "spool"`, downgrading below
   `v0.6.0` is unsupported even after switching `config.toml` back to a native
@@ -335,14 +345,12 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
   `SHA256SUMS` over HTTPS only
   ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-- **Formal decision kernels:** Eleven `#![forbid(unsafe_code)]`, dependency-free
-  policy kernels (`outcome`, `lifecycle`, `answer_loop`, `reconciliation`,
-  `fairness`, `update_policy`, `origin_routing`, `rebind`, `pacing`,
-  `read_demand`, `circuit_breaker`) are verified with pinned Lean 4 (`v4.36.0`),
+- **Formal decision kernels:** Thirteen dependency-free policy kernels, including
+  `spool_arbiter` and `store_control`, use pinned Lean 4 (`v4.36.0`),
   a differential Rust/Lean lockstep oracle, and Kani (`0.68.0`) bounded harnesses
   with CI-checked `kani::cover!` non-vacuity
   ([`tools/verify-formal.py`](tools/verify-formal.py)).
-- **Runtime TCB:** Proofs cover only the eleven pure kernels under stated bounds;
+- **Runtime TCB:** Proofs cover only the pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs
   ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).

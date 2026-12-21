@@ -653,23 +653,86 @@ fn stopped_migration_refuses_live_descendants_and_unsafe_locations() -> Result<(
 #[test]
 fn migration_approval_keeps_canonical_token_and_pins_continuation() -> Result<()> {
     let token = format!("agmi.atomic-migration.v1:{}", "a".repeat(64));
+    let file = tempfile::NamedTempFile::new()?;
+    let approval = json!({"expected_token":token,"accept_risk_change":token});
+    fs::write(file.path(), approval.to_string())?;
     let args = vec![
         "activate".into(),
         format!("r-{}", "b".repeat(64)),
         "--migrate".into(),
-        "--expected-token".into(),
-        token.clone(),
-        "--accept-risk-change".into(),
-        token.clone(),
+        "--approval-file".into(),
+        file.path().to_str().unwrap().to_owned(),
     ];
-    assert_eq!(Request::parse(&args)?.expected_token, Some(token.as_str()));
-    let mut wrong = args.clone();
-    wrong[6] = format!("agmi.atomic-migration.v1:{}", "c".repeat(64));
-    assert!(Request::parse(&wrong).is_err());
+    assert_eq!(
+        Request::parse(&args)?.expected_token(),
+        Some(token.as_str())
+    );
+    let mut wrong = approval.clone();
+    wrong["accept_risk_change"] = json!(format!("agmi.atomic-migration.v1:{}", "c".repeat(64)));
+    fs::write(file.path(), wrong.to_string())?;
+    assert!(Request::parse(&args).is_err());
+    fs::write(file.path(), approval.to_string())?;
     let mut legacy = args;
     legacy.push("--migration-only".into());
     legacy.push("--stopped".into());
     assert!(Request::parse(&legacy).is_err());
+    Ok(())
+}
+
+#[test]
+fn delegated_approval_is_private_and_requires_candidate_support() -> Result<()> {
+    let _serial = TEST_SERIAL.lock().unwrap();
+    let temp = tempfile::tempdir()?;
+    let binary = temp.path().join("candidate");
+    let token = format!("agmi.atomic-migration.v1:{}", "c".repeat(64));
+    let file = temp.path().join("approval");
+    let body = json!({"expected_token":token,"accept_risk_change":token}).to_string();
+    write_file(&file, body.as_bytes(), 0o600)?;
+    let args = [
+        "activate".into(),
+        format!("r-{}", "a".repeat(64)),
+        "--approval-file".into(),
+        file.to_str().unwrap().to_owned(),
+    ];
+    let request = Request::parse(&args)?;
+    for supported in [false, true] {
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = build-info ]; then echo bound_dispute_fence=1; exit; fi\n\
+             if [ \"$2\" = --help ]; then echo '{}'; exit; fi\n\
+             printf '%s\\n' \"$@\" > {}\n\
+             [ \"$5\" = --approval-file ] && cat \"$6\" > {} || exit 1\n\
+             echo '{{\"schema\":\"agmi.cli.v1\",\"ok\":true,\"type\":\"update\",\"data\":{{}}}}'\n",
+            if supported {
+                "--approval-file"
+            } else {
+                "--expected-token"
+            },
+            quoted(&temp.path().join("argv")),
+            quoted(&temp.path().join("received")),
+        );
+        fs::write(&binary, script)?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let mut started = false;
+        let result = incoming(&binary, &request, &mut started);
+        if !supported {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<crate::lifecycle::LifecycleError>()
+                    .unwrap()
+                    .code,
+                "update_private_approval_unsupported"
+            );
+            assert!(!started && !temp.path().join("argv").exists());
+            continue;
+        }
+        result?;
+        let argv = fs::read_to_string(temp.path().join("argv"))?;
+        assert!(!argv.contains(&token));
+        assert!(!argv.contains("--expected-token") && !argv.contains("--accept-risk-change"));
+        assert_eq!(fs::read_to_string(temp.path().join("received"))?, body);
+    }
     Ok(())
 }
 
@@ -933,8 +996,7 @@ esac
         migration_only: true,
         migrate: false,
         proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
+        approval: None,
         force: false,
         drain_seconds: None,
     };
@@ -1354,8 +1416,7 @@ esac
         migration_only: false,
         migrate: false,
         proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
+        approval: None,
         force: false,
         drain_seconds: None,
     };
@@ -1809,10 +1870,134 @@ fn repair_refuses_unvalidated_installations_before_manager_actions() -> Result<(
 }
 
 #[test]
+fn initial_adoption_reprepares_exact_approval_and_recovers_cancelled_commit() -> Result<()> {
+    for complete in [false, true] {
+        let fixture = migration::Fixture::new(Some(1));
+        let home = fixture.path.parent().unwrap();
+        let mut installation = Installation::new(home.to_owned())?;
+        installation.config = fixture.path.clone();
+        let source = migration::inspect_upgrade(&fixture.path)?;
+        installation.root = source.state_dir.join("releases");
+        fs::create_dir(&installation.root)?;
+        fs::set_permissions(&installation.root, fs::Permissions::from_mode(0o700))?;
+        installation.lock = Some(update_state::Lease::acquire(&installation.root)?);
+        let target = format!("r-{}", "a".repeat(64));
+        let record = Record {
+            header: Header {
+                format: 1,
+                protocol: 1,
+                nonce: "1".repeat(64),
+                root: fs::canonicalize(&installation.root)?,
+                config: fs::canonicalize(&fixture.path)?,
+                source: format!("r-{}", "b".repeat(64)),
+                target: target.clone(),
+                digest: "a".repeat(64),
+                embedded_sha256: "d".repeat(64),
+                payload_format: 1,
+            },
+            cancelled: false,
+            payload: json!({
+                "phase":"converting","conversion":true,"authorization":"explicit",
+                "database_id":null,"dispatch_sequence":null,"generation":source.generation,
+                "paused":source.paused,"inputs":upgrade_inputs(&fixture.path)?,"token":null,
+                "decision":false,"runtime":false,"timer":false,"explicit_maintenance":false,
+                "pause_pending":false,"original_pause":source.paused,"resume":null,
+                "boot":"00000000-0000-4000-8000-000000000000","definitions":[null,null,null],
+                "enablement":["disabled","static","disabled"]
+            }),
+        };
+        update_state::save(&installation.root, &record)?;
+        installation.transaction = Some(record);
+        let proposal = json!({"caps":{"answer":2,"judge":1,"mine":1},"adopt_legacy":true});
+        let args = [
+            "activate".into(),
+            target.clone(),
+            "--proposal".into(),
+            "private".into(),
+        ];
+        let prepare = Request::parse(&args)?;
+        installation.proposal = proposal.clone();
+        assert!(!installation.convert_transaction(&target, &prepare)?);
+        let saved = update_state::read(&installation.root)?.unwrap();
+        validate_update_payload(&saved.payload)?;
+        let id = saved.payload["initial_database_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let token = saved.payload["token"].as_str().unwrap().to_owned();
+        installation.preview = None;
+        installation.transaction = Some(saved);
+        installation.proposal = proposal;
+        assert!(!installation.convert_transaction(&target, &prepare)?);
+        let preview = installation.preview.take().unwrap();
+        assert_eq!(preview["token"], token);
+        assert_eq!(preview["request"]["initial_database_id"], id);
+        fixture.stage(&preview);
+        if complete {
+            migration::resume(&fixture.path, &source.state_dir, &token)?;
+        }
+        let mut saved = update_state::read(&installation.root)?.unwrap();
+        saved.cancelled = true;
+        saved.payload["decision"] = json!(false);
+        saved.payload["candidate_sha256"] = preview["seal"]["candidate_sha256"].clone();
+        saved.payload["candidate_revision"] = preview["seal"]["effective_revision"].clone();
+        if complete {
+            saved
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove("initial_database_id");
+        }
+        update_state::save(&installation.root, &saved)?;
+        installation.transaction = Some(saved);
+        let mut current = migration::inspect_upgrade(&fixture.path)?;
+        current.database_id = Some(if id.starts_with('a') { "b" } else { "a" }.repeat(32));
+        assert!(installation.checkpoint_initial_adoption(&current).is_err());
+        let pending = update_state::read(&installation.root)?.unwrap();
+        assert!(pending.payload["database_id"].is_null());
+        current.database_id = Some(id.clone());
+        let bad = Request {
+            approval: Some((
+                "private",
+                crate::update::Approval {
+                    expected_token: format!("agmi.atomic-migration.v1:{}", "e".repeat(64)),
+                    accept_risk_change: None,
+                },
+            )),
+            proposal: None,
+            ..prepare
+        };
+        assert!(installation.convert_transaction(&target, &bad).is_err());
+        assert!(installation.convert_transaction(&target, &prepare).is_err());
+        assert_eq!(migration::status(&source.state_dir)?["pending"], !complete);
+        installation.checkpoint_initial_adoption(&current)?;
+        let recovered = update_state::read(&installation.root)?.unwrap();
+        assert!(recovered.cancelled);
+        assert_eq!(recovered.payload["database_id"], id);
+        assert_eq!(recovered.payload["dispatch_sequence"], 0);
+        let request = Request {
+            approval: None,
+            ..bad
+        };
+        assert!(installation.convert_transaction(&target, &request)?);
+        assert_eq!(migration::status(&source.state_dir)?["phase"], "complete");
+        let ready = update_state::read(&installation.root)?.unwrap();
+        assert!(ready.cancelled);
+        assert_eq!(ready.payload["phase"], "runtime_ready");
+        assert_eq!(ready.payload["database_id"], id);
+    }
+    Ok(())
+}
+
+#[test]
 fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result<()> {
     // Model a crash right after historical target-4 recovery completes, before the
     // installer checkpoints `token = null` and obtains a distinct format-5 approval.
-    for authorization in ["preserving", "explicit"] {
+    for (authorization, cancelled) in [
+        ("preserving", false),
+        ("explicit", false),
+        ("preserving", true),
+    ] {
         let temp = OwnedPath::directory(&std::env::temp_dir(), "agmi-hist-reentry-test")?;
         let home = &temp.path;
         let cfg_dir = home.join(".config/agmi");
@@ -1936,7 +2121,7 @@ fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result
                 embedded_sha256: "d".repeat(64),
                 payload_format: 1,
             },
-            cancelled: false,
+            cancelled,
             payload: json!({
                 "phase": "converting",
                 "runtime": false,
@@ -1971,13 +2156,17 @@ fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result
             migration_only: false,
             migrate: false,
             proposal: None,
-            expected_token: None,
-            accept_risk_change: None,
+            approval: None,
             force: false,
             drain_seconds: None,
         };
+        assert!(historical_complete(
+            &insp,
+            &st,
+            installation.transaction.as_ref().unwrap()
+        ));
         let done = installation.convert_transaction(&target_id, &req)?;
-        if authorization == "preserving" {
+        if authorization == "preserving" && !cancelled {
             assert!(done, "preserving re-entry must advance cleanly to format 5");
             assert_eq!(installation.migration["phase"], "complete");
             assert_eq!(
@@ -2003,6 +2192,30 @@ fn crash_reentry_after_completed_historical_seal_advances_to_format5() -> Result
             let persisted = update_state::read(&root_dir)?.unwrap();
             assert_eq!(persisted.payload["token"], next_token);
             assert_eq!(persisted.payload["decision"], true);
+            assert_eq!(persisted.payload["historical_token"], hist_token);
+            assert_eq!(persisted.cancelled, cancelled);
+            if cancelled {
+                assert_eq!(migration::status(&state_dir)?["token"], hist_token);
+                let approved = Request {
+                    approval: Some((
+                        "private",
+                        crate::update::Approval {
+                            expected_token: next_token.to_owned(),
+                            accept_risk_change: None,
+                        },
+                    )),
+                    ..req
+                };
+                assert!(installation.convert_transaction(&target_id, &approved)?);
+                let ready = update_state::read(&root_dir)?.unwrap();
+                assert!(ready.cancelled);
+                assert_eq!(ready.payload["phase"], "runtime_ready");
+                assert_ne!(ready.payload["token"], hist_token);
+                assert_eq!(
+                    migration::status(&state_dir)?["token"],
+                    ready.payload["token"]
+                );
+            }
         }
     }
     Ok(())
@@ -2661,8 +2874,7 @@ fn activate_and_repair_stop_exclusion_refusal_never_stops_services() -> Result<(
         migration_only: false,
         migrate: false,
         proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
+        approval: None,
         force: false,
         drain_seconds: None,
     };
@@ -3217,6 +3429,25 @@ fn service_start_and_restart_verify_controller_and_timer_independently_and_prese
     let home = temporary.path.join("home");
     fs::create_dir_all(&home)?;
     let mut inst = Installation::new(home.clone())?;
+    fs::create_dir_all(inst.config.parent().unwrap())?;
+    let svc_state = temporary.path.join("svc-state");
+    fs::create_dir_all(&svc_state)?;
+    fs::set_permissions(&svc_state, fs::Permissions::from_mode(0o700))?;
+    let svc_cred = temporary.path.join("svc-key");
+    write_file(&svc_cred, b"pk_test_service_key_12345\n", 0o600)?;
+    let mut cfg = crate::config::Config {
+        state_dir: svc_state,
+        ..Default::default()
+    };
+    cfg.network.chain = format!(
+        "service-fixture-{}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    cfg.network.address = format!("poa1{}", "1".repeat(32));
+    cfg.network.base_url = "http://127.0.0.1:9".to_owned();
+    cfg.network.credential_file = svc_cred;
+    write_file(&inst.config, toml::to_string(&cfg)?.as_bytes(), 0o600)?;
     let bin_bytes = b"#!/bin/sh\nexit 0\n";
     let expected = format!("{:x}", Sha256::digest(bin_bytes));
     let id = format!("r-{expected}");
@@ -3429,8 +3660,7 @@ fn delegated_installer_interruption_reobserves_selection_and_units() -> Result<(
         migration_only: false,
         migrate: false,
         proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
+        approval: None,
         force: false,
         drain_seconds: None,
     };
@@ -3504,8 +3734,7 @@ fn delegated_installer_interruption_reobserves_selection_and_units() -> Result<(
         migration_only: false,
         migrate: false,
         proposal: None,
-        expected_token: None,
-        accept_risk_change: None,
+        approval: None,
         force: false,
         drain_seconds: None,
     };

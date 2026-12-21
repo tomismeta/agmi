@@ -268,7 +268,12 @@ def advance (s : State) (e : Evidence) : Step :=
         | Conversion.compatible =>
           if e.noSeal && e.compatible && e.stopped &&
               s.shift == Shift.exact && e.exactDestination then
-            if e.definitions && e.loaded then
+            if s.decision then
+              if e.sourceUnchanged then
+                Step.clearSource
+              else
+                Step.hold
+            else if e.definitions && e.loaded then
               Step.clearTarget
             else
               Step.switch
@@ -304,6 +309,9 @@ def advance (s : State) (e : Evidence) : Step :=
               (s.shift == Shift.uniform || s.shift == Shift.partialRefresh) &&
               e.shiftProven then
             Step.finishShift
+          else if !e.compatible && e.approved && e.explicitResume && e.stopped &&
+              s.shift == Shift.exact && e.exactDestination then
+            Step.resume
           else if e.compatible && s.shift == Shift.exact && e.exactDestination then
             if e.definitions && e.loaded then
               Step.clearTarget
@@ -528,7 +536,12 @@ theorem clear_source_requires_no_commit (s : State) (e : Evidence)
         · rename_i _ hCan
           cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
           · split at h
-            · split at h <;> cases h
+            · split at h
+              · split at h
+                · rename_i hCond _ hSrc
+                  simp_all [isCommitted]
+                · cases h
+              · split at h <;> cases h
             · split at h <;> cases h
           · split at h
             · cases h
@@ -559,10 +572,12 @@ theorem clear_source_requires_no_commit (s : State) (e : Evidence)
           · split at h
             · cases h
             · split at h
-              · split at h
-                · cases h
-                · split at h <;> cases h
               · cases h
+              · split at h
+                · split at h
+                  · cases h
+                  · split at h <;> cases h
+                · cases h
           · cases h
         · cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
           · split at h
@@ -728,7 +743,9 @@ private theorem advance_approval_aux (s : State) (e : Evidence)
         · split at h
           · cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
             · split at h
-              · split at h <;> (rcases h with h | h | h <;> cases h)
+              · split at h
+                · split at h <;> (rcases h with h | h | h <;> cases h)
+                · split at h <;> (rcases h with h | h | h <;> cases h)
               · split at h <;> (rcases h with h | h | h <;> cases h)
             · split at h
               · rcases h with h | h | h <;> cases h
@@ -758,10 +775,13 @@ private theorem advance_approval_aux (s : State) (e : Evidence)
               · rename_i hCond
                 simp_all
               · split at h
+                · rename_i _ hCond
+                  simp_all
                 · split at h
+                  · split at h
+                    · rcases h with h | h | h <;> cases h
+                    · split at h <;> (rcases h with h | h | h <;> cases h)
                   · rcases h with h | h | h <;> cases h
-                  · split at h <;> (rcases h with h | h | h <;> cases h)
-                · rcases h with h | h | h <;> cases h
             · rcases h with h | h | h <;> cases h
           · cases hCv : s.conversion <;> rw [hCv] at h <;> simp only at h
             · split at h
@@ -1087,7 +1107,8 @@ def supported (n : Node) : Bool :=
         else
           match s.conversion with
           | Conversion.compatible =>
-            e.noSeal && e.stopped && (s.cancelled || e.inputs) &&
+            e.noSeal && e.stopped &&
+              (if s.cancelled then !s.decision || e.sourceUnchanged else e.inputs) &&
               e.compatible &&
               ((s.shift == Shift.exact && e.exactDestination) ||
                 (s.shift == Shift.uniform && e.shiftProven))
@@ -1724,9 +1745,11 @@ private theorem check_converting_target_aux (selected : Selection) (conversion :
     case conflict => simp [hBase, hSelNeF] at hSup
     case compatible =>
       cases shift <;> cases cancelled <;> simp [hBase, hSelNeF, hSelNeS] at hSup <;>
-        (clear hBase; cases hDef : e.definitions <;> cases hLd : e.loaded <;>
+        (clear hBase; cases decision <;> cases hSu : e.sourceUnchanged <;>
+          cases hDef : e.definitions <;> cases hLd : e.loaded <;>
           simp_all [checkStepProgress, stepProgress, advance, applyStep, supported,
-            terminalMatches, baseFence, rank, convRank])
+            terminalMatches, baseFence, rank, convRank, isCommitted] <;>
+          (rcases hSel with rfl | rfl <;> simp))
     case needed =>
       cases shift <;> cases cancelled <;> simp [hBase, hSelNeF, hSelNeS] at hSup <;>
         (clear hBase; cases decision <;> cases hSu : e.sourceUnchanged <;>
@@ -2661,7 +2684,8 @@ theorem post_switch_unloaded_recovery_reachable (n : Node)
     (hConv : n.state.conversion = Conversion.compatible)
     (hShift : n.state.shift = Shift.exact)
     (hStop : n.evidence.stopped = true)
-    (hUnloaded : n.evidence.loaded = false) :
+    (hUnloaded : n.evidence.loaded = false)
+    (hNoReselect : n.state.cancelled = false ∨ n.state.decision = false) :
     let nReload : Node := {
       state := n.state,
       evidence := { n.evidence with definitions := true, loaded := true },
@@ -2675,15 +2699,14 @@ theorem post_switch_unloaded_recovery_reachable (n : Node)
   dsimp only
   have hAdv : advance n.state n.evidence = Step.switch := by
     rcases n with ⟨⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩, e, g⟩
-    simp only at hGoal hPh hSel hConv hShift hStop hUnloaded hSup ⊢
+    simp only at hGoal hPh hSel hConv hShift hStop hUnloaded hNoReselect hSup ⊢
     subst hGoal; subst hPh; subst hConv; subst hShift
     unfold supported at hSup
     cases hBase : baseFence e
     · simp [hBase] at hSup
     · have ⟨hL, hN, hP, hA⟩ := baseFence_elim hBase
       rcases hSel with rfl | rfl <;>
-        cases init <;> cases cancelled <;> simp [hBase] at hSup <;>
-        simp_all [advance]
+        cases init <;> cases cancelled <;> cases decision <;> simp_all [advance]
   have hStep : stepProgress n = some (Event.apply, {
       state := n.state,
       evidence := { n.evidence with definitions := true, loaded := true },
@@ -2722,14 +2745,13 @@ theorem post_switch_unloaded_recovery_reachable (n : Node)
   · intro hCan
     have hClear : advance n.state { n.evidence with definitions := true, loaded := true } = Step.clearTarget := by
       rcases n with ⟨⟨phase, selected, conversion, shift, init, cancelled, pausePending, decision⟩, e, g⟩
-      simp only at hGoal hPh hSel hConv hShift hStop hUnloaded hCan hSup ⊢
+      simp only at hGoal hPh hSel hConv hShift hStop hUnloaded hCan hNoReselect hSup ⊢
       subst hGoal; subst hPh; subst hConv; subst hShift; subst hCan
       unfold supported at hSup
       cases hBase : baseFence e
       · simp [hBase] at hSup
       · have ⟨hL, hN, hP, hA⟩ := baseFence_elim hBase
-        rcases hSel with rfl | rfl <;> cases init <;> simp [hBase] at hSup <;>
-          simp_all [advance]
+        rcases hSel with rfl | rfl <;> cases init <;> cases decision <;> simp_all [advance]
     have hSupReload : supported {
         state := n.state,
         evidence := { n.evidence with definitions := true, loaded := true },

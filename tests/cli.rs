@@ -2693,8 +2693,8 @@ fn cli_human_and_json_verify_reads_in_flight_logs_diagnostics_and_triage_retirem
         .unwrap();
     let doctor_text = String::from_utf8_lossy(&doctor_human.stdout);
     assert!(
-        doctor_text.contains("Origin fallback: disabled")
-            && doctor_text.contains("avoids multi-origin trust")
+        doctor_text.contains("Origin fallback: saved disabled")
+            && doctor_text.contains("primary-only (no mirror required)")
             && doctor_text.contains("retry_uncertain_answers")
             && !doctor_text.contains("same-work replay remains fenced")
             && !doctor_text.contains("https://"),
@@ -3324,7 +3324,10 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     assert!(!health_sum_missing.status.success());
     let hsm_s = String::from_utf8_lossy(&health_sum_missing.stdout);
     assert!(
-        hsm_s.contains("Authority continuity broken · preserve files and run agmi recover rebind"),
+        hsm_s.contains("ACT · controller · lane_control_state_missing")
+            && hsm_s
+                .contains("Authority continuity broken. Preserve all journal, WAL and lock files.")
+            && hsm_s.contains("recover rebind"),
         "{hsm_s}"
     );
 

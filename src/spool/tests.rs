@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Barrier};
@@ -40,6 +40,475 @@ fn make_spool(preset: SpoolPreset) -> (tempfile::TempDir, SpoolDir) {
     init_spool_for_test(&dir, preset.defaults()).unwrap();
     let spool = SpoolDir::open_for_test(&dir).unwrap();
     (tmp, spool)
+}
+
+fn pending(spool: &SpoolDir) -> (WaiterGuard, IndexEntry) {
+    let id = new_uuid_v4().unwrap();
+    spool
+        .publish_request(
+            spool.preflight_reserve().unwrap(),
+            &test_payload(&id, SpoolTask::Answer, 900_000, 60_000),
+        )
+        .unwrap()
+}
+
+fn claim_id(spool: &SpoolDir, id: &str, path: &Path) {
+    spool
+        .claim(ClaimSelector::Id(id.to_owned()), path, "worker")
+        .unwrap();
+}
+
+#[test]
+fn foreign_proofs_and_signing_secrets_cannot_be_replaced() {
+    let (dir, a) = make_spool(SpoolPreset::Webhook);
+    let (_other, b) = make_spool(SpoolPreset::Webhook);
+    let (wa, _) = pending(&a);
+    let (wb, _) = pending(&b);
+    let proof = dir.path().join("worker.claim");
+    claim_id(&a, wa.request_id(), &proof);
+    let before = fs::read(&proof).unwrap();
+    let secret = dir.path().join("spool-webhook.secret");
+    fs::write(&secret, "a".repeat(64)).unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    for (file, reason) in [
+        (&proof, "spool_claim_file_exists"),
+        (&secret, "spool_claim_file_protected"),
+    ] {
+        let err = b
+            .claim(ClaimSelector::Next { task: None }, file, "worker-b")
+            .unwrap_err();
+        assert_eq!(err.reason, reason);
+    }
+    assert_eq!(fs::read(&proof).unwrap(), before);
+    assert_eq!(fs::read_to_string(secret).unwrap(), "a".repeat(64));
+    assert!(a.verify_claim(wa.request_id(), &proof).is_ok());
+    assert!(!b.is_claimed(wb.request_id()).unwrap());
+}
+
+#[test]
+fn corrupt_index_is_not_idle_or_claimable() {
+    let (dir, spool) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&spool);
+    let path = spool
+        .path()
+        .join("index")
+        .join(format!("{}.json", idx.request_id));
+    fs::write(&path, b"{").unwrap();
+    for reason in ["spool_index_corrupt", "spool_index_read_failed"] {
+        assert_eq!(spool.list().unwrap().corrupt_entries, 1);
+        let (exit, poll) = spool.poll(false).unwrap();
+        assert_eq!(exit, SpoolExit::Internal);
+        assert_eq!(poll.corrupt_entries, 1);
+        assert_eq!(poll.reason.as_deref(), Some("corrupt_entries"));
+        assert_eq!(spool.health().unwrap().corrupt_entries, 1);
+        assert_eq!(
+            spool
+                .claim(
+                    ClaimSelector::Next { task: None },
+                    &dir.path().join("claim"),
+                    "worker"
+                )
+                .unwrap_err()
+                .reason,
+            reason
+        );
+        if reason == "spool_index_corrupt" {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    drop(waiter);
+    assert_eq!(spool.repair().unwrap().corrupt_entries, 1);
+    assert!(
+        !spool
+            .path()
+            .join("tombstones")
+            .join(&idx.request_id)
+            .exists()
+    );
+}
+
+#[test]
+fn next_rejects_unsafe_proof_before_dead_waiter_cleanup() {
+    let (dir, spool) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&spool);
+    drop(waiter);
+    let dest = dir.path().join("notes");
+    fs::write(&dest, b"private notes").unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = spool
+        .claim(ClaimSelector::Next { task: None }, &dest, "worker")
+        .unwrap_err();
+    assert_eq!(err.exit, SpoolExit::Conflict);
+    assert!(!spool.path().join("claims").join(&idx.request_id).exists());
+    assert!(
+        spool
+            .path()
+            .join("requests")
+            .join(format!("{}.json", idx.request_id))
+            .exists()
+    );
+    assert_eq!(spool.repair().unwrap().voided_unclaimed, 1);
+}
+
+#[test]
+fn abandon_requires_real_expired_claim_and_dead_waiter() {
+    let (dir, spool) = make_spool(SpoolPreset::Polling);
+    let fabricated = new_uuid_v4().unwrap();
+    assert_eq!(
+        spool.abandon(&fabricated, true).unwrap_err().exit,
+        SpoolExit::Gone
+    );
+    assert!(!spool.path().join("tombstones").join(fabricated).exists());
+    let (waiter, mut idx) = pending(&spool);
+    let id = &idx.request_id;
+    let proof = dir.path().join("claim");
+    claim_id(&spool, id, &proof);
+    assert_eq!(
+        spool.abandon(id, true).unwrap_err().exit,
+        SpoolExit::Conflict
+    );
+    assert_eq!(spool.preflight_reserve().unwrap_err().reason, "spool_busy");
+    drop(waiter);
+    assert_eq!(
+        spool.abandon(id, true).unwrap_err().exit,
+        SpoolExit::Conflict
+    );
+    idx.expires_unix_ms = 1;
+    fs::write(
+        spool.path().join("index").join(format!("{id}.json")),
+        serde_json::to_vec(&idx).unwrap(),
+    )
+    .unwrap();
+    let receipt = spool.abandon(id, true).unwrap();
+    assert_eq!(receipt.status, TombstoneStatus::Abandoned);
+    assert_eq!(spool.abandon(id, true).unwrap(), receipt);
+}
+
+#[test]
+fn collection_requires_bound_claim_digest_shape_and_consistent_receipt() {
+    let (dir, spool) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&spool);
+    let id = waiter.request_id();
+    let proof = dir.path().join("claim");
+    assert!(spool.needed(id).is_err());
+    claim_id(&spool, id, &proof);
+    let valid = spool
+        .respond(id, &proof, "answer".into(), false, None)
+        .unwrap();
+    assert!(spool.needed(id).is_err());
+    let response = spool.path().join("responses").join(format!("{id}.json"));
+    let claim = spool.path().join("claims").join(id);
+    let tomb = spool.path().join("tombstones").join(id);
+    let claim_bytes = fs::read(&claim).unwrap();
+    let mut unbound = valid.clone();
+    unbound.request_id = new_uuid_v4().unwrap();
+    let mut altered = valid.clone();
+    altered.artifact = Some("tampered".into());
+    let mut malformed = valid.clone();
+    malformed.fail_reason = Some("inconsistent".into());
+    malformed.response_sha256 = compute_response_sha256(&ResponseDigestInput {
+        request_id: id,
+        payload_sha256: &idx.payload_sha256,
+        kind: ResponseKind::Ok,
+        artifact: malformed.artifact.as_deref(),
+        fail_reason: malformed.fail_reason.as_deref(),
+        tools_used: false,
+        fallback_used: false,
+        run_id: None,
+    });
+    for bad in [unbound, altered, malformed] {
+        fs::write(&response, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(spool.waiter_try_collect_response(&waiter, &idx).is_err());
+        assert!(!tomb.exists());
+    }
+    fs::write(&response, serde_json::to_vec(&valid).unwrap()).unwrap();
+    fs::remove_file(&claim).unwrap();
+    assert!(spool.waiter_try_collect_response(&waiter, &idx).is_err());
+    assert!(!tomb.exists());
+    let mut mismatched: Value = serde_json::from_slice(&claim_bytes).unwrap();
+    mismatched["payload_sha256"] = json!("f".repeat(64));
+    fs::write(&claim, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    assert!(spool.waiter_try_collect_response(&waiter, &idx).is_err());
+    assert!(!tomb.exists());
+    fs::write(&claim, claim_bytes).unwrap();
+    fs::write(&tomb, b"{").unwrap();
+    assert!(spool.waiter_try_collect_response(&waiter, &idx).is_err());
+    assert_eq!(fs::read(&tomb).unwrap(), b"{");
+    assert!(spool.show(id, &proof).is_ok());
+}
+
+#[test]
+fn bad_response_quarantines_one_slot_and_allows_explicit_recovery() {
+    for oversized in [false, true] {
+        let dir = persistent_test_dir();
+        let path = dir.path().join("spool");
+        let mut settings = SpoolPreset::Webhook.defaults();
+        settings.slots = NonZeroU32::new(2).unwrap();
+        init_spool_for_test(&path, settings).unwrap();
+        let spool = SpoolDir::open_for_test(&path).unwrap();
+        let (bad, mut idx) = pending(&spool);
+        let (good, other) = pending(&spool);
+        let id = &idx.request_id;
+        claim_id(&spool, id, &dir.path().join("worker"));
+        let response = path.join("responses").join(format!("{id}.json"));
+        if oversized {
+            fs::File::create(&response)
+                .unwrap()
+                .set_len(MAX_RESPONSE_FILE_BYTES as u64 + 1)
+                .unwrap();
+        } else {
+            fs::create_dir(&response).unwrap();
+        }
+        assert!(spool.waiter_try_collect_response(&bad, &idx).is_err());
+        drop((bad, good));
+        idx.expires_unix_ms = 1;
+        fs::write(
+            path.join("index").join(format!("{id}.json")),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+        let report = spool.repair().unwrap();
+        assert_eq!(report.corrupt_entries, 1);
+        assert_eq!(report.voided_unclaimed, 1);
+        assert!(path.join("tombstones").join(other.request_id).exists());
+        assert_eq!(spool.health().unwrap().corrupt_entries, 1);
+        let slot = spool.preflight_reserve().unwrap();
+        assert_eq!(spool.preflight_reserve().unwrap_err().reason, "spool_busy");
+        assert_eq!(
+            spool.abandon(id, true).unwrap().status,
+            TombstoneStatus::Abandoned
+        );
+        drop(slot);
+    }
+}
+
+#[test]
+fn init_and_gc_leave_unrelated_files_and_modes_untouched() {
+    let (dir, spool) = make_spool(SpoolPreset::Webhook);
+    let unrelated = dir.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(unrelated.join("notes"), b"keep").unwrap();
+    assert_eq!(
+        init_spool_for_test(&unrelated, SpoolPreset::Webhook.defaults())
+            .unwrap_err()
+            .exit,
+        SpoolExit::Conflict
+    );
+    assert_eq!(
+        fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_dir(&unrelated).unwrap().count(), 1);
+    let temp = spool.path().join(".tmp");
+    let keep = temp.join(".unknown-12-3-0123456789abcdef.tmp");
+    let staged = temp.join(".req-12-3-0123456789abcdef.tmp");
+    fs::write(&keep, b"keep").unwrap();
+    fs::write(&staged, b"stage").unwrap();
+    fs::File::open(&staged)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    fs::File::open(&keep)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(spool.gc(0, 0, 60).unwrap().pruned_tmp, 1);
+    assert!(!staged.exists());
+    assert_eq!(fs::read(keep).unwrap(), b"keep");
+}
+
+#[test]
+fn delayed_response_cannot_recreate_retired_evidence_after_gc() {
+    let (dir, spool) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&spool);
+    let id = &idx.request_id;
+    let proof = dir.path().join("claim");
+    claim_id(&spool, id, &proof);
+    let record = spool
+        .respond(id, &proof, "answer".into(), false, None)
+        .unwrap();
+    let hash = sha256_hex(fs::read_to_string(&proof).unwrap().trim().as_bytes());
+    spool
+        .waiter_try_collect_response(&waiter, &idx)
+        .unwrap()
+        .unwrap();
+    drop(waiter);
+    assert_eq!(spool.gc(0, 0, 0).unwrap().pruned_ids, 1);
+    assert_eq!(
+        spool.commit_response(record, &hash).unwrap_err().exit,
+        SpoolExit::Conflict
+    );
+    assert!(
+        !spool
+            .path()
+            .join("responses")
+            .join(format!("{id}.json"))
+            .exists()
+    );
+    assert!(!spool.path().join("tombstones").join(id).exists());
+}
+
+#[test]
+fn gc_dependency_failure_preserves_terminal_fence_and_retries() {
+    let (_dir, spool) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&spool);
+    assert!(
+        spool
+            .waiter_try_void(&waiter, &idx, VoidReason::Withdrawn)
+            .unwrap()
+    );
+    drop(waiter);
+    let id = &idx.request_id;
+    let tomb = spool.path().join("tombstones").join(id);
+    let dep = spool.path().join("responses").join(format!("{id}.json"));
+    let index = spool.path().join("index").join(format!("{id}.json"));
+    fs::write(&index, serde_json::to_vec(&idx).unwrap()).unwrap();
+    fs::create_dir(&dep).unwrap();
+    assert_eq!(spool.gc(0, 0, 0).unwrap_err().reason, "spool_unlink_failed");
+    assert!(tomb.exists());
+    fs::remove_dir(dep).unwrap();
+    assert_eq!(spool.gc(0, 0, 0).unwrap().pruned_ids, 1);
+    assert!(!index.exists());
+    assert!(!tomb.exists());
+}
+
+#[test]
+fn webhook_health_never_projects_transport_details() {
+    let (_dir, spool) = make_spool(SpoolPreset::Webhook);
+    let path = spool.path().join(".last-webhook.json");
+    let raw = json!({
+        "request_id": new_uuid_v4().unwrap(), "attempt": 2, "ok": false, "at_ms": 123,
+        "error": "request failed for /SECRET?token=SECRET", "details": "SECRET",
+    });
+    spool.record_webhook_status(raw.clone()).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("SECRET"));
+    fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let status = spool.health().unwrap().last_webhook_status.unwrap();
+    assert!(!status.to_string().contains("SECRET"));
+    assert_eq!(status["error"], "request_failed");
+    assert_eq!(status["at_ms"], 123);
+    fs::write(&path, b"{").unwrap();
+    assert_eq!(
+        spool.health().unwrap().last_webhook_status.unwrap()["error"],
+        "corrupt"
+    );
+}
+
+#[test]
+fn publication_rechecks_cutoffs_and_cleans_previsibility_evidence() {
+    let (_dir, spool) = make_spool(SpoolPreset::Webhook);
+    let now = std::time::Instant::now();
+    for (claim, admit, reason) in [
+        (Some(now), None, "spool_request_expired"),
+        (None, Some(now), "model_launch_no_longer_current"),
+    ] {
+        let id = new_uuid_v4().unwrap();
+        let payload = test_payload(&id, SpoolTask::Answer, 900_000, 60_000);
+        let err = spool
+            .publish_request_before(spool.preflight_reserve().unwrap(), &payload, claim, admit)
+            .unwrap_err();
+        assert_eq!(err.reason, reason);
+        for sub in [".tmp", "requests", "index", "waiters"] {
+            assert_eq!(fs::read_dir(spool.path().join(sub)).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn repair_only_removes_uncontested_dead_orphans() {
+    let (_dir, spool) = make_spool(SpoolPreset::Polling);
+    let (waiter, idx) = pending(&spool);
+    let id = &idx.request_id;
+    let name = format!("{id}.json");
+    let index = spool.path().join("index").join(&name);
+    let lock = spool.path().join("waiters").join(format!("{id}.lock"));
+    let claim = spool.path().join("claims").join(id);
+    fs::remove_file(spool.path().join("requests").join(&name)).unwrap();
+    assert_eq!(spool.repair().unwrap().repaired_orphans, 0);
+    assert!(index.exists() && lock.exists());
+    drop(waiter);
+    fs::write(&claim, b"{").unwrap();
+    assert_eq!(spool.repair().unwrap().repaired_orphans, 0);
+    assert!(index.exists() && lock.exists());
+    fs::remove_file(claim).unwrap();
+    assert_eq!(spool.repair().unwrap().repaired_orphans, 1);
+    assert!(!index.exists() && !lock.exists());
+}
+
+#[test]
+fn live_controller_refuses_busy_lock_without_fabricating_void() {
+    let (_dir, spool) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&spool);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(spool.path().join(".lock"))
+        .unwrap();
+    assert!(crate::os::files::try_lock_exclusive(&lock).unwrap());
+    assert_eq!(
+        spool
+            .waiter_try_void(&waiter, &idx, VoidReason::Withdrawn)
+            .unwrap_err()
+            .reason,
+        "spool_busy"
+    );
+    assert!(!spool.path().join("claims").join(&idx.request_id).exists());
+    drop(lock);
+    assert!(
+        spool
+            .waiter_try_void(&waiter, &idx, VoidReason::Withdrawn)
+            .unwrap()
+    );
+}
+
+#[test]
+fn malformed_identity_is_not_absent() {
+    let (_dir, spool) = make_spool(SpoolPreset::Webhook);
+    assert!(
+        read_spool_identity_if_present(&spool.path().join("missing"))
+            .unwrap()
+            .is_none()
+    );
+    fs::write(spool.path().join("spool.json"), b"{").unwrap();
+    assert_eq!(
+        read_spool_identity_if_present(spool.path())
+            .unwrap_err()
+            .reason,
+        "spool_meta_invalid"
+    );
+}
+
+#[test]
+fn foreign_guards_and_mismatched_indexes_cannot_mutate_another_request() {
+    let (_dir_a, a) = make_spool(SpoolPreset::Webhook);
+    let (_dir_b, b) = make_spool(SpoolPreset::Webhook);
+    let (waiter, idx) = pending(&a);
+    let payload = test_payload(&idx.request_id, SpoolTask::Answer, 900_000, 60_000);
+    assert_eq!(
+        a.publish_request(b.preflight_reserve().unwrap(), &payload)
+            .unwrap_err()
+            .reason,
+        "spool_guard_mismatch"
+    );
+    assert_eq!(
+        b.waiter_try_void(&waiter, &idx, VoidReason::Withdrawn)
+            .unwrap_err()
+            .reason,
+        "spool_guard_mismatch"
+    );
+    let mut wrong = idx.clone();
+    wrong.task = SpoolTask::Judge;
+    assert_eq!(
+        a.waiter_try_collect_response(&waiter, &wrong)
+            .unwrap_err()
+            .reason,
+        "spool_guard_mismatch"
+    );
+    assert!(
+        a.waiter_try_void(&waiter, &idx, VoidReason::Withdrawn)
+            .unwrap()
+    );
 }
 
 #[test]

@@ -88,8 +88,7 @@ pub fn recovery_authorize(
             "manual authorization requires manual participation mode and an allowed active capability"
         );
     }
-    Store::read_only(config)?.context("journal not initialized")?;
-    let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(config)?;
+    let (_account, _gate, mut store) = AccountLock::acquire_existing_matching_routing(config)?;
     store.authorize_with_guard(config, epoch, kind, guard)
 }
 
@@ -143,8 +142,14 @@ pub fn recovery_triage_filtered(
     filter: crate::store::TriageFilter,
 ) -> Result<Value> {
     match Store::read_only(config)? {
-        Some(store) => store.uncertainty_triage_filtered(config, filter),
+        Some(store) => {
+            let mut report = store.uncertainty_triage_filtered(config, filter)?;
+            report["journal_initialized"] = json!(true);
+            Ok(report)
+        }
         None => Ok(json!({
+            "journal_initialized": false,
+            "status": "not_initialized",
             "checked_at": now(),
             "latest_observed_epoch": null,
             "total_unresolved": 0,
@@ -236,7 +241,8 @@ pub async fn recovery_resolve(
             _ = tokio::signal::ctrl_c() => {
                 if let Some(mut read) = runtime.identity.take() {
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                    let _ = runtime.abort_and_finalize_read(&mut read.flight, deadline).await;
+                    runtime.abort_and_finalize_read(&mut read.flight, deadline).await
+                        .context("recovery interrupted; failed to finalize identity read")?;
                 }
                 bail!("recovery interrupted");
             }
@@ -246,6 +252,8 @@ pub async fn recovery_resolve(
         bail!("recovery identity unverified");
     }
     let mut seen = Vec::new();
+    let mut usable_evidence = false;
+    let mut response_received = false;
     for _ in 0..2 {
         let mut op = runtime
             .store
@@ -282,7 +290,8 @@ pub async fn recovery_resolve(
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 _ = tokio::signal::ctrl_c() => {
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-                    let _ = runtime.abort_and_finalize_read(&mut flight, deadline).await;
+                    runtime.abort_and_finalize_read(&mut flight, deadline).await
+                        .context("recovery interrupted; failed to finalize reconciliation read")?;
                     bail!("recovery interrupted");
                 }
             }
@@ -292,6 +301,7 @@ pub async fn recovery_resolve(
             .ok()
             .and_then(|hosted| hosted.class_settlement.clone());
         if let Some(response) = runtime.finish_read(&flight, result)? {
+            response_received = true;
             let usable = runtime.recovery_response_with_activity(
                 &mut op,
                 &key,
@@ -300,6 +310,7 @@ pub async fn recovery_resolve(
                 flight.activity_generation,
                 None,
             )?;
+            usable_evidence |= usable;
             if usable && let Some(settlement) = class_settlement {
                 settlement.mark_valid();
             }
@@ -313,10 +324,47 @@ pub async fn recovery_resolve(
         op.state.as_str(),
         "unknown" | "queued" | "included_pending" | "dispatching"
     ) && (initial_state != "confirmed" || op.state != "confirmed");
-    Ok(
-        json!({"operation_id":op.id,"state":op.state,"resolved":resolved,
-        "network_requests_reset":false,"evidence":"authenticated_bound_request","finality":"node_reported_only"}),
-    )
+    let attempted = !seen.is_empty();
+    let at = now();
+    let restriction = if resolved {
+        None
+    } else {
+        let inspection = runtime
+            .store
+            .operation_inspection(&runtime.config, &[op.id], at)?;
+        let floors = &inspection
+            .first()
+            .context("operation missing")?
+            .reconciliation["floors"];
+        [
+            ("operation", "operation_poll"),
+            ("local", "local_backoff"),
+            ("retained", "retained_floor"),
+            ("service", "reconciliation_service"),
+            ("server", "server_restriction"),
+            ("source", "request_restriction"),
+        ]
+        .into_iter()
+        .filter_map(|(key, reason)| Some((reason, floors[key].as_i64()?)))
+        .filter(|&(_, deadline)| deadline > at)
+        .max_by_key(|&(_, deadline)| deadline)
+    };
+    let evidence = if usable_evidence {
+        "authenticated_bound_request"
+    } else if response_received {
+        "unusable_bound_response"
+    } else {
+        "retained_journal"
+    };
+    Ok(json!({
+        "operation_id":op.id,"state":op.state,"resolved":resolved,
+        "target_request_attempted":attempted,
+        "skip_reason":(!attempted).then(|| restriction.map_or("read_not_admitted", |(reason, _)| reason)),
+        "active_restriction":restriction.map(|(reason, _)| reason),
+        "retry_at":restriction.map(|(_, deadline)| deadline),
+        "network_requests_reset":false,"evidence":evidence,
+        "finality":if usable_evidence { "node_reported_only" } else { "not_verified" }
+    }))
 }
 pub(crate) fn status_evidence(config: &Config) -> Result<Value> {
     Ok(match Store::read_only(config)? {
@@ -701,12 +749,15 @@ pub fn recover_model(
     mut guard: Option<&mut crate::lifecycle::ManagedMutationGuard>,
 ) -> Result<usize> {
     let (_account, _gate, mut store) = AccountLock::acquire_existing_nonmutating(config)?;
+    store.routing_change_allowed(config)?;
     if let Some(g) = guard.as_mut() {
         g.cancel_before_effect()?;
     }
     store.bind_routing(config)?;
     store.publish_dispatch_witness()?;
-    store.recover()?;
+    store
+        .recover()
+        .context("failed to recover interrupted work before model abandonment")?;
     store.abandon_models()
 }
 
@@ -1068,15 +1119,11 @@ impl HostContext {
         )
     }
 
-    fn sync_traffic_digests(&mut self) {
-        let account_gen = self.store.control().map(|c| c.generation).unwrap_or(0);
+    fn sync_traffic_digests(&mut self) -> Result<()> {
+        let account_gen = self.store.control()?.generation;
         let mut lane_revs = [0i64; LaneId::COUNT];
         for (idx, lane) in LaneId::ALL.into_iter().enumerate() {
-            lane_revs[idx] = self
-                .store
-                .lane_control(lane)
-                .map(|c| c.control_revision)
-                .unwrap_or(0);
+            lane_revs[idx] = self.store.lane_control(lane)?.control_revision;
         }
         let stamp = (
             self.authority_epoch,
@@ -1086,6 +1133,7 @@ impl HostContext {
             lane_revs,
         );
         self.traffic_digests.sync(stamp, now());
+        Ok(())
     }
 
     fn finish_usable_activity(
@@ -1094,8 +1142,12 @@ impl HostContext {
         kind: crate::protocol::ActivityKind,
         observe: impl FnOnce(&mut TrafficDigestTracker) -> bool,
     ) {
-        self.sync_traffic_digests();
-        let changed = observe(&mut self.traffic_digests);
+        let changed = if self.sync_traffic_digests().is_ok() {
+            observe(&mut self.traffic_digests)
+        } else {
+            self.traffic_digests = TrafficDigestTracker::default();
+            true
+        };
         self.record_activity_for_gen(generation, kind, crate::net::traffic::Counter::Usable, 1);
         if changed {
             self.record_activity_for_gen(

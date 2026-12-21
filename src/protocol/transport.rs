@@ -16,10 +16,11 @@ pub(crate) struct EffectDispatchCutoff {
 }
 
 impl EffectDispatchCutoff {
-    pub(crate) fn allows_preconnect_advance(&self, now: Instant) -> bool {
+    pub(super) fn allows_send(&self) -> bool {
         if self.stop.as_ref().is_some_and(|stop| *stop.borrow()) {
             return false;
         }
+        let now = Instant::now();
         if self
             .observation_admit_before
             .is_some_and(|before| now >= before)

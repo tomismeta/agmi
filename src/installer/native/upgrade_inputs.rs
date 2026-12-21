@@ -245,21 +245,95 @@ pub(super) fn validate_update_payload(payload: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_continuation(
+    record: &Record,
+    request: &Request<'_>,
+    current: &migration::UpgradeInspection,
+    seal: &Value,
+) -> Result<()> {
+    let token = record.payload["token"].as_str();
+    let sealed = current.kind == UpgradeKind::Pending
+        || (token.is_some()
+            && (current.kind == UpgradeKind::Compatible || seal["token"].as_str() == token));
+    if sealed {
+        ensure!(
+            request.proposal.is_none()
+                && token.is_some()
+                && (current.journal_format.is_none() || seal["token"].as_str() == token),
+            "sealed continuation does not accept changed authorization"
+        );
+    }
+    if let Some(expected) = request.expected_token() {
+        ensure!(
+            token == Some(expected)
+                || (token.is_none()
+                    && !sealed
+                    && record.payload["phase"] == "converting"
+                    && record.payload["conversion"] == true
+                    && current.kind == UpgradeKind::Conversion),
+            "continuation token differs from update authorization"
+        );
+    }
+    Ok(())
+}
+
+fn explicit_preview(config: &Path, proposal: &mut Value, record: &Record) -> Result<Value> {
+    if let Some(id) = record.payload["initial_database_id"].as_str() {
+        ensure!(
+            proposal["adopt_legacy"] == true
+                && proposal
+                    .get("initial_database_id")
+                    .is_none_or(|value| value == id),
+            "initial adoption proposal differs from update authorization"
+        );
+        proposal["initial_database_id"] = json!(id);
+    }
+    migration::preview(config, proposal)
+}
+
+pub(super) fn historical_complete(
+    inspection: &migration::UpgradeInspection,
+    seal: &Value,
+    record: &Record,
+) -> bool {
+    matches!(
+        inspection.kind,
+        UpgradeKind::Conversion | UpgradeKind::MarkerOnly
+    ) && seal["phase"] == "complete"
+        && seal["recovery_supported"] == true
+        && seal["further_migration_required"] == true
+        && seal["recovery_prerequisite"].is_null()
+        && seal["token"].is_string()
+        && seal["token"] == record.payload["token"]
+        && seal["candidate_sha256"] == inspection.source_sha256
+        && seal["target_journal_format"].as_i64() == inspection.journal_format
+}
+
 pub(super) fn seal_phase_uncommitted(phase: Option<&str>) -> bool {
-    matches!(phase, None | Some("" | "none" | "absent" | "not_started"))
+    matches!(phase, Some("absent" | "not_started"))
 }
 
 pub(super) fn seal_blocks_update_cleanup(seal: &Value, record: &Record) -> bool {
+    use crate::decision::store_control::SealAdmissibility;
     let phase = seal["phase"].as_str();
-    if seal_phase_uncommitted(phase) {
-        return false;
-    }
-    if phase != Some("complete") {
-        return true;
-    }
-    record.payload["token"]
-        .as_str()
-        .is_some_and(|token| seal["token"].as_str() == Some(token))
+    let decision = if seal_phase_uncommitted(phase) {
+        SealAdmissibility::Absent
+    } else if let (Some(target), Some(token)) = (
+        seal["target_journal_format"].as_i64(),
+        seal["token"].as_str(),
+    ) && seal["recovery_supported"] == true
+    {
+        if record.payload["token"].as_str() == Some(token) {
+            SealAdmissibility::Recoverable { target }
+        } else {
+            SealAdmissibility::TokenMismatch {
+                complete: phase == Some("complete"),
+            }
+        }
+    } else {
+        SealAdmissibility::Invalid
+    };
+    decision.blocks_cleanup()
 }
 
 pub(super) fn boot_identity() -> Result<String> {
@@ -423,7 +497,44 @@ pub(super) fn upgrade_inputs(config: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+struct ValidatedInputs {
+    digest: String,
+    token: Value,
+}
+
 impl Installation {
+    fn validated_inputs(&mut self, request: &Request<'_>) -> Result<ValidatedInputs> {
+        let inspection = self
+            .inspection
+            .as_ref()
+            .context("missing source inspection")?;
+        if inspection.kind == UpgradeKind::Compatible {
+            self.failure = "configuration_invalid";
+            startup_config(&self.config)?;
+        }
+        self.failure = "migration_conflict";
+        if inspection.kind == UpgradeKind::Conversion
+            && let Some(expected) = request.expected_token()
+        {
+            let preview = migration::preview(&self.config, &self.proposal)?;
+            ensure!(
+                preview["token"].as_str() == Some(expected)
+                    && (preview["risk_change_required"] == false
+                        || request.accept_risk_change() == Some(expected)),
+                "migration approval does not match the canonical preview"
+            );
+        }
+        let token = inspection
+            .pending
+            .as_ref()
+            .and_then(|status| status["token"].as_str())
+            .or(request.expected_token());
+        Ok(ValidatedInputs {
+            digest: upgrade_inputs(&self.config)?,
+            token: json!(token),
+        })
+    }
+
     pub(super) fn persist_transaction(&self) -> Result<()> {
         ensure!(
             update_state::read(&self.root)?.is_some_and(|saved| self
@@ -470,7 +581,12 @@ impl Installation {
                     .context("missing input identity")?,
             "configuration or guidance changed during update"
         );
-        let observed = migration::inspect_upgrade(&self.config)?;
+        Self::verify_control_inputs(record, &migration::inspect_upgrade(&self.config)?)
+    }
+    fn verify_control_inputs(
+        record: &Record,
+        observed: &migration::UpgradeInspection,
+    ) -> Result<()> {
         ensure!(
             serde_json::to_value(&observed.database_id)? == record.payload["database_id"],
             "database identity changed during update"
@@ -534,7 +650,12 @@ impl Installation {
         sync_directory(&self.units)?;
         self.control(&["daemon-reload"])
     }
-    pub(super) fn capture_transaction(&mut self, id: &str, request: &Request<'_>) -> Result<()> {
+    fn capture_transaction(
+        &mut self,
+        id: &str,
+        request: &Request<'_>,
+        inputs: ValidatedInputs,
+    ) -> Result<()> {
         let intent = self.repair_intent().inspect_err(|_| {
             self.failure = "service_state_unavailable";
         })?;
@@ -580,10 +701,10 @@ impl Installation {
                 "timer":intent.timer == "active" && !request.stopped && !maintenance,
                 "enablement":intent.enablement,"definitions":definitions,"boot":boot_identity()?,"original_pause":inspection.paused,
                 "paused":inspection.paused,"generation":inspection.generation,"database_id":inspection.database_id,
-                "dispatch_sequence":inspection.dispatch_sequence,"inputs":upgrade_inputs(&self.config)?,
+                "dispatch_sequence":inspection.dispatch_sequence,"inputs":inputs.digest,
                 "conversion":self.maintenance(),"explicit_maintenance":maintenance,
                 "authorization":if self.automatic || (inspection.kind == UpgradeKind::Pending && request.proposal.is_none()) { "preserving" } else { "explicit" },
-                "token":inspection.pending.as_ref().and_then(|p| p["token"].as_str()),
+                "token":inputs.token,
                 "decision":false,"pause_pending":false,"resume":null}),
         });
         update_state::save(&self.root, self.transaction.as_ref().unwrap())?;
@@ -691,6 +812,28 @@ impl Installation {
             && crate::config::Config::load(&self.config)?.revision()?
                 == record.payload["candidate_revision"])
     }
+    pub(super) fn checkpoint_initial_adoption(
+        &mut self,
+        current: &migration::UpgradeInspection,
+    ) -> Result<()> {
+        let record = self.transaction.as_mut().context("missing transaction")?;
+        ensure!(
+            record.payload["database_id"].is_null()
+                && record.payload["dispatch_sequence"].is_null()
+                && (record.payload["initial_database_id"].is_null()
+                    || record.payload["initial_database_id"].as_str()
+                        == current.database_id.as_deref()),
+            "initial adoption authority changed"
+        );
+        let token = record.payload["token"]
+            .as_str()
+            .context("missing adoption token")?;
+        migration::verify_initial_adoption(&self.config, current, token)?;
+        record.payload["database_id"] = json!(current.database_id);
+        record.payload["dispatch_sequence"] = json!(current.dispatch_sequence);
+        self.persist_transaction()
+    }
+
     pub(super) fn convert_transaction(&mut self, id: &str, request: &Request<'_>) -> Result<bool> {
         self.phase = "migration";
         self.failure = "migration_conflict";
@@ -699,7 +842,7 @@ impl Installation {
         let token = record.payload["token"].as_str().map(str::to_owned);
         if record.payload["decision"] == true
             && request.proposal.is_none()
-            && request.expected_token.is_none()
+            && request.expected_token().is_none()
         {
             self.migration = json!({"phase":"decision_required","release_id":id,"token":token,
                 "approval_required":true,"participation_resumed":false,"decision_reason":record.payload["decision_reason"],"target_journal_format":CURRENT_JOURNAL_FORMAT});
@@ -707,12 +850,9 @@ impl Installation {
             return Ok(false);
         }
         let sealed = migration::status(&inspection.state_dir)?;
+        validate_continuation(record, request, &inspection, &sealed)?;
         let completed = if inspection.kind == UpgradeKind::Pending {
             let sealed_token = sealed["token"].as_str().context("missing sealed token")?;
-            ensure!(
-                token.as_deref().is_none_or(|token| token == sealed_token),
-                "canonical seal differs from update authorization"
-            );
             migration::resume(&self.config, &inspection.state_dir, sealed_token)?
         } else if inspection.kind == UpgradeKind::Compatible {
             if let Some(token) = token {
@@ -744,23 +884,25 @@ impl Installation {
             } else {
                 anyhow::bail!("conversion completion lacks exact recorded approval")
             }
-        } else if token.is_some()
-            && sealed["phase"] == "complete"
-            && sealed["token"].as_str() == token.as_deref()
-            && sealed["further_migration_required"] == true
-        {
-            // Re-entry after a crash between finishing a historical seal and
-            // checkpointing the transition to a distinct current-format approval.
-            let expected = token.as_deref().expect("checked token present");
-            if record.cancelled {
-                sealed.clone()
-            } else {
-                migration::resume(&self.config, &inspection.state_dir, expected)?
-            }
+        } else if historical_complete(&inspection, &sealed, record) {
+            migration::resume(
+                &self.config,
+                &inspection.state_dir,
+                token
+                    .as_deref()
+                    .context("missing historical authorization")?,
+            )?
         } else {
+            if let Some(predecessor) = record.payload["historical_token"].as_str() {
+                ensure!(
+                    sealed["phase"] == "complete" && sealed["token"] == predecessor,
+                    "historical migration predecessor changed"
+                );
+            }
             self.verify_transaction_inputs()?;
             let preserving = !record.cancelled && record.payload["authorization"] == "preserving";
-            if preserving
+            let automatic = preserving || (record.cancelled && request.proposal.is_none());
+            if automatic
                 && let migration::AutomaticUpgrade::DecisionRequired(reason) =
                     migration::automatic_upgrade(&self.config)?
             {
@@ -774,10 +916,10 @@ impl Installation {
                 self.failure = "decision_required";
                 return Ok(false);
             }
-            let preview = if preserving || (record.cancelled && request.proposal.is_none()) {
+            let preview = if automatic {
                 migration::automatic_preview(&self.config)?
             } else {
-                migration::preview(&self.config, &self.proposal)?
+                explicit_preview(&self.config, &mut self.proposal, record)?
             };
             let preview_token = preview["token"]
                 .as_str()
@@ -785,19 +927,23 @@ impl Installation {
             if let Some(token) = token.as_deref() {
                 ensure!(token == preview_token, "approved migration inputs changed");
             }
+            ensure!(
+                request
+                    .expected_token()
+                    .is_none_or(|token| token == preview_token),
+                "approval token differs from exact preview"
+            );
+            let record = self.transaction.as_mut().unwrap();
+            if preview["snapshot"]["branch"] == "initial_adoption" {
+                record.payload["initial_database_id"] =
+                    preview["request"]["initial_database_id"].clone();
+            }
+            record.payload["token"] = json!(preview_token);
             if !preserving
-                && (request.expected_token != Some(preview_token)
+                && (request.expected_token() != Some(preview_token)
                     || (preview["risk_change_required"] == true
-                        && request.accept_risk_change != Some(preview_token)))
+                        && request.accept_risk_change() != Some(preview_token)))
             {
-                ensure!(
-                    request
-                        .expected_token
-                        .is_none_or(|token| token == preview_token),
-                    "approval token differs from exact preview"
-                );
-                let record = self.transaction.as_mut().unwrap();
-                record.payload["token"] = json!(preview_token);
                 record.payload["decision"] = json!(true);
                 self.persist_transaction()?;
                 self.migration = json!({"phase":"decision_required","release_id":id,"token":preview_token,
@@ -807,18 +953,15 @@ impl Installation {
                 self.failure = "decision_required";
                 return Ok(false);
             }
-            self.transaction.as_mut().unwrap().payload["token"] = json!(preview_token);
-            self.transaction.as_mut().unwrap().payload["decision"] = json!(false);
-            self.transaction.as_mut().unwrap().payload["candidate_sha256"] =
-                preview["seal"]["candidate_sha256"].clone();
-            self.transaction.as_mut().unwrap().payload["candidate_revision"] =
-                preview["seal"]["effective_revision"].clone();
+            record.payload["decision"] = json!(false);
+            record.payload["candidate_sha256"] = preview["seal"]["candidate_sha256"].clone();
+            record.payload["candidate_revision"] = preview["seal"]["effective_revision"].clone();
             self.persist_transaction()?;
             migration::apply(
                 &self.config,
                 &preview["request"],
                 preview_token,
-                request.accept_risk_change,
+                request.accept_risk_change(),
             )?
         };
         ensure!(
@@ -828,27 +971,37 @@ impl Installation {
         let after = migration::inspect_upgrade(&self.config)?;
         if after.kind != UpgradeKind::Compatible {
             ensure!(
-                !self.transaction.as_ref().unwrap().cancelled,
-                "cancelled historical recovery requires a new conversion decision"
-            );
-            // Historical completed seals may require a distinct current conversion.
-            ensure!(
-                completed["further_migration_required"] == true,
+                completed["phase"] == "complete"
+                    && completed["further_migration_required"] == true
+                    && completed["target_journal_format"].as_i64() == after.journal_format,
                 "conversion remains incomplete"
             );
-            self.transaction.as_mut().unwrap().payload["token"] = Value::Null;
-            self.transaction.as_mut().unwrap().payload["inputs"] =
-                json!(upgrade_inputs(&self.config)?);
-            self.transaction.as_mut().unwrap().payload["paused"] = json!(after.paused);
-            self.transaction.as_mut().unwrap().payload["generation"] = json!(after.generation);
+            let record = self.transaction.as_mut().unwrap();
+            record.payload["historical_token"] = completed["token"].clone();
+            record.payload["token"] = Value::Null;
+            record.payload["decision"] = json!(false);
+            record.payload["initial_database_id"] = Value::Null;
+            record.payload["inputs"] = json!(upgrade_inputs(&self.config)?);
+            record.payload["paused"] = json!(after.paused);
+            record.payload["generation"] = json!(after.generation);
+            record.payload["database_id"] = json!(after.database_id);
+            record.payload["dispatch_sequence"] = json!(after.dispatch_sequence);
+            if record.cancelled {
+                record.payload["authorization"] = json!("explicit");
+            }
             self.persist_transaction()?;
-            return self.convert_transaction(id, request);
+            let next = Request {
+                approval: None,
+                ..*request
+            };
+            return self.convert_transaction(id, &next);
         }
         let record = self.transaction.as_mut().unwrap();
         record.payload["inputs"] = json!(upgrade_inputs(&self.config)?);
         record.payload["paused"] = json!(after.paused);
         record.payload["generation"] = json!(after.generation);
         record.payload["database_id"] = json!(after.database_id);
+        record.payload["dispatch_sequence"] = json!(after.dispatch_sequence);
         record.payload["revision"] = json!(crate::config::Config::load(&self.config)?.revision()?);
         self.migration = completed_migration_evidence(
             id,
@@ -1064,12 +1217,11 @@ impl Installation {
                     .is_some_and(|(actual, before)| actual >= before),
             "cancelled pre-conversion dispatch authority regressed"
         );
-        if let Ok(seal) = migration::status(&current.state_dir) {
-            ensure!(
-                !seal_blocks_update_cleanup(&seal, &record),
-                "cancelled update already committed a sealed conversion; cannot clear source"
-            );
-        }
+        let seal = migration::status(&current.state_dir)?;
+        ensure!(
+            !seal_blocks_update_cleanup(&seal, &record),
+            "cancelled update already committed a sealed conversion; cannot clear source"
+        );
         ensure!(
             !self.config_only_complete(&current)?,
             "cancelled update already committed config-only conversion; cannot clear source"
@@ -1133,17 +1285,18 @@ impl Installation {
         let source = record.header.source.clone();
         let target = record.header.target.clone();
         let nonce = record.header.nonce.clone();
-        let had_conversion = record.payload["conversion"] == true;
+        let sealed = (record.payload["conversion"] == true)
+            .then(|| migration::status(&current.state_dir))
+            .transpose()?;
         let token = record.payload["token"].clone();
         self.stop_on_failure = false;
         self.observed_restoration("cancelled", false);
         record_previous_release(&self.root, &source, &target)?;
         update_state::remove(&self.root, &nonce)?;
         sync_directory(&self.root)?;
-        if had_conversion {
-            let sealed = migration::status(&current.state_dir).ok();
+        if let Some(sealed) = sealed.as_ref() {
             self.migration =
-                completed_migration_evidence(id, token, Some(false), &current, sealed.as_ref());
+                completed_migration_evidence(id, token, Some(false), &current, Some(sealed));
         } else {
             self.migration = json!({"phase":"not_required","participation_resumed":false});
         }
@@ -1167,7 +1320,7 @@ impl Installation {
         let same_boot = record.payload["boot"] == boot_identity()?;
         let runtime = record.payload["runtime"] == true;
         let timer = record.payload["timer"] == true;
-        let config = crate::config::Config::load(&self.config)?;
+        let config = startup_config(&self.config)?;
         let revision = record.payload["revision"]
             .as_str()
             .context("missing ready configuration revision")?;
@@ -1467,7 +1620,7 @@ impl Installation {
                     let sealed = if record.payload["database_id"].is_null()
                         || inspected.journal_format.is_some()
                     {
-                        migration::status(&inspected.state_dir).ok()
+                        Some(migration::status(&inspected.state_dir)?)
                     } else {
                         None
                     };
@@ -1506,7 +1659,8 @@ impl Installation {
                 self.already_current = true;
                 return Ok(());
             }
-            self.capture_transaction(id, request)?;
+            let inputs = self.validated_inputs(request)?;
+            self.capture_transaction(id, request, inputs)?;
             self.migrate = self.transaction.as_ref().unwrap().payload["conversion"] == true;
         }
         let record = self.transaction.as_ref().unwrap().clone();
@@ -1568,16 +1722,13 @@ impl Installation {
             };
             let current = migration::inspect_upgrade(&self.config)?;
             let config_committed = self.config_only_complete(&current)?;
-            let raw_seal = migration::status(&current.state_dir).ok();
-            let blocking_seal = raw_seal
-                .as_ref()
-                .is_some_and(|seal| seal_blocks_update_cleanup(seal, &record));
-            let seal_state = record.payload["token"].as_str().and_then(|token| {
-                raw_seal
-                    .as_ref()
-                    .filter(|seal| seal["token"].as_str() == Some(token))
-                    .map(|seal| seal["phase"].as_str().unwrap_or_default().to_owned())
-                    .filter(|seal_phase| !seal_phase_uncommitted(Some(seal_phase.as_str())))
+            let seal = migration::status(&current.state_dir)?;
+            let blocking_seal = seal_blocks_update_cleanup(&seal, &record);
+            let seal_state = seal["phase"].as_str().filter(|phase| {
+                seal["recovery_supported"] == true
+                    && seal["token"].is_string()
+                    && seal["token"] == record.payload["token"]
+                    && !seal_phase_uncommitted(Some(phase))
             });
             let no_seal = !blocking_seal && !config_committed;
             let nonce_verified =
@@ -1590,14 +1741,38 @@ impl Installation {
             let pins_verified =
                 verified_pinned_executable(&self.root, &self.config, &record, &selected, None)
                     .is_ok();
+            let stopped_verified = self.verify_upgrade_stopped().is_ok();
+            let exact_destination = fs::canonicalize(&self.config)
+                .is_ok_and(|path| path == record.header.config)
+                && current.state_dir.is_absolute();
+            let reselect_source = request.action == "activate" && request.target != id;
+            if phase == "converting"
+                && !reselect_source
+                && record.payload["conversion"] == true
+                && record.payload["database_id"].is_null()
+                && seal_state.is_some()
+                && seal["branch"] == "initial_adoption"
+                && matches!(
+                    sel,
+                    crate::decision::lifecycle::Selection::Target
+                        | crate::decision::lifecycle::Selection::Same
+                )
+                && self.lock.is_some()
+                && nonce_verified
+                && pins_verified
+                && stopped_verified
+                && exact_destination
+            {
+                self.checkpoint_initial_adoption(&current)?;
+            }
+            let authority = &self.transaction.as_ref().unwrap().payload;
             let authority_verified = serde_json::to_value(&current.database_id).ok().as_ref()
-                == Some(&record.payload["database_id"])
-                && (record.payload["dispatch_sequence"].is_null()
+                == Some(&authority["database_id"])
+                && (authority["dispatch_sequence"].is_null()
                     || current
                         .dispatch_sequence
-                        .zip(record.payload["dispatch_sequence"].as_i64())
+                        .zip(authority["dispatch_sequence"].as_i64())
                         .is_some_and(|(actual, before)| actual >= before));
-            let stopped_verified = self.verify_upgrade_stopped().is_ok();
             let inputs_verified = self.verify_transaction_inputs().is_ok();
             let definitions_verified = self.canonical_definitions_verified();
             let loaded_verified = self.loaded(id).is_ok() && self.repair_loaded(true).is_ok();
@@ -1607,9 +1782,6 @@ impl Installation {
                         .and_then(|cfg| cfg.revision())
                         .is_ok_and(|actual| actual == expected)
                 });
-            let exact_destination = fs::canonicalize(&self.config)
-                .is_ok_and(|path| path == record.header.config)
-                && current.state_dir.is_absolute();
             let source_dir = self.root.join(&record.header.source);
             let source_schema_ok = validate_retained_source(&source_dir, &record.header.source)
                 .ok()
@@ -1628,18 +1800,12 @@ impl Installation {
             let source_unchanged = source_schema_ok
                 && authority_verified
                 && no_seal
+                && record.payload["historical_token"].is_null()
                 && (sel == crate::decision::lifecycle::Selection::Source
                     || matches!(phase, "prepared" | "quiescing")
                     || (sel == crate::decision::lifecycle::Selection::Target
                         && record.header.source != record.header.target
                         && inputs_verified));
-            let reselect_source = request.action == "activate"
-                && request.target == record.header.source
-                && record.header.source != record.header.target
-                && request.proposal.is_none()
-                && request.expected_token.is_none()
-                && !request.migrate
-                && !request.migration_only;
             let explicit_approved = phase == "converting"
                 && matches!(
                     sel,
@@ -1652,11 +1818,11 @@ impl Installation {
                 )
                 && no_seal
                 && inputs_verified
-                && request.expected_token.is_some()
+                && request.expected_token().is_some()
                 && (|| -> Result<bool> {
-                    let expected = request.expected_token.context("missing token")?;
+                    let expected = request.expected_token().context("missing token")?;
                     let preview = if request.proposal.is_some() {
-                        migration::preview(&self.config, &self.proposal)?
+                        explicit_preview(&self.config, &mut self.proposal, &record)?
                     } else if matches!(
                         migration::automatic_upgrade(&self.config)?,
                         migration::AutomaticUpgrade::Preserving
@@ -1671,13 +1837,14 @@ impl Installation {
                             .as_str()
                             .is_none_or(|recorded| recorded == preview_token)
                         && (preview["risk_change_required"] != true
-                            || request.accept_risk_change == Some(preview_token)))
+                            || request.accept_risk_change() == Some(preview_token)))
                 })()
                 .unwrap_or(false);
             let conversion = if config_committed {
                 crate::decision::lifecycle::Conversion::ConfigCommitted
-            } else if seal_state.as_deref() == Some("complete")
-                && current.kind == UpgradeKind::Compatible
+            } else if seal_state == Some("complete")
+                && (current.kind == UpgradeKind::Compatible
+                    || historical_complete(&current, &seal, &record))
             {
                 crate::decision::lifecycle::Conversion::SealedComplete
             } else if seal_state.is_some() && current.kind == UpgradeKind::Pending {
@@ -1712,7 +1879,7 @@ impl Installation {
                 init: crate::decision::lifecycle::Init::Established,
                 cancelled: true,
                 pause_pending: record.payload["pause_pending"] == true,
-                decision: reselect_source && source_unchanged,
+                decision: reselect_source,
             };
             let evidence = crate::decision::lifecycle::Evidence {
                 lease: self.lock.is_some(),
@@ -1737,7 +1904,14 @@ impl Installation {
                 absent_final: false,
                 active_intent_current: false,
             };
-            match crate::decision::lifecycle::advance(state, &evidence) {
+            let step = crate::decision::lifecycle::advance(state, &evidence);
+            ensure!(
+                !reselect_source
+                    || (request.target == record.header.source
+                        && step == crate::decision::lifecycle::Step::ClearSource),
+                "requested source release cannot be safely reselected"
+            );
+            match step {
                 crate::decision::lifecycle::Step::ClearSource => {
                     if sel != crate::decision::lifecycle::Selection::Source {
                         self.verify_upgrade_stopped()?;
@@ -1757,6 +1931,8 @@ impl Installation {
                     self.sync_current_links_and_reload(id)?;
                     return self.finish_cancelled_transaction(id);
                 }
+                crate::decision::lifecycle::Step::AwaitDecision
+                    if inputs_verified && request.expected_token().is_none() && self.migrate => {}
                 crate::decision::lifecycle::Step::Convert
                 | crate::decision::lifecycle::Step::Resume
                 | crate::decision::lifecycle::Step::MarkReady
@@ -1772,10 +1948,18 @@ impl Installation {
         if matches!(phase, "prepared" | "quiescing") {
             self.phase = "stopping";
             self.failure = "migration_conflict";
-            if record.payload["pause_pending"] != true {
-                self.verify_transaction_inputs()?;
-            }
             let _stop_exclusion = self.acquire_stop_exclusion()?;
+            self.inspect_upgrade()?;
+            let inputs = self.validated_inputs(request)?;
+            ensure!(
+                record.payload["inputs"] == inputs.digest
+                    && record.payload["token"] == inputs.token
+                    && record.payload["conversion"] == self.maintenance(),
+                "update inputs or approval changed before quiescing"
+            );
+            if record.payload["pause_pending"] != true {
+                Self::verify_control_inputs(&record, self.inspection.as_ref().unwrap())?;
+            }
             self.transaction_phase("quiescing")?;
             self.stop_on_failure = true;
             if self.migrate || record.payload["explicit_maintenance"] == true {
@@ -1824,7 +2008,14 @@ impl Installation {
             if self.migrate {
                 self.verify_autostart_disabled()?;
                 if !self.convert_transaction(id, request)? {
-                    self.observed_restoration("pending", false);
+                    self.observed_restoration(
+                        if record.cancelled {
+                            "cancelled"
+                        } else {
+                            "pending"
+                        },
+                        false,
+                    );
                     self.stop_on_failure = false;
                     return Ok(());
                 }

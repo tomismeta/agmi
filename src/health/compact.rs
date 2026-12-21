@@ -1,4 +1,4 @@
-use super::{LANES, operational_summary};
+use super::LANES;
 use serde_json::{Value, json};
 
 const TOP_FIELDS: &str = "healthy,checked_at,sampled_at,issues,warnings,attention_required,initialized,paused,reload_blocked,controller_stopped,hosted_identity_verified,heartbeat_age_seconds,observation_age_seconds,heartbeat_recent,observing,preparing,pending_age_seconds,epoch_observed_age_seconds,admission_blocked,unresolved_model_attempts,oldest_unresolved_operation,oldest_unresolved_since,oldest_unresolved_age_seconds,affected_capabilities,progress_age_seconds,last_safety_observation_at,process_identity,evidence,notifications,mutations,expect_participation,state_free_mib,operational_now,operator_action_required,severity,repair_requested,repair_outcome,next_before,reads_truncated";
@@ -127,15 +127,23 @@ fn fields(value: &Value, names: &str, truncated: &mut bool) -> Value {
         let projected = match v {
             Value::String(text) if text.len() > 160 => {
                 *truncated = true;
-                json!(format!("{}…", truncate_str(text, 160)))
+                if matches!(
+                    name,
+                    "message" | "instruction" | "note" | "recovery_prerequisite"
+                ) {
+                    json!(SAFE_INSPECTION)
+                } else {
+                    json!(format!("{}…", truncate_str(text, 160)))
+                }
             }
             Value::Array(rows) => {
-                if rows.len() > 8 {
+                let max = if name == "issues" { 48 } else { 8 };
+                if rows.len() > max {
                     *truncated = true;
                 }
                 Value::Array(
                     rows.iter()
-                        .take(8)
+                        .take(max)
                         .filter_map(|row| {
                             if row.is_object() || row.is_array() {
                                 *truncated = true;
@@ -176,6 +184,50 @@ fn observation(out: &mut Value, source: &Value, truncated: &mut bool) {
 
 fn scoped_work(out: &mut Value, source: &Value, truncated: &mut bool) {
     observation(out, source, truncated);
+    for key in ["same_assignment_unknown", "lint_operation_id"] {
+        if let Some(value) = source.get(key).filter(|v| v.is_boolean() || v.is_i64()) {
+            out[key] = value.clone();
+        }
+    }
+    if let Some(tags) = source["lint"].as_array() {
+        out["lint"] = Value::Array(
+            tags.iter()
+                .filter(|tag| {
+                    matches!(
+                        tag.as_str(),
+                        Some(
+                            "one_word_sentence_triplet"
+                                | "crammed_all_words_single_sentence"
+                                | "high_history_overlap"
+                        )
+                    )
+                })
+                .take(3)
+                .cloned()
+                .collect(),
+        );
+    }
+    if source["retry_lineage"].is_object() {
+        out["retry_lineage"] = fields(
+            &source["retry_lineage"],
+            "prior_operation_id,prior_state,operation_id,state,reason",
+            truncated,
+        );
+    }
+    if out.get("model").is_none() && source["model"].is_object() {
+        out["model"] = fields(
+            &source["model"],
+            "scope,state,operation_id,corrupt_completion",
+            truncated,
+        );
+    }
+    if out.get("answerloop").is_none() && source["answerloop"]["corrupt_plan"] == true {
+        out["answerloop"] = fields(
+            &source["answerloop"],
+            "operation_id,epoch,corrupt_plan",
+            truncated,
+        );
+    }
     for (key, cols) in [
         (
             "intent",
@@ -248,14 +300,29 @@ fn admission(value: &Value, truncated: &mut bool) -> Value {
     out
 }
 
+const SAFE_INSPECTION: &str = "Inspect --verbose before acting. Do not replay writes.";
+
 fn verbose_command() -> Value {
-    json!({"kind": "instruction", "authorization_required": false, "message": "Use --verbose to see the full command for this configuration."})
+    json!({"kind":"instruction","disposition":"inspect","authorization_required":false,"message":SAFE_INSPECTION})
 }
 
 fn actions(value: &Value, truncated: &mut bool) -> Value {
     let Some(rows) = value.as_array() else {
         return json!([]);
     };
+    if rows.iter().any(|row| {
+        row["message"].as_str().is_some_and(|s| s.len() > 160)
+            || (row["kind"] == "command"
+                && !row["argv"].as_array().is_some_and(|args| {
+                    (1..=8).contains(&args.len())
+                        && args
+                            .iter()
+                            .all(|a| a.as_str().is_some_and(|s| s.len() <= 160))
+                }))
+    }) {
+        *truncated = true;
+        return json!([verbose_command()]);
+    }
     let is_auth = |r: &Value| r["kind"] == "command" && r["authorization_required"] == true;
     let is_qual = |r: &Value| r["kind"] == "instruction" && r["authorization_required"] != true;
     let mut selected = Vec::new();
@@ -286,18 +353,7 @@ fn actions(value: &Value, truncated: &mut bool) -> Value {
                     truncated,
                 );
                 if row["kind"] == "command" {
-                    let argv = &row["argv"];
-                    if argv.as_array().is_some_and(|args| {
-                        (1..=8).contains(&args.len())
-                            && args
-                                .iter()
-                                .all(|a| a.as_str().is_some_and(|s| s.len() <= 160))
-                    }) {
-                        act["argv"] = argv.clone();
-                    } else {
-                        *truncated = true;
-                        return verbose_command();
-                    }
+                    act["argv"] = row["argv"].clone();
                 }
                 act
             })
@@ -312,7 +368,11 @@ fn bound_value(value: &mut Value) -> bool {
             text.truncate(end);
             false
         }
-        Value::Object(obj) if obj.get("kind").is_some_and(|v| v == "command") => {
+        Value::Object(obj)
+            if obj
+                .get("kind")
+                .is_some_and(|v| v == "command" || v == "instruction") =>
+        {
             *value = verbose_command();
             false
         }
@@ -337,7 +397,26 @@ fn bound_value(value: &mut Value) -> bool {
         Value::Object(obj) => {
             let mut shortened = false;
             for (k, child) in obj.iter_mut() {
-                if k != "truncated" && k != "details_truncated" && bound_value(child) {
+                if matches!(
+                    k.as_str(),
+                    "operator_decision"
+                        | "writer_authority"
+                        | "origin_policy"
+                        | "ineligible_summary"
+                        | "evidence_limit"
+                        | "request_activity"
+                        | "issues"
+                        | "lint"
+                        | "corrupt_snapshots"
+                        | "dangling_wants_links"
+                ) {
+                    continue;
+                }
+                if matches!(k.as_str(), "message" | "instruction" | "note")
+                    && child.as_str().is_some_and(|s| s.len() > 64)
+                {
+                    *child = json!(SAFE_INSPECTION);
+                } else if k != "truncated" && k != "details_truncated" && bound_value(child) {
                     shortened = true;
                 }
             }
@@ -522,11 +601,82 @@ fn minimal_components(source: &Value, current: &Value, background: Value) -> Val
     Value::Object(comps)
 }
 
+pub(super) fn finish_summary(summary: &mut Value, next_actions: &Value) {
+    let mut truncated = false;
+    summary["next_actions"] = actions(next_actions, &mut truncated);
+    if truncated {
+        summary["presentation"] = presentation_value(true, &["verbose_actions"], false);
+    }
+    if !within_budget(summary) {
+        summary["next_actions"] = json!([verbose_command()]);
+        summary["presentation"] = presentation_value(true, &["verbose_actions"], false);
+        for name in ["origin_delivery_windows", "answerloop", "origin_delivery"] {
+            if within_budget(summary) {
+                break;
+            }
+            if summary
+                .as_object_mut()
+                .expect("summary")
+                .remove(name)
+                .is_some()
+            {
+                summary["presentation"]["omitted_sections"]
+                    .as_array_mut()
+                    .expect("omissions")
+                    .push(json!(name));
+            }
+        }
+    }
+}
+
 pub fn compact_diagnostics(data: &mut Value) {
-    operational_summary(data);
+    if data.get("operator_action_required").is_none() {
+        super::operational_summary(data);
+    }
     let source = &*data;
     let mut truncated = false;
     let mut out = fields(source, TOP_FIELDS, &mut truncated);
+    if let Some(count) = source["issue_count"]
+        .as_u64()
+        .or_else(|| source["issues"].as_array().map(|a| a.len() as u64))
+    {
+        out["issue_count"] = json!(count);
+    }
+    if let Some(owner) = source["supervision"]
+        .as_str()
+        .filter(|s| matches!(*s, "caller_managed" | "systemd_user"))
+    {
+        out["supervision"] = json!(owner);
+    }
+    if let Some(n) = source["prelaunch_corrupt_evidence_count"].as_u64() {
+        out["prelaunch_corrupt_evidence_count"] = json!(n);
+    }
+    if let Some(rows) = source["corrupt_snapshots"].as_array() {
+        out["corrupt_snapshots"] = Value::Array(
+            rows.iter()
+                .filter(|r| {
+                    matches!(
+                        r.as_str(),
+                        Some(
+                            "origin_delivery"
+                                | "origin_delivery_windows"
+                                | "request_activity"
+                                | "read_schedule"
+                        )
+                    )
+                })
+                .take(4)
+                .cloned()
+                .collect(),
+        );
+    }
+    if source["origin_policy"]["status"] == "invalid" {
+        out["origin_policy"] = fields(
+            &source["origin_policy"],
+            "status,reason,field,configured,enabled,actionable_error,shipped_minepoa,runtime_application,note",
+            &mut truncated,
+        );
+    }
     if let Some(root_actions) = source.get("next_actions") {
         out["next_actions"] = actions(root_actions, &mut truncated);
     }
@@ -538,7 +688,6 @@ pub fn compact_diagnostics(data: &mut Value) {
         "current_epoch",
         "last_reported_build",
         "hosted_identity",
-        "writer_authority",
         "desired_capabilities",
         "migration",
         "legacy_observation",
@@ -566,10 +715,13 @@ pub fn compact_diagnostics(data: &mut Value) {
         ("uncertainty_summary", UNCERTAINTY_SUMMARY_FIELDS),
         ("operational_disposition", OPERATIONAL_DISPOSITION_FIELDS),
         ("authorization", AUTHORIZATION_FIELDS),
+        ("operator_decision", "action,scope,reason,next_at"),
+        ("writer_authority", "state,recovery_prerequisite"),
+        ("pending_work_totals", "settlement_window_closed"),
         ("linger", "checked,enabled,note"),
         (
             "service_autostart",
-            "checked,enabled,unit_file_state,timer_unit_file_state,dangling_wants_links,note",
+            "checked,enabled,status,unit_file_state,timer_unit_file_state,timer_active,dangling_wants_links,note",
         ),
     ] {
         if source[name].is_object() {
@@ -604,7 +756,13 @@ pub fn compact_diagnostics(data: &mut Value) {
         "request_restrictions",
     ] {
         if let Some(v) = source.get(name) {
-            out[format!("{name}_count")] = json!(v.as_array().map(Vec::len));
+            let total = if name == "pending_work" {
+                source["pending_work_totals"]["total"].as_u64()
+            } else {
+                None
+            };
+            out[format!("{name}_count")] =
+                json!(total.or_else(|| v.as_array().map(|a| a.len() as u64)));
         }
     }
     for (name, cols) in [
@@ -693,13 +851,13 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         out["work"][lane]["model"] = fields(
             &source["work"][lane]["model"],
-            "operation_id,failure_category,grade_failure,select_failure,current_route,current_runtime,budget_used,budget_limit,scope,unresolved_attempts,attempts,max_attempts,execution,state,pending_execution_deadline",
+            "operation_id,corrupt_completion,failure_category,grade_failure,select_failure,current_route,current_runtime,budget_used,budget_limit,scope,unresolved_attempts,attempts,max_attempts,execution,state,pending_execution_deadline",
             &mut truncated,
         );
         if source["work"][lane]["answerloop"].is_object() {
             let mut al_compact = fields(
                 &source["work"][lane]["answerloop"],
-                "operation_id,operation_state,epoch,status,stop_reason,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_committed,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
+                "operation_id,operation_state,epoch,status,stop_reason,corrupt_plan,slots_executed,executed_slots,planned_slots,max_calls_per_run,pitch_count,max_sharpen_rounds,current_stage,current_slot_index,terminal_slot_stage,terminal_slot_outcome,winner_committed,winner_retained,has_incumbent,run_deadline_at,last_prelaunch_fault,linked_retry_operation_id,linked_retry_state,linked_retry_txid_present,linked_retry_payload_reused",
                 &mut truncated,
             );
             if source["work"][lane]["answerloop"]["observability"].is_object() {
@@ -728,7 +886,7 @@ pub fn compact_diagnostics(data: &mut Value) {
         }
         out["work"][lane]["retry"] = fields(
             &source["work"][lane]["retry"],
-            "policy_eligible,requires_fresh_eligibility,reason,next_at,eligible",
+            "original_operation_id,policy_eligible,requires_fresh_eligibility,reason,next_at,eligible",
             &mut truncated,
         );
         out["work"][lane]["next_actions"] =
@@ -854,7 +1012,7 @@ pub fn compact_diagnostics(data: &mut Value) {
     if source["repairs"].is_object() {
         out["repairs"] = fields(
             &source["repairs"],
-            "failure,preview,execution,details_truncated",
+            "failure,preview,execution,details_truncated,execution_receipt_fits,eligible_shown,eligible_omitted",
             &mut truncated,
         );
         out["repairs"]["counts"] = fields(
@@ -862,6 +1020,13 @@ pub fn compact_diagnostics(data: &mut Value) {
             "eligible,ineligible,applied,skipped",
             &mut truncated,
         );
+        if source["repairs"]["evidence_limit"].is_object() {
+            out["repairs"]["evidence_limit"] = fields(
+                &source["repairs"]["evidence_limit"],
+                "legacy_429_policy_refusal,submit_429_pre_enqueue,submit_503_halt_middleware,legacy_identity_evidence_normalization",
+                &mut truncated,
+            );
+        }
         if let Some(summary) = source["repairs"]["ineligible_summary"].as_array() {
             out["repairs"]["ineligible_summary"] = Value::Array(
                 summary
@@ -883,7 +1048,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                         .map(|r| {
                             fields(
                                 r,
-                                "operation_id,kind,classification,eligible,reason,applied",
+                                "operation_id,kind,classification,eligible,reason,applied,retry_not_before",
                                 &mut truncated,
                             )
                         })
@@ -924,8 +1089,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                 i["kind"] != "instruction"
                     || has_auth
                     || i["authorization_required"] == true
-                    || i["message"]
-                        == "Use --verbose to see the full command for this configuration."
+                    || i["message"] == SAFE_INSPECTION
             });
             list.len() != before
         };
@@ -958,7 +1122,6 @@ pub fn compact_diagnostics(data: &mut Value) {
         "effective_capabilities",
         "lane_participation",
         "effective_runtime",
-        "writer_authority",
     ] {
         if fits {
             break;
@@ -1034,14 +1197,6 @@ pub fn compact_diagnostics(data: &mut Value) {
         truncated = true;
         fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }
-    if !fits && out.get("request_activity").is_some() {
-        if let Some(obj) = out.as_object_mut() {
-            obj.remove("request_activity");
-        }
-        push_omitted_unique(&mut omitted, "request_activity");
-        truncated = true;
-        fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
-    }
     if !fits && out.get("origin_delivery_windows").is_some() {
         if let Some(obj) = out.as_object_mut() {
             obj.remove("origin_delivery_windows");
@@ -1106,6 +1261,12 @@ pub fn compact_diagnostics(data: &mut Value) {
                 && !matches!(
                     name.as_str(),
                     "operational"
+                        | "operator_decision"
+                        | "writer_authority"
+                        | "origin_policy"
+                        | "pending_work_totals"
+                        | "request_activity"
+                        | "current_epoch"
                         | "risk"
                         | "uncertainty_summary"
                         | "operational_disposition"
@@ -1167,6 +1328,10 @@ pub fn compact_diagnostics(data: &mut Value) {
                 .get("reason")
                 .cloned()
                 .unwrap_or(Value::Null);
+            let lane_next_at = out["work"][lane]
+                .get("next_at")
+                .cloned()
+                .unwrap_or(Value::Null);
             let lane_actions = out["work"][lane]["next_actions"].take();
             out["work"][lane] = json!({
                 "intervention": iv,
@@ -1174,6 +1339,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                 "phase": lane_phase,
                 "progress": lane_progress,
                 "reason": lane_reason,
+                "next_at": lane_next_at,
                 "next_actions": lane_actions
             });
             scoped_work(&mut out["work"][lane], work, &mut truncated);
@@ -1183,6 +1349,12 @@ pub fn compact_diagnostics(data: &mut Value) {
         fits = fits_with_presentation(&out, truncated, &omitted, resource_details_omitted);
     }
     if !fits {
+        if out["next_actions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            out["next_actions"] = json!([verbose_command()]);
+        }
         bound_value(&mut out);
         push_omitted_unique(&mut omitted, "long_strings_and_lists");
         truncated = true;
@@ -1202,9 +1374,6 @@ pub fn compact_diagnostics(data: &mut Value) {
                 }
             }
             out["repairs"]["details_truncated"] = json!(true);
-            if let Some(obj) = out["repairs"].as_object_mut() {
-                obj.remove("ineligible_summary");
-            }
         }
         for lane in LANES {
             if let Some(wl) = out["work"][lane].as_object_mut() {
@@ -1244,6 +1413,18 @@ pub fn compact_diagnostics(data: &mut Value) {
             attach_presentation(&mut out, truncated, &omitted);
         }
         trim_hard_floor_to_budget(&mut out, source, &mut omitted, resource_details_omitted);
+    }
+    if source["repair_requested"] != true
+        && let Some(total) = out["repairs"]["counts"]["eligible"].as_u64()
+    {
+        let shown = out["repairs"]["eligible"]
+            .as_array()
+            .map_or(0, |rows| rows.len() as u64);
+        out["repairs"]["eligible_shown"] = json!(shown);
+        out["repairs"]["eligible_omitted"] = json!(total.saturating_sub(shown));
+        if !within_budget(&out) {
+            trim_hard_floor_to_budget(&mut out, source, &mut omitted, resource_details_omitted);
+        }
     }
     *data = out;
 }
@@ -1301,10 +1482,8 @@ fn trim_hard_floor_to_budget(
             "legacy_observation",
             "desired_capabilities",
             "assessment_scope",
-            "current_epoch",
             "last_reported_build",
             "hosted_identity",
-            "writer_authority",
             "effective_runtime",
             "process_observation",
             "selected_image",
@@ -1396,8 +1575,11 @@ fn trim_hard_floor_to_budget(
             out[key] = json!({});
         }
     }
-    if out.get("next_actions").is_some_and(Value::is_array) {
-        out["next_actions"] = json!([]);
+    if out["next_actions"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        out["next_actions"] = json!([verbose_command()]);
     }
     if within_budget(out) {
         return;
@@ -1467,6 +1649,75 @@ fn trim_hard_floor_to_budget(
     }
     if let Some(part) = minimal_part {
         shell["participation"] = part;
+    }
+    let mut truncated = true;
+    shell["intervention"] = fields(
+        &out["intervention"],
+        "status,reason,owner,unattended,unattended_reason,next_action,next_at",
+        &mut truncated,
+    );
+    shell["next_actions"] = json!([verbose_command()]);
+    if out["repairs"].is_object() {
+        for name in REPAIR_BUCKETS {
+            out["repairs"][name] = json!([]);
+        }
+        out["repairs"]["details_truncated"] = json!(true);
+    }
+    for key in [
+        "operator_decision",
+        "operator_action_required",
+        "operational_now",
+        "severity",
+        "issue_count",
+        "writer_authority",
+        "request_activity",
+        "pending_work_totals",
+        "origin_policy",
+        "supervision",
+        "service_autostart",
+        "repair_requested",
+        "repair_outcome",
+        "repairs",
+        "checked_at",
+        "sampled_at",
+        "corrupt_snapshots",
+        "prelaunch_corrupt_evidence_count",
+        "current_epoch",
+        "issues",
+        "risk",
+    ] {
+        if let Some(value) = out.get_mut(key) {
+            shell[key] = value.take();
+        }
+    }
+    if !within_budget(&shell) {
+        for key in [
+            "issues",
+            "risk",
+            "current_epoch",
+            "participation",
+            "components",
+            "effective_capabilities",
+        ] {
+            shell.as_object_mut().expect("compact shell").remove(key);
+            if within_budget(&shell) {
+                break;
+            }
+        }
+    }
+    if !within_budget(&shell) {
+        let mut remaining = COMPACT_LIMIT - 2;
+        shell
+            .as_object_mut()
+            .expect("compact shell")
+            .retain(|key, value| {
+                let bytes = json_byte_len(value).saturating_add(key.len() + 4);
+                if bytes > 3072 || bytes > remaining {
+                    return false;
+                }
+                remaining -= bytes;
+                true
+            });
     }
     *out = shell;
 }

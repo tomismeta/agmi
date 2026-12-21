@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 11 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 13 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",
@@ -205,6 +205,37 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.CircuitBreaker.filtered_budget_valid",
     "Agmi.CircuitBreaker.effects_unfiltered",
     "Agmi.CircuitBreaker.pairwise_filter_requires_overlap",
+    # SpoolArbiter (17)
+    "Agmi.SpoolArbiter.claim_void_exclusive",
+    "Agmi.SpoolArbiter.not_started_requires_nonexecution_proof",
+    "Agmi.SpoolArbiter.ever_claimed_never_refunded",
+    "Agmi.SpoolArbiter.indeterminate_publish_is_not_refundable",
+    "Agmi.SpoolArbiter.foreign_proof_never_replaced",
+    "Agmi.SpoolArbiter.claim_requires_live_budget",
+    "Agmi.SpoolArbiter.done_requires_bound_ontime_response",
+    "Agmi.SpoolArbiter.late_or_abandoned_never_captured",
+    "Agmi.SpoolArbiter.replay_requires_identical_semantics",
+    "Agmi.SpoolArbiter.retired_id_never_republished",
+    "Agmi.SpoolArbiter.live_waiter_blocks_abandonment",
+    "Agmi.SpoolArbiter.hold_preserves_unresolved_claim",
+    "Agmi.SpoolArbiter.unreadable_is_not_absent",
+    "Agmi.SpoolArbiter.tombstone_precedes_live_removal",
+    "Agmi.SpoolArbiter.gc_dependencies_precede_tombstone_removal",
+    "Agmi.SpoolArbiter.cleanup_failure_preserves_fence",
+    "Agmi.SpoolArbiter.recoverable_state_progress",
+    # StoreControl (12)
+    "Agmi.StoreControl.exact_shift_preserved",
+    "Agmi.StoreControl.uniform_shift_symmetric",
+    "Agmi.StoreControl.partial_refresh_absorbs_supported",
+    "Agmi.StoreControl.unsupported_absorbs",
+    "Agmi.StoreControl.uniform_lane_requires_continuity",
+    "Agmi.StoreControl.stale_token_no_mutation",
+    "Agmi.StoreControl.noop_preserves_revision",
+    "Agmi.StoreControl.overflow_refuses_mutation",
+    "Agmi.StoreControl.committed_increments_once",
+    "Agmi.StoreControl.unreadable_seal_blocks_cleanup",
+    "Agmi.StoreControl.mismatched_token_never_recovers",
+    "Agmi.StoreControl.historical_seal_restricted",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -292,13 +323,27 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::circuit_breaker::kani_proofs::c_window",
         "decision::circuit_breaker::kani_proofs::c_budget",
         "decision::circuit_breaker::kani_proofs::c_filter",
+        # spool_arbiter (9)
+        "decision::spool_arbiter::kani_proofs::sp_publish_conservation",
+        "decision::spool_arbiter::kani_proofs::sp_claim_void_race",
+        "decision::spool_arbiter::kani_proofs::sp_ownership_and_capacity",
+        "decision::spool_arbiter::kani_proofs::sp_deadline_edges",
+        "decision::spool_arbiter::kani_proofs::sp_response_binding",
+        "decision::spool_arbiter::kani_proofs::sp_replay_and_retirement",
+        "decision::spool_arbiter::kani_proofs::sp_recovery_policy",
+        "decision::spool_arbiter::kani_proofs::sp_reverse_cleanup",
+        "decision::spool_arbiter::kani_proofs::sp_bounded_trace",
+        # store_control (3)
+        "decision::store_control::kani_proofs::sc_device_shift",
+        "decision::store_control::kani_proofs::sc_lane_cas",
+        "decision::store_control::kani_proofs::sc_seal_admissibility",
     }
 )
 
 # Exact number of Kani harnesses containing `kani::cover!` statements (all kernels except
 # `origin_routing` and `rebind`). Kani 0.68.0 `--output-format terse` emits one
 # `** X of Y cover properties satisfied` line per harness that declares cover properties.
-EXPECTED_KANI_COVER_SUMMARIES = 59
+EXPECTED_KANI_COVER_SUMMARIES = 71
 KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 

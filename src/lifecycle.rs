@@ -607,8 +607,12 @@ pub struct InitOptions<'a> {
 }
 
 fn relativize_under(base: &Path, path: &Path) -> PathBuf {
-    let norm_base = crate::fs_util::canonicalize_existing_prefix(base);
-    let norm_path = crate::fs_util::canonicalize_existing_prefix(path);
+    let (Some(norm_base), Some(norm_path)) = (
+        crate::fs_util::canonicalize_existing_prefix(base),
+        crate::fs_util::canonicalize_existing_prefix(path),
+    ) else {
+        return path.to_path_buf();
+    };
     if norm_base
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -765,20 +769,30 @@ async fn init_inner(
     config.capabilities.answer.model.guidance_file = Some(guidance[1].0.clone());
     config.capabilities.judge.model.core_guidance_file = Some(guidance[2].0.clone());
     config.capabilities.judge.model.guidance_file = Some(guidance[3].0.clone());
-    let norm_path = crate::fs_util::canonicalize_existing_prefix(&path);
-    let norm_companion = crate::fs_util::canonicalize_existing_prefix(&companion_path);
-    let norm_cred = crate::fs_util::canonicalize_existing_prefix(&config.network.credential_file);
-    let norm_state = crate::fs_util::canonicalize_existing_prefix(&config.state_dir);
+    let norm_path = crate::fs_util::canonicalize_existing_prefix(&path)
+        .context("cannot resolve configuration path unambiguously")?;
+    let norm_companion = crate::fs_util::canonicalize_existing_prefix(&companion_path)
+        .context("cannot resolve origins companion path unambiguously")?;
+    let norm_cred = crate::fs_util::canonicalize_existing_prefix(&config.network.credential_file)
+        .context("cannot resolve credential path unambiguously")?;
+    let norm_state = crate::fs_util::canonicalize_existing_prefix(&config.state_dir)
+        .context("cannot resolve state directory path unambiguously")?;
+    let mut norm_targets = Vec::with_capacity(guidance.len());
+    for (target, _) in &guidance {
+        norm_targets.push(
+            crate::fs_util::canonicalize_existing_prefix(target)
+                .context("cannot resolve guidance path unambiguously")?,
+        );
+    }
     ensure!(
         norm_cred != norm_path
             && norm_cred != norm_companion
             && norm_companion != norm_path
             && !norm_cred.starts_with(&norm_state)
             && !norm_companion.starts_with(&norm_state)
-            && guidance.iter().all(|(target, _)| {
-                let norm_target = crate::fs_util::canonicalize_existing_prefix(target);
-                norm_target != norm_cred
-                    && norm_target != norm_companion
+            && norm_targets.iter().all(|norm_target| {
+                norm_target != &norm_cred
+                    && norm_target != &norm_companion
                     && !norm_target.starts_with(&norm_state)
             }),
         "configuration, guidance and credentials must be outside durable state and use distinct files"
@@ -1223,6 +1237,42 @@ pub struct ManagedMutationGuard {
     lease: update_state::Lease,
 }
 
+#[cfg(unix)]
+struct ValidatedCancellation<'a> {
+    guard: &'a ManagedMutationGuard,
+    record: update_state::Record,
+}
+
+#[cfg(unix)]
+impl<'a> ValidatedCancellation<'a> {
+    fn check(guard: &'a ManagedMutationGuard) -> Result<Option<Self>> {
+        let Some(expected) = guard.pending_nonce.as_deref() else {
+            return Ok(None);
+        };
+        let record = update_state::read(&guard.root)?
+            .context("pending update transaction disappeared under mutation lease")?;
+        ensure!(
+            !guard.lease.inherited && record.header.nonce == expected,
+            "pending update transaction changed under mutation lease"
+        );
+        Ok(Some(Self { guard, record }))
+    }
+
+    fn commit(mut self) -> Result<()> {
+        let cancelled = crate::decision::lifecycle::cancel(
+            self.record.cancelled,
+            crate::decision::lifecycle::Mutation::Validated,
+            !self.guard.lease.inherited,
+            self.guard.pending_nonce.as_deref() == Some(self.record.header.nonce.as_str()),
+        );
+        if cancelled && !self.record.cancelled {
+            self.record.cancelled = true;
+            update_state::save(&self.guard.root, &self.record)?;
+        }
+        Ok(())
+    }
+}
+
 impl ManagedMutationGuard {
     pub(crate) fn has_pending_update(&self) -> bool {
         #[cfg(unix)]
@@ -1257,33 +1307,10 @@ impl ManagedMutationGuard {
             if self.cancelled_committed {
                 return Ok(());
             }
-            let command = if self.lease.inherited {
-                crate::decision::lifecycle::Mutation::Inherited
-            } else {
-                crate::decision::lifecycle::Mutation::Validated
-            };
-            let Some(expected_nonce) = self.pending_nonce.as_deref() else {
-                self.cancelled_committed = !self.lease.inherited;
-                return Ok(());
-            };
-            if let Some(mut record) = update_state::read(&self.root)? {
-                let nonce_ok = record.header.nonce == expected_nonce;
-                ensure!(
-                    nonce_ok,
-                    "pending update transaction changed under mutation lease"
-                );
-                let next_cancelled = crate::decision::lifecycle::cancel(
-                    record.cancelled,
-                    command,
-                    !self.lease.inherited,
-                    nonce_ok,
-                );
-                if next_cancelled && !record.cancelled {
-                    record.cancelled = true;
-                    update_state::save(&self.root, &record)?;
-                }
+            if let Some(cancellation) = ValidatedCancellation::check(self)? {
+                cancellation.commit()?;
             }
-            self.cancelled_committed = true;
+            self.cancelled_committed = !self.lease.inherited;
         }
         Ok(())
     }
@@ -1295,7 +1322,11 @@ impl Drop for ManagedMutationGuard {
         if !self.cancelled_committed {
             let cancelled = crate::decision::lifecycle::cancel(
                 false,
-                crate::decision::lifecycle::Mutation::Rejected,
+                if self.lease.inherited {
+                    crate::decision::lifecycle::Mutation::Inherited
+                } else {
+                    crate::decision::lifecycle::Mutation::Rejected
+                },
                 !self.lease.inherited,
                 self.pending_nonce.is_some(),
             );
@@ -2030,6 +2061,31 @@ mod repair_tests {
         let lane_after =
             crate::store::lane_control_status(&config, crate::capability::LaneId::Judge).unwrap();
         assert_eq!(lane_before["desired"], lane_after["desired"]);
+
+        config.network.api.chain_path = "/changed-chain".into();
+        config.capabilities.answer.mode = crate::config::Mode::Active;
+        config.capabilities.answer.participation.mode = crate::config::ParticipationMode::Manual;
+        let error = crate::runtime::recovery_authorize(
+            &config,
+            1,
+            crate::capability::LaneId::Answer,
+            Some(&mut guard),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("routing does not match"));
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+
+        let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT INTO operations(kind,work_key,state,request,generation,revision,created_at,updated_at)
+             VALUES('answer','pending','generating','{}',0,'original',1,1)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let error = crate::runtime::recover_model(&config, Some(&mut guard)).unwrap_err();
+        assert!(error.is::<crate::store::RoutingProfileError>());
+        assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
     }
 
     #[tokio::test]
@@ -2297,7 +2353,7 @@ mod repair_tests {
         .unwrap();
         let raw2 = fs::read_to_string(&cfg2).unwrap();
         assert!(raw2.contains("state_dir = \"state\""), "{raw2}");
-        let canon_ext = crate::fs_util::canonicalize_existing_prefix(&ext_cred);
+        let canon_ext = crate::fs_util::canonicalize_existing_prefix(&ext_cred).unwrap();
         assert!(
             raw2.contains(&format!("credential_file = \"{}\"", canon_ext.display())),
             "{raw2}"
@@ -2314,7 +2370,7 @@ mod repair_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("box");
         fs::create_dir_all(&root).unwrap();
-        let canon_root = crate::fs_util::canonicalize_existing_prefix(&root);
+        let canon_root = crate::fs_util::canonicalize_existing_prefix(&root).unwrap();
 
         // External sibling passed via `..` under root stays canonical absolute (never `../external.key`).
         let ext = root.join("../external.key");

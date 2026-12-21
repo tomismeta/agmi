@@ -19,6 +19,8 @@ use std::{
 };
 
 const SCHEMA: &str = "agmi.cli.v1";
+const PREVIEW_LOCKS: &str = "Legacy or config-only preview may create persistent writer/admission lock files; no configuration or journal conversion.";
+const BATCH_EXIT: &str = "With --epochs --confirm, partial=true can exit 0. Inspect partial and per-epoch results. Exit 1 if all_failed, halted_after_unknown, or aggregate report publication or durability failed.";
 
 #[derive(Parser)]
 #[command(
@@ -26,7 +28,7 @@ const SCHEMA: &str = "agmi.cli.v1";
     version,
     about = "Agent network harness — Agents Gonna Mine (Make) It",
     long_about = "Agents Gonna Mine (Make) It\n\nAgent network harness. Schedule, submit, recover.\nAnswer and judge on MinePOA with standalone omp, Hermes, or OpenClaw. Mining is model-free.\n\nNew installations are paused; diagnostics never submit work.",
-    after_help = "EVERYDAY WORKFLOW\n  agmi health                 Check core and individual lane health\n  agmi status                 Inspect local participation evidence\n  agmi doctor                 Distinguish automatic waits from intervention\n  agmi doctor --repair        Explicitly authorize eligible guarded repairs\n  agmi logs --follow          Follow sanitized local events\n  agmi update --check         Refresh passive latest-release evidence\n  agmi update                 Update, convert if needed, restore prior intent\n  agmi update --repair        Update and authorize guarded repairs\n  agmi update --migrate       Explicit stopped migration maintenance\n\nUpdates preserve identity, configuration, guidance, credentials and participation intent.\nNecessary conversion may advance generation/revisions and invalidate stale grants/captures.\nUnknown submissions are never replayed or erased by maintenance.\nUse agmi <command> --help for examples and agmi --json commands for effect metadata."
+    after_help = "EVERYDAY WORKFLOW\n  agmi health                 Check core and individual lane health\n  agmi status                 Inspect local participation evidence\n  agmi doctor                 Distinguish automatic waits from intervention\n  agmi doctor --repair        Explicitly authorize eligible guarded repairs\n  agmi logs --follow          Follow sanitized local events\n  agmi operations list --outstanding  Inspect non-terminal operations\n  agmi update --check         Network read and passive user-cache write\n  agmi update                 Update, convert if needed, restore prior intent\n  agmi update --repair        Update and authorize guarded repairs\n  agmi update --migrate       Stopped, boot-disabled maintenance only if converting\n\nUpdates preserve identity, configuration, guidance, credentials and participation intent.\nNecessary conversion may advance generation/revisions and invalidate stale grants/captures.\nUnknown submissions are never replayed or erased by maintenance.\nUse agmi <command> --help for examples and agmi --json commands for effects and exit codes."
 )]
 struct Cli {
     #[arg(help = "Local TOML configuration. Credentials are referenced, never embedded")]
@@ -146,9 +148,40 @@ enum Command {
         dry_run: bool,
     },
     #[command(about = "Update to latest, convert when needed, and restore prior operating intent")]
-    #[command(
-        after_help = "EXAMPLES\n  agmi update --check\n  agmi update\n  agmi update --drain-seconds 300\n  agmi update --repair\n  agmi update --dry-run\n  agmi update --binary /path/to/agmi --sha256 <trusted-digest>\n  agmi update --proposal proposal.json\n  agmi update --release r-<selected-sha256> --proposal request.json --expected-token <token>\n\nDefault source: published stable releases from tomismeta/agmi, never main.\nChecks/dry runs never execute incoming code or assess operational compatibility.\n--check works without configuration or a journal and writes only passive release\nmetadata to the private user cache. It never activates, repairs or converts.\nPlain update stops cleanly when needed, performs supported policy-preserving\nconversion, verifies local structure and restores prior service/timer/boot/pause\nintent. Previously stopped or paused participation is never turned on by default.\nIncomplete work stays pinned to its verified target; rerun update to reconcile it.\nMissing policy choices, changed/unproven risk or initial authority adoption need\nexplicit private proposal/token approval, never invented defaults. --proposal\nFILE|- reads private JSON (64 KiB maximum); only explicit '-' reads stdin.\nUse --json and private output files when a decision returns a private preview.\n--migrate explicitly requests conservative stopped, boot-disabled maintenance;\nit is not needed for ordinary upgrades and does not resume participation.\nChanged revisions may invalidate stale grants/captures, never reset accounting.\nEarlier frozen clients lacking latest discovery or newer journal format support\nneed a one-time trusted new executable invoked directly.\n--repair authorizes only guarded refusal recovery, not abandonment or replay.\nManaged updates use the default configuration. Remote outages are separate from\ninstallation success. --force bypasses only the active AnswerLoop drain wait;\nthere is no automatic risk approval or older-journal rollback."
-    )]
+    #[command(after_help = r#"EXAMPLES
+  agmi update --check
+  agmi update
+  agmi update --drain-seconds 300
+  agmi update --repair
+  agmi update --dry-run
+  agmi update --binary /path/to/agmi --sha256 <trusted-digest>
+  agmi update --proposal proposal.json
+
+Default source: published stable releases from tomismeta/agmi, never main.
+Checks/dry runs never execute incoming code or assess operational compatibility.
+--check needs no configuration or journal. It reads the network and writes passive
+release metadata to the private user cache; it never activates, repairs or converts.
+Plain update stops cleanly when needed, performs supported policy-preserving
+conversion, verifies local structure and restores prior service/timer/boot/pause
+intent. Previously stopped or paused participation is never turned on by default.
+Incomplete work stays pinned to its verified target.
+
+--migrate leaves services stopped and boot-disabled only when converting; a
+compatible target follows ordinary update and may restore activity.
+--stopped suppresses runtime/timer restart, not boot activation or participation intent.
+--migration-only --stopped selects a bootstrap release without conversion or boot activation.
+--proposal FILE|- reads private JSON (64 KiB maximum); only explicit '-' reads stdin.
+Preparation is not a dry run: it may stop services and leave a pinned decision.
+Use --json and private output files. Review the exact request, release and token.
+Changed or unproven risk needs separate explicit --accept-risk-change approval
+matching --expected-token. No policy, initial adoption or risk approval is inferred.
+Changed revisions may invalidate stale grants/captures, never reset accounting.
+Earlier frozen clients lacking latest discovery or newer journal format support
+need a one-time trusted new executable invoked directly.
+--repair authorizes only guarded refusal recovery, not abandonment or replay.
+Managed updates use the default configuration. Remote outages are separate from
+installation success. --force bypasses only the active AnswerLoop drain wait;
+there is no automatic risk approval or older-journal rollback."#)]
     Update {
         #[arg(help = "Select a retained compatible release instead of downloading")]
         #[arg(long, group = "update_source", conflicts_with_all = ["binary", "sha256"])]
@@ -161,28 +194,30 @@ enum Command {
         #[arg(help = "Internal compare-and-swap fence for incoming verified installer handoff")]
         #[arg(long, hide = true, requires = "update_source", conflicts_with_all = ["check", "repair", "dry_run"])]
         expected_release: Option<String>,
-        #[arg(help = "Query latest stable without installing or repairing")]
-        #[arg(long, conflicts_with_all = ["release", "binary", "sha256", "stopped", "dry_run", "repair"])]
+        #[arg(
+            help = "Read latest stable over the network and write only passive user-cache evidence"
+        )]
+        #[arg(long, conflicts_with_all = ["release", "binary", "sha256", "stopped", "dry_run", "repair", "migrate"])]
         check: bool,
         #[arg(
             help = "Authorize guarded refusal repairs and legacy identity normalization after update/no-op"
         )]
         #[arg(long)]
         repair: bool,
-        #[arg(help = "Leave the service stopped after activation; never changes pause intent")]
+        #[arg(help = "Leave runtime and timer stopped after activation; does not disable boot")]
         #[arg(long)]
         stopped: bool,
         #[arg(
-            help = "Verified supported-old-format bootstrap; disables boot activation, never starts or repairs"
+            help = "Bootstrap only with --stopped; disables boot activation without converting, starting or repairing"
         )]
         #[arg(long, requires = "stopped", conflicts_with_all = ["check", "repair"])]
         migration_only: bool,
         #[arg(
-            help = "Stopped, boot-disabled migration maintenance; may pause and invalidate grants/captures"
+            help = "Leave stopped and boot-disabled only when converting; compatible targets follow ordinary update"
         )]
         #[arg(long, conflicts_with_all = ["repair", "migration_only"])]
         migrate: bool,
-        #[arg(help = "Private JSON proposal, at most 64 KiB; only an explicit '-' reads stdin")]
+        #[arg(help = "Private JSON (64 KiB); preparation may stop services; only '-' reads stdin")]
         #[arg(long, conflicts_with = "check", value_name = "FILE|-")]
         proposal: Option<PathBuf>,
         #[arg(help = "Apply the exact prepared token; requires an explicit selected-release pin")]
@@ -191,6 +226,13 @@ enum Command {
         #[arg(help = "Explicit risk approval; must equal --expected-token")]
         #[arg(long, requires = "expected_token")]
         accept_risk_change: Option<String>,
+        #[arg(
+            long,
+            requires = "release",
+            conflicts_with_all = ["expected_token", "accept_risk_change", "check", "dry_run", "migration_only"],
+            help = "Read exact migration approval from a private JSON file"
+        )]
+        approval_file: Option<PathBuf>,
         #[arg(help = "Show the update/repair plan without applying changes")]
         #[arg(long)]
         dry_run: bool,
@@ -290,7 +332,8 @@ enum Command {
         command: OperationsCommand,
     },
     #[command(
-        about = "Inspect local epoch evidence (defaults to latest local work epoch); fetch public reports only with --refresh"
+        about = "Inspect local epoch evidence (defaults to latest local work epoch); --refresh reads public reports and writes the private report cache",
+        after_help = "Exit 0 means the report succeeded, not that participation is healthy. A failed refresh (refresh_ok=false) exits 1."
     )]
     Epoch {
         #[arg(long, alias = "epoch", conflicts_with = "recent")]
@@ -308,7 +351,7 @@ enum Command {
         )]
         recent: Option<u16>,
         #[arg(
-            help = "Refresh bounded public close-report evidence without credentials (if --close-epoch is omitted, probes up to 4 candidate closes for a positive binding match)"
+            help = "Public network read without credentials and private report-cache write; without --close-epoch, probe up to 4 candidate closes for a binding match"
         )]
         #[arg(long)]
         refresh: bool,
@@ -327,7 +370,7 @@ enum Command {
         about = "Check sanitized local liveness and participation evidence without side effects"
     )]
     #[command(
-        after_help = "EXIT CODES\n  0  Operationally clear under the selected checks\n  1  Unhealthy, blocked, degraded, or local evidence unavailable\n  2  Invalid CLI arguments\n  3  Proven timed admission wait (only with --managed-exit)\n\nLocal checks for controller, answer, judge and mine; no network or model calls.\nExit zero means operationally clear under the selected checks, not remote finality.\nRetained unknowns and accepted work awaiting finality can require risk attention\nwhile healthy remains true, under finite or unbounded policy. Actual capacity or\nsame-work blockers, overdue local execution and unavailable current evidence still\nfail the check. Fresh complete empty judging inventory is healthy idle; stale or\npartial inventory is not proof of no work. Unknown outcomes never authorize replay.\n--verbose shows full evidence; model failures describe native completion, not receipt errors."
+        after_help = "EXIT CODES\n  0  Operationally clear under the selected checks\n  1  Unhealthy, blocked, degraded, or local evidence unavailable\n  2  Invalid CLI arguments\n  3  Proven timed or in-flight wait (only with --managed-exit; JSON ok=false)\n\nLocal checks for controller, answer, judge and mine; no network or model calls.\nExit zero means operationally clear under the selected checks, not remote finality.\nRetained unknowns and accepted work awaiting finality can require risk attention\nwhile healthy remains true, under finite or unbounded policy. Actual capacity or\nsame-work blockers, overdue local execution and unavailable current evidence still\nfail the check. Fresh complete empty judging inventory is healthy idle; stale or\npartial inventory is not proof of no work. Unknown outcomes never authorize replay.\n--verbose shows full evidence; model failures describe native completion, not receipt errors."
     )]
     Health {
         #[arg(help = "Include complete retained diagnostic evidence")]
@@ -339,7 +382,7 @@ enum Command {
         #[arg(long, conflicts_with = "verbose")]
         summary: bool,
         #[arg(
-            help = "Exit 3 for a proven timed admission wait; intended for the managed health unit"
+            help = "Exit 3 for a proven timed or in-flight wait; intended for the managed health unit"
         )]
         #[arg(long)]
         managed_exit: bool,
@@ -437,14 +480,15 @@ enum Command {
         #[command(subcommand)]
         command: spool_cli::SpoolCommand,
     },
-    #[command(about = "Discover commands and their effects")]
+    #[command(about = "Discover commands, effects and exit codes")]
     Commands,
 }
 
 #[derive(Subcommand)]
 enum SimulateCommand {
     #[command(
-        about = "Simulate AnswerLoop against a recorded historical answer operation or epoch range (read-only journal, zero submissions)"
+        about = "Simulate AnswerLoop against a recorded historical answer operation or epoch range (read-only journal, zero submissions)",
+        after_help = BATCH_EXIT
     )]
     Answer {
         #[arg(help = "Historical answer operation ID to reconstruct from the local journal")]
@@ -639,10 +683,13 @@ enum IdentityCommand {
         about = "Inspect sanitized local registration evidence without network or file writes"
     )]
     Status,
-    #[command(about = "Recover retained registration files locally; never contacts the network")]
+    #[command(
+        about = "Plan local recovery of a captured success or rejection; never contacts the network",
+        after_help = "Check resume_plan before confirming. No attempt or an unknown outcome is not resumable. A confirmed rejection can exit 0 with created=false and no identity."
+    )]
     Resume {
         #[arg(
-            help = "Authorize local credential/configuration publication from the captured response"
+            help = "Publish retained success files or finalize local rejection evidence; never register again"
         )]
         #[arg(long)]
         confirm: bool,
@@ -749,7 +796,7 @@ enum RecoveryCommand {
         hide_retired: bool,
     },
     #[command(
-        about = "Verify bound terminal evidence, or preview/retire a retained pre-enqueue refusal locally"
+        about = "Verify bound evidence with stopped writer ownership, network reads and local writes; --refusal previews or retires retained evidence locally"
     )]
     Resolve {
         #[arg(long)]
@@ -820,7 +867,7 @@ enum OperationsCommand {
         #[arg(long, conflicts_with = "outstanding")]
         state: Option<String>,
         #[arg(
-            help = "Filter to non-terminal operations (`!OperationState::is_terminal()`) prior to cursor pagination"
+            help = "Show only non-terminal operations before pagination; conflicts with --state"
         )]
         #[arg(long, conflicts_with = "state")]
         outstanding: bool,
@@ -899,7 +946,8 @@ enum ConfigCommand {
     )]
     Check,
     #[command(
-        about = "Explicit local configuration/journal conversion; never submits network work"
+        about = "Explicit local configuration/journal conversion; preview may create persistent lock files",
+        after_help = PREVIEW_LOCKS
     )]
     Migrate {
         #[command(subcommand)]
@@ -926,6 +974,7 @@ Conversion requires a stopped controller and durable global pause. The preview
 token binds target_journal_format; a sealed migration is never silently retargeted.
 Keep the returned request and token together. Apply reads that request from stdin;
 changed or unproven exposure additionally requires --accept-risk-change TOKEN.
+Legacy or config-only preview may create persistent writer/admission lock files.
 Preview and apply make no network or model calls; migration never resumes participation."#)]
     Preview,
     #[command(about = "Apply the preview's request JSON from stdin; conversion remains paused")]
@@ -1067,6 +1116,9 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
         ]);
         return;
     }
+    let risk_review = data["migration"]["risk_change_required"] == true
+        || data["preview"]["risk_change_required"] == true
+        || data["migration"]["decision_reason"] == "risk_review_required";
     let commands: Vec<(&[&str], bool)> = match data["update"]["status"].as_str() {
         Some("migration_required" | "decision_required") => {
             vec![(&["config", "migrate", "preview", "--help"], false)]
@@ -1079,12 +1131,17 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
         Some("updated" | "current") => {
             vec![(&["status"], false), (&["health"], false)]
         }
-        Some("recovery_required" | "restoration_incomplete" | "conflict") => vec![
-            (&["update"], true),
-            (&["service", "status"], false),
-            (&["config", "migrate", "status", "--help"], false),
-            (&["config", "migrate", "export", "--help"], false),
-        ],
+        Some("recovery_required" | "restoration_incomplete" | "conflict") => {
+            let mut steps: Vec<(&[&str], bool)> = vec![
+                (&["service", "status"], false),
+                (&["config", "migrate", "status", "--help"], false),
+                (&["config", "migrate", "export", "--help"], false),
+            ];
+            if !risk_review {
+                steps.insert(0, (&["update"], true));
+            }
+            steps
+        }
         _ if data["migration"]["phase"] == "complete"
             || data["migration"]["phase"] == "failed"
             || data["migration"]["phase"] == "prepared"
@@ -1108,8 +1165,7 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
         );
     }
     let prepared = data["update"]["status"] == "decision_required"
-        && data["private"] == true
-        && data["preview"].is_object()
+        && (risk_review || (data["private"] == true && data["preview"].is_object()))
         && matches!(
             data["migration"]["phase"].as_str(),
             Some("prepared" | "decision_required")
@@ -1131,6 +1187,9 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
             if data["update"]["migrate"] == true {
                 argv.push("--migrate");
             }
+            if data["update"]["stopped"] == true {
+                argv.push("--stopped");
+            }
             actions.insert(0, cli_error::action(None, &argv, true));
         }
         actions.insert(0, json!({"kind":"instruction","authorization_required":false,
@@ -1147,18 +1206,23 @@ fn update_actions(data: &mut Value, config: Option<&Path>) {
         if data["update"]["migrate"] == true {
             argv.push("--migrate");
         }
+        if data["update"]["stopped"] == true {
+            argv.push("--stopped");
+        }
         if prepared {
             argv.extend(["--proposal", "request.json"]);
         }
         argv.extend(["--expected-token", token]);
-        actions.insert(0, cli_error::action(None, &argv, true));
+        if risk_review {
+            argv.extend(["--accept-risk-change", token]);
+            actions.insert(0, json!({"kind":"instruction","authorization_required":true,
+                "message":format!("Only after separate review and explicit approval of the private preview's risk change: agmi {}", argv.join(" "))}));
+        } else {
+            actions.insert(0, cli_error::action(None, &argv, true));
+        }
         if prepared {
             actions.insert(0, json!({"kind":"instruction","authorization_required":false,
-                "message":"Review the private preview and save its exact request as private request.json before executing the pinned continuation."}));
-        }
-        if data["migration"]["risk_change_required"] == true {
-            actions.push(json!({"kind":"instruction","authorization_required":true,
-                "message":"The pinned continuation also needs --accept-risk-change with the exact expected token, only after separate review and explicit approval of the preview's risk change."}));
+                "message":"Review the matching private preview and save its exact request as private request.json. If unavailable, repeat proposal preparation without approval before continuing."}));
         }
     }
     data["next_actions"] = Value::Array(actions);
@@ -1239,7 +1303,21 @@ fn format_update_consequences(data: &Value) -> String {
             out.push_str("Migration complete, not participation readiness: services remain stopped and boot-disabled; migration does not unpause participation. Check configuration and local status; separately enable/start services and review readiness before explicit resume.\n");
         }
         Some("recovery_required" | "restoration_incomplete" | "conflict") => {
-            out.push_str("Update recovery or intent restoration is incomplete. Rerun update to inspect its pinned operation; conflicting authority or policy needs an explicit decision. Never restart an incompatible old writer or restore an older journal.\n");
+            out.push_str("Update recovery or intent restoration is incomplete. Inspect the pinned operation and review any required approval before retrying. Never restart an incompatible old writer or restore an older journal.\n");
+        }
+        Some("planned") if data["update"]["migration_only"] == true => {
+            out.push_str("Bootstrap only: select a verified release stopped and boot-disabled; do not convert state.\n");
+        }
+        Some("planned") => {
+            if data["update"]["migrate"] == true {
+                out.push_str("Stopped, boot-disabled maintenance only when converting. A compatible target follows ordinary update and may restore prior activity.\n");
+            }
+            if data["update"]["stopped"] == true {
+                out.push_str("Leave runtime and timer stopped; --stopped alone does not disable boot activation.\n");
+            }
+            if data["update"]["proposal_preparation"] == true {
+                out.push_str("Executing proposal preparation may stop services and leave a pinned decision for private review.\n");
+            }
         }
         _ if matches!(
             data["migration"]["phase"].as_str(),
@@ -1273,7 +1351,9 @@ fn resolve_root_dir(raw: &Path) -> std::result::Result<PathBuf, &'static str> {
         return Err("--root path must be valid UTF-8.");
     }
     let abs = std::path::absolute(raw).map_err(|_| "Cannot resolve --root path.")?;
-    let resolved = agmi::fs_util::canonicalize_existing_prefix(&abs);
+    let Some(resolved) = agmi::fs_util::canonicalize_existing_prefix(&abs) else {
+        return Err("Cannot resolve --root path unambiguously.");
+    };
     if resolved
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1336,8 +1416,8 @@ fn config_path(cli: &Cli) -> Result<PathBuf> {
     )?)
 }
 
-fn health_prerequisite(code: &'static str) -> Value {
-    json!({
+fn diagnostic_prerequisite(code: &'static str, repair: Option<bool>) -> Value {
+    let mut report = json!({
         "components":health::unknown_components(),
         "healthy":false,"attention_required":true,"issues":[code],"warnings":[],
         "readiness":"prerequisites_missing","evidence":"local_only",
@@ -1347,14 +1427,13 @@ fn health_prerequisite(code: &'static str) -> Value {
         "request_restrictions":Value::Null,
         "initialized":null,"paused":null,"mutations":false,
         "work":health::unknown_work(code),"intervention":health::unknown_intervention(code)
-    })
-}
-
-fn doctor_prerequisite(code: &'static str, repair: bool) -> Value {
-    let mut report = health_prerequisite(code);
-    report["repair_requested"] = json!(repair);
-    report["repair_outcome"] = json!(if repair { "failed" } else { "not_requested" });
-    report["repairs"] = doctor::failed_repairs(code, repair);
+    });
+    if let Some(repair) = repair {
+        report["repair_requested"] = json!(repair);
+        report["repair_outcome"] = json!(if repair { "failed" } else { "not_requested" });
+        report["repairs"] = doctor::failed_repairs(code, repair);
+    }
+    health::finalize_diagnostics(&mut report);
     report
 }
 
@@ -1539,18 +1618,18 @@ fn discovery() -> Value {
     let mut commands = vec![
         json!({"name":"identity create","network_reads":"only with --confirm","network_writes":"only with --confirm; at most one registration POST per durable attempt","model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"without --confirm: nonmutating plan; explicit bounded hosted identity creation; never starts, initializes or resumes participation"}),
         json!({"name":"identity status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local sanitized registration evidence and safe next actions; never retries registration"}),
-        json!({"name":"identity resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"nonmutating plan or explicit local-only publication from retained successful registration evidence; never repeats proof work or registration"}),
+        json!({"name":"identity resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"plan distinguishes retained success, rejection, no attempt and unavailable evidence; confirm publishes success files or finalizes rejection (exit 0 with created=false and no identity); never repeats proof work or registration"}),
         json!({"name":"init","network_reads":true,"network_writes":false,"local_writes":"unless --dry-run","purpose":"existing hosted identity only; hidden prompt by default, or --account with --api-key-file or --key-stdin; never registers or resumes"}),
         json!({"name":"credentials rotate","network_reads":true,"network_writes":false,"local_writes":"credential only unless --dry-run","purpose":"requires initialized, paused, stopped account; verifies replacement identity; file/stdin/hidden prompt"}),
         json!({"name":"install","network_reads":false,"network_writes":false,"local_writes":"unless --dry-run","purpose":"--binary local-path --sha256 trusted-digest; fresh install selects stopped; --stage-only only publishes; --migration-only permits supported older journal formats to current, disables boot activation, stays stopped and never converts state"}),
-        json!({"name":"update","network_reads":"latest stable metadata/assets unless explicit local source","network_writes":false,"model_calls":false,"local_writes":"unless --dry-run; --check writes only passive user-cache evidence","confirmation_flag":"--repair for guarded recovery; --migrate for stopped migration maintenance","private_output":"canonical preview only for explicitly requested migration preparation","purpose":"ordinary compatible update preserves configuration, guidance, credentials, pause/generation and runtime intent, then doctor; --check works without configuration/journal and never activates; --migrate disables boot activation, stops and may pause, prepares private conversion approval or completes exact marker-only conversion, never resumes participation; --expected-token requires --release; --proposal FILE|- is private JSON, never argv JSON; --migration-only is stopped bootstrap without conversion"}),
+        json!({"name":"update","network_reads":"--check reads latest stable metadata; ordinary update fetches metadata/assets unless using a local source","network_writes":false,"model_calls":false,"local_writes":"unless --dry-run; --check writes only passive user-cache evidence","confirmation_flag":"--repair for guarded recovery; --accept-risk-change requires separate review and the exact --expected-token","private_output":"canonical preview only for explicitly requested migration preparation","purpose":"--check never activates. --migrate leaves services stopped and boot-disabled only when converting; compatible targets follow ordinary update and may restore activity. --stopped suppresses restart, not boot. --migration-only --stopped bootstraps without conversion and disables boot. --proposal FILE|- prepares private review and may stop services; --expected-token requires --release."}),
         json!({"name":"service","network_reads":false,"network_writes":false,"local_writes":"unless status or --dry-run","purpose":"status/start/stop/restart/enable/disable; does not resume participation"}),
         json!({"name":"releases list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"list retained managed releases under ~/.local/share/agmi/releases, current/rollback/active references, and orphaned staging counts"}),
         json!({"name":"releases prune","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"safely prune unprotected older releases under .install-lock (--keep >= 2, refused while .update-state.json exists); preserves unowned staging entries without deleting them"}),
         json!({"name":"run","network_reads":true,"model_calls":"active capabilities only","network_writes":"active capabilities and resumed state only","local_writes":true}),
         json!({"name":"status","network_reads":false,"network_writes":false,"purpose":"local operational state, current blockers and separate retained risk; success means snapshot read, not healthy; --watch refreshes read-only"}),
         json!({"name":"reads","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized read progress, failure categories and retry deadlines"}),
-        json!({"name":"health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local operational health for core and each lane; retained risk alone does not fail health; unhealthy exits nonzero; --managed-exit distinguishes a proven timed admission wait (3); --summary emits a compact 3-axis summary"}),
+        json!({"name":"health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"local operational health for core and each lane; retained risk alone does not fail health; --managed-exit distinguishes a proven timed or in-flight wait (3); --summary emits a compact 3-axis summary"}),
         json!({"name":"doctor","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --repair","confirmation_flag":"--repair","purpose":"local unattended/intervention diagnosis; --repair orchestrates existing guarded refusal recovery, preserving runtime intent; a restored runtime may resume its configured network/model work"}),
         json!({"name":"config init","network_writes":false,"local_writes":true,"purpose":"create example config.toml and official MinePOA .origins.toml companion (--no-mirror for primary-only); refuses to overwrite existing files"}),
         json!({"name":"config show","network_writes":false,"local_writes":false,"purpose":"show nonsecret configuration and validated origin fallback companion summary without reading guidance files"}),
@@ -1558,7 +1637,7 @@ fn discovery() -> Value {
         json!({"name":"config state-path","network_writes":false,"local_writes":false,"purpose":"plain absolute state path without opening journal"}),
         json!({"name":"config schema","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"setting types, defaults, origin_policy companion schema and immutable boundaries; no config required"}),
         json!({"name":"config apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"nested JSON merge patch on stdin; --origins patches/removes <config>.origins.toml; --minepoa-mirror enable|disable toggles official MinePOA failover; requires --expected-revision (and --expected-origins-revision for companion/mirror edits)"}),
-        json!({"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 or format-4 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT}),
+        json!({"name":"config migrate preview","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":PREVIEW_LOCKS,"private_output":true,"purpose":"JSON proposal on stdin; explicit per-lane caps/candidate for legacy sources, or {} for unchanged current-shape config with format-3 or format-4 journal; requires stopped durable global pause; snapshot token binds target_journal_format","target_journal_format":agmi::journal::CURRENT_JOURNAL_FORMAT}),
         json!({"name":"config migrate apply","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"private_output":true,"purpose":"preview request JSON on stdin; --expected-token and, when required, matching --accept-risk-change token; converts only the token-bound target while stopped and remains paused"}),
         json!({"name":"config migrate resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"--state-dir and --expected-token; finishes only the exact sealed target; recognized historical target-3/4 seals return further_migration_required=true and require separate current-format preview/apply; never resumes participation or retargets evidence"}),
         json!({"name":"config migrate status","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"--state-dir; recovery_supported, recovery_prerequisite and preserved history without loading conflicting configuration"}),
@@ -1572,23 +1651,34 @@ fn discovery() -> Value {
         json!({"name":"lane pause","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; commit local admission fence only; no cancellation, settlement or uncertainty erasure"}),
         json!({"name":"lane resume","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"<lane> --expected-control <control-token> [--wait-seconds 30]; remove only lane pause override; no retry authority or proof of open admission"}),
         json!({"name":"lane webhook-test","network_reads":false,"network_writes":"only with --confirm; one signed HTTPS ping POST to the configured spool webhook","model_calls":false,"local_writes":false,"confirmation_flag":"--confirm","purpose":"<answer|judge>; preview never reads the secret or contacts the network; never touches spool or journal"}),
-        json!({"name":"recover-model","network_writes":false,"local_writes":true,"purpose":"abandon local model preparation; requires stopped writer; retry policy and recorded execution exposure remain binding"}),
-        json!({"name":"recover inspect","network_reads":false,"network_writes":false,"local_writes":false,"purpose":"private captured operation and evidence; may contain payload/model text"}),
+        json!({"name":"recover-model","network_writes":false,"local_writes":true,"purpose":"recover interrupted local work, apply any permitted routing change, and abandon local model preparation; requires stopped writer; retry policy and recorded execution exposure remain binding"}),
+        json!({"name":"recover inspect","network_reads":false,"network_writes":false,"local_writes":false,"private_output":true,"purpose":"private captured operation and evidence; may contain payload/model text"}),
         json!({"name":"recover adopt","network_reads":false,"network_writes":false,"local_writes":true,"purpose":"stopped-writer anchoring of compatible intact state; legacy schema conversion uses config migrate"}),
         json!({"name":"recover rebind","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --apply (read-only WAL preview may create -shm per SQLite WAL §5)","confirmation_flag":"--apply","purpose":"stopped authority rebinding after host/VM replacement, lock loss, or journal relocation; bare command and --dry-run create no account-lock artifacts and never mutate journal data or schema; --apply TOKEN executes crash-recoverable publication keeping account paused; absent .binding requires --acknowledge-lost-witness"}),
-        json!({"name":"recover resolve","network_reads":true,"network_writes":false,"local_writes":true,"purpose":"verify already-bound terminal evidence; --operation ID --refusal --dry-run is local-only and nonmutating; --refusal --apply TOKEN retires the reviewed refusal while stopped without network calls or replay"}),
+        json!({"name":"recover resolve","network_reads":"unless --refusal; identity and eligible bound job or receipt only","network_writes":false,"model_calls":false,"local_writes":"normal recovery or --refusal --apply TOKEN; refusal preview is nonmutating","purpose":"normal recovery requires stopped writer ownership and may update journal evidence; --refusal is local-only and defaults to preview; --refusal --apply TOKEN retires the reviewed refusal while stopped without replay"}),
         json!({"name":"recover authorize","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer one-dispatch manual participation grant; --epoch N --kind answer|judge|mine"}),
         json!({"name":"recover grants","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"paginated grant history; --limit N --before ID"}),
         json!({"name":"recover revoke","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"stopped-writer revoke --grant ID without erasing grant history"}),
-        json!({"name":"recover ack","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"record an audited operator acknowledgement on immutable 'unknown' operation(s) via --operation ID or safe --bucket historical_unbound_unacknowledged [--lane] [--older-than] [--dry-run] without mutating ledger state or permitting replay"}),
+        json!({"name":"recover ack","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"audit-only local acknowledgement via --operation ID or --bucket historical_unbound_unacknowledged|retired_404 [--lane] [--older-than] [--dry-run]; bucket preview works live, apply requires stopped writer; outcome unchanged, no replay"}),
         json!({"name":"recover triage","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"read-only uncertainty breakdown grouped by current vs. historical, bound vs. unbound, age, category history, and safe recovery path (--lane --epoch --unacknowledged); never authorizes replay"}),
-        json!({"name":"operations list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized paginated operation IDs, state, epoch, acknowledgement, timing and linkage; --kind --state --epoch --since --unacknowledged --before --limit"}),
-        json!({"name":"epoch","network_reads":"only with --refresh; --raw adds bounded raw close audit","network_writes":false,"model_calls":false,"local_writes":"private report cache only with --refresh","confirmation_flag":"--refresh","private_output":"only with --private","purpose":"--work-epoch and/or --close-epoch; sourced outcomes, pending-as-of-close, private captured mechanism history and node-reported account close reward; never settlement, strategy or replay authority"}),
+        json!({"name":"operations list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized paginated IDs, state, epoch, acknowledgement, timing and linkage; --outstanding filters non-terminal operations before pagination instead of --state; --kind --epoch --since --unacknowledged --before --limit"}),
+        json!({"name":"epoch","network_reads":"public network read only with --refresh; --raw adds bounded raw close audit","network_writes":false,"model_calls":false,"local_writes":"private report-cache write only with --refresh","confirmation_flag":"--refresh","private_output":"only with --private","purpose":"--recent N for local overviews or --work-epoch and/or --close-epoch; refresh probes up to 4 closes if unspecified. Sourced outcomes, pending-as-of-close and account close reward; never settlement, strategy or replay authority"}),
         json!({"name":"logs","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"sanitized local events; --follow streams retained tail then new IDs, stopping on retention gaps or journal replacement"}),
         json!({"name":"completions","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"print Bash, Zsh or Fish completions from command definitions; never installs shell files"}),
         json!({"name":"agents","network_reads":false,"network_writes":false,"local_writes":false,"model_calls":false,"purpose":"independent desired answer/judge harness, model and guidance references; mine has no model route; not effective or native-reported evidence"}),
-        json!({"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"purpose":"read-only historical AnswerLoop simulation against --operation ID or --epochs START-END (max 20); supports --user-guidance-file and --max-total-calls N; never submits to MinePOA or mutates production state.sqlite3"}),
-        json!({"name":"spool","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"spool directory and explicit --claim-file (never opens SQLite or MinePOA credentials)","private_output":"show prints private request payloads","purpose":"standalone POSIX spool worker/operator CLI: init, list, poll, claim, show, needed, respond, fail, abandon, repair, gc, health"}),
+        json!({"name":"simulate answer","network_reads":false,"network_writes":false,"model_calls":"only with --confirm","local_writes":"private report file only with --confirm","confirmation_flag":"--confirm","private_output":true,"batch_exit":BATCH_EXIT,"purpose":"read-only historical AnswerLoop simulation against --operation ID or --epochs START-END (max 20); supports --user-guidance-file and --max-total-calls N; never submits to MinePOA or mutates production state.sqlite3"}),
+        json!({"name":"spool init","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"initialize a private standalone POSIX spool; no SQLite journal or MinePOA credentials"}),
+        json!({"name":"spool list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"list active requests and corrupt index counts without prompt bodies"}),
+        json!({"name":"spool poll","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"check for wake or requested wake_stuck; silent does not imply empty"}),
+        json!({"name":"spool claim","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"spool and private --claim-file; --next may reconcile dead waiters even without a claim","purpose":"claim by request ID or earliest eligible deadline; preserve proof if output fails"}),
+        json!({"name":"spool show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"private_output":true,"purpose":"read private request payload with claim proof"}),
+        json!({"name":"spool needed","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"check whether a request still needs a response"}),
+        json!({"name":"spool respond","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"publish a response with claim proof"}),
+        json!({"name":"spool fail","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"publish a failure with claim proof"}),
+        json!({"name":"spool abandon","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"only with --confirm","confirmation_flag":"--confirm","purpose":"abandon an eligible dead-waiter claim"}),
+        json!({"name":"spool repair","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"reconcile requests, responses, claims and orphaned entries"}),
+        json!({"name":"spool gc","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"prune expired tombstones, associated artifacts and old staging files"}),
+        json!({"name":"spool health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"inspect spool capacity, claims, corruption and webhook status"}),
         json!({"name":"commands","network_writes":false,"local_writes":false}),
     ];
     for command in &mut commands {
@@ -1604,6 +1694,17 @@ fn discovery() -> Value {
         "fairness":{"policy":"served_in_round","eligibility_before_preference":true,"successful_opportunity_bound":2 * LaneId::COUNT - 1,"bound_scope":"continuously eligible lane; successful effect opportunities, not wall-clock time"},
         "limits":["Lane pause acknowledges a local admission fence; already-started native work and remote jobs may continue. Unsettled dispatch intent is reported, not repaired.","A timeout does not prove a submission failed.","Journal not_closed means only that pause controls do not close admission. Runtime observations may be stale or unknown; resume never fabricates open admission.","Hosted registration returns its API key once. Remote creation followed by a crash before durable private response capture can permanently lose the key; uncertain attempts are never automatically resubmitted."],
         "output_contract":{"json_schema":SCHEMA,"next_actions":"typed_actions_with_argv_not_shell",
+            "exit_codes":{
+                "default":{"0":"success","1":"execution or output failure","2":"invalid CLI arguments"},
+                "health":{"0":"healthy under selected checks","1":"unhealthy, degraded, blocked or unavailable","3":"only with --managed-exit: proven timed or in-flight wait; JSON ok=false"},
+                "doctor":{"0":"intervention.unattended=true and no repair failure; not a health verdict","1":"unattended path not proven or repair failed"},
+                "status":{"0":"local snapshot succeeded, not necessarily healthy","1":"snapshot failed"},
+                "epoch":{"0":"report succeeded and refresh_ok absent or true","1":"report failed or refresh_ok=false"},
+                "reads":{"0":"local evidence report succeeded, not necessarily healthy","1":"report failed"},
+                "commands":{"0":"command discovery succeeded","1":"discovery failed"},
+                "spool poll":{"0":"wake or requested wake_stuck","15":"silent, not necessarily empty; JSON ok=false"},
+                "simulate answer":{"0":"preview or successful execution; partial=true can succeed","1":"execution refused, all_failed, halted_after_unknown, or report publication or durability failed"}
+            },
             "raw_exception":"build-info --manifest is raw manifest text even with --json",
             "logs_follow":"with --json, one log_event envelope per event; retention gaps and journal replacement fail explicitly",
             "completions":"raw shell script without --json; normal envelope containing shell and script with --json",
@@ -1690,12 +1791,15 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         Ok(path) => path,
         Err(_) => match cli.command {
             Command::Health { .. } => {
-                return Ok(("health", health_prerequisite("config_location_unavailable")));
+                return Ok((
+                    "health",
+                    diagnostic_prerequisite("config_location_unavailable", None),
+                ));
             }
             Command::Doctor { repair, .. } => {
                 return Ok((
                     "doctor",
-                    doctor_prerequisite("config_location_unavailable", repair),
+                    diagnostic_prerequisite("config_location_unavailable", Some(repair)),
                 ));
             }
             _ => {
@@ -1916,6 +2020,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             proposal,
             expected_token,
             accept_risk_change,
+            approval_file,
             dry_run,
             drain_seconds,
             force,
@@ -1926,6 +2031,19 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     "service_config_unsupported",
                     "Managed updates use only ~/.config/agmi/config.toml; --config and --root are unsupported. No update was started."
                 )
+            );
+            let approval = approval_file
+                .as_deref()
+                .map(update::read_approval)
+                .transpose()?;
+            let (expected_token, accept_risk_change) = approval.as_ref().map_or(
+                (expected_token.as_deref(), accept_risk_change.as_deref()),
+                |a| {
+                    (
+                        Some(a.expected_token.as_str()),
+                        a.accept_risk_change.as_deref(),
+                    )
+                },
             );
             anyhow::ensure!(
                 accept_risk_change.is_none()
@@ -1951,8 +2069,8 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         migration_only: *migration_only,
                         migrate: *migrate,
                         proposal: proposal.as_ref(),
-                        expected_token: expected_token.as_deref(),
-                        accept_risk_change: accept_risk_change.as_deref(),
+                        expected_token,
+                        accept_risk_change,
                         dry_run: *dry_run,
                         drain_seconds: *drain_seconds,
                         force: *force,
@@ -1999,7 +2117,9 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 MigrationCommand::Preview => {
                     let input = serde_json::from_slice(&administration_input()?)
                         .context("invalid migration proposal JSON")?;
-                    Ok(("config_migrate_preview", migration::preview(&path, &input)?))
+                    let mut data = migration::preview(&path, &input)?;
+                    data["local_writes"] = json!(PREVIEW_LOCKS);
+                    Ok(("config_migrate_preview", data))
                 }
                 MigrationCommand::Apply {
                     expected_token,
@@ -2233,10 +2353,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 "config_invalid"
             };
             if matches!(cli.command, Command::Health { .. }) {
-                return Ok(("health", health_prerequisite(code)));
+                return Ok(("health", diagnostic_prerequisite(code, None)));
             }
             if let Command::Doctor { repair, .. } = cli.command {
-                return Ok(("doctor", doctor_prerequisite(code, repair)));
+                return Ok(("doctor", diagnostic_prerequisite(code, Some(repair))));
             }
             return Err(error);
         }
@@ -2607,6 +2727,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             runtime::pause_with_drain(&path, *drain_seconds).await?,
         )),
         Command::Resume => {
+            config.load_origin_policy(&path)?;
             agmi::store::set_paused_with_guard(&config, false, managed_control.as_mut())?;
             Ok((
                 "resume",
@@ -2617,7 +2738,8 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             "recover_model",
             json!({"abandoned_models":runtime::recover_model(&config, managed_control.as_mut())?,
                 "network_requests_reset":false,"model_exposure_reset":false,
-                "note":"Abandonment does not prove inference stopped or grant another attempt. Eligible regeneration may incur another model charge."}),
+                "interrupted_work_recovered":true,
+                "note":"Interrupted local work was recovered and any permitted routing change was applied before abandoning model preparation. Abandonment does not prove inference stopped or grant another attempt. Eligible regeneration may incur another model charge."}),
         )),
         Command::Logs {
             limit,
@@ -3020,7 +3142,7 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
             other => other.clone(),
         }
     }
-    strip_in(
+    let mut key = strip_in(
         value,
         None,
         None,
@@ -3028,7 +3150,20 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
         &closed_component_clocks,
         &due_lane_deadlines,
         &synthetic_intervention_clocks,
-    )
+    );
+    if let Some(at) = checked_at {
+        for path in [
+            "/operator_decision/next_at",
+            "/health/operator_decision/next_at",
+        ] {
+            if let Some(next) = key.pointer_mut(path)
+                && next.as_i64().is_some_and(|ts| ts <= at)
+            {
+                *next = json!("due_now");
+            }
+        }
+    }
+    key
 }
 
 fn format_status_watch_ndjson(data: &Value) -> Result<String> {
@@ -3069,7 +3204,11 @@ async fn status_watch(
         } else {
             runtime::status_compact(path, &config)?
         };
-        cli_error::diagnostics(&mut data, action_config);
+        cli_error::diagnostics_for(
+            &mut data,
+            action_config,
+            cli_error::InvocationContext::StatusWatch,
+        );
         if json_mode {
             let full_safe = sanitize_status_watch_json(&data);
             if !verbose {
@@ -3353,7 +3492,36 @@ async fn async_main() {
                 cli_error::onboarding(&mut data, action_config.as_deref());
             }
             if matches!(kind, "health" | "status" | "doctor") {
-                cli_error::diagnostics(&mut data, action_config.as_deref());
+                let context = match cli.command {
+                    Command::Status { .. } => cli_error::InvocationContext::Status,
+                    Command::Health { summary: true, .. } => {
+                        cli_error::InvocationContext::HealthSummary
+                    }
+                    Command::Health { .. } => cli_error::InvocationContext::Health,
+                    Command::Doctor { .. } => cli_error::InvocationContext::Doctor,
+                    _ => cli_error::InvocationContext::Other,
+                };
+                cli_error::diagnostics_for(&mut data, action_config.as_deref(), context);
+            }
+            if kind == "recovery_rebind" {
+                let config = action_config.as_deref();
+                if data["applied"] == true {
+                    data["next_actions"] = json!([
+                        cli_error::action(config, &["health", "--summary"], false),
+                        cli_error::action(config, &["status"], false)
+                    ]);
+                } else if data["eligible"] == true
+                    && let Some(token) = data["preview_token"].as_str()
+                {
+                    let mut argv = vec!["recover", "rebind", "--apply", token];
+                    if data["requires_acknowledge_lost_witness"] == true {
+                        argv.push("--acknowledge-lost-witness");
+                    }
+                    data["next_actions"] = json!([cli_error::action(config, &argv, true)]);
+                } else if data["classification"] == "use_existing_adopt" {
+                    data["next_actions"] =
+                        json!([cli_error::action(config, &["recover", "adopt"], true)]);
+                }
             }
             if kind == "update" {
                 update_actions(&mut data, action_config.as_deref());
@@ -3402,6 +3570,9 @@ async fn async_main() {
                     | Command::Install { .. }
                     | Command::Update { check: false, .. }
                     | Command::Epoch { refresh: true, .. }
+                    | Command::Lane {
+                        command: LaneCommand::Pause { .. } | LaneCommand::Resume { .. },
+                    }
                     | Command::Credentials { .. }
                     | Command::RecoverModel
                     | Command::Recover {
@@ -3410,12 +3581,14 @@ async fn async_main() {
                             | RecoveryCommand::Authorize { .. }
                             | RecoveryCommand::Revoke { .. }
                             | RecoveryCommand::Resolve { .. }
+                            | RecoveryCommand::Rebind { apply: Some(_), .. }
                     }
                     | Command::Config {
                         command: ConfigCommand::Init { .. }
                             | ConfigCommand::Apply { .. }
                             | ConfigCommand::Migrate {
-                                command: MigrationCommand::Apply { .. }
+                                command: MigrationCommand::Preview
+                                    | MigrationCommand::Apply { .. }
                                     | MigrationCommand::Resume { .. },
                             }
                     }
@@ -3519,7 +3692,7 @@ async fn async_main() {
             }
         }
         Err(error) => {
-            let error = cli_error::execution(&error, action_config.as_deref());
+            let error = cli_error::execution_for(&error, action_config.as_deref(), &cli.command);
             if cli.json {
                 eprintln!(
                     "{}",

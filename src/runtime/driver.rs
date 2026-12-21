@@ -23,7 +23,7 @@ impl HostAccess {
         let origin_policy_revision = protocol.origin_plan().effective_revision().to_owned();
         let origin_membership_fingerprint =
             protocol.origin_plan().membership_fingerprint().to_owned();
-        let credential_digest = read_credential_digest(&config).ok().flatten();
+        let credential_digest = read_credential_digest(&config)?;
         let authority_epoch = u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?

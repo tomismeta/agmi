@@ -108,6 +108,33 @@ fn map_open_error(error: io::Error) -> RegularReadError {
     RegularReadError::Io
 }
 
+fn bounded_read_capacity(
+    metadata: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<usize, RegularReadError> {
+    let len = usize::try_from(metadata.len()).map_err(|_| RegularReadError::TooLarge)?;
+    if len > max_bytes {
+        return Err(RegularReadError::TooLarge);
+    }
+    Ok(len.saturating_add(1))
+}
+
+fn read_bounded_file(
+    file: File,
+    metadata: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RegularReadError> {
+    let mut bytes = Vec::with_capacity(bounded_read_capacity(metadata, max_bytes)?);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| RegularReadError::Io)?;
+    if bytes.len() > max_bytes {
+        wipe_bytes(&mut bytes);
+        return Err(RegularReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 /// Open and read a regular file without following a final symlink or blocking on FIFOs.
 /// Verifies ownership, single hardlink, regular file type, optional 0600 privacy, and size bound.
 pub fn read_bounded_regular(
@@ -132,18 +159,7 @@ pub fn read_bounded_regular(
     let file = options.open(path).map_err(map_open_error)?;
     let metadata = file.metadata().map_err(|_| RegularReadError::Io)?;
     validate_regular_metadata(&metadata, require_private)?;
-    if metadata.len() > max_bytes as u64 {
-        return Err(RegularReadError::TooLarge);
-    }
-    let mut bytes = Vec::with_capacity(max_bytes.saturating_add(1));
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| RegularReadError::Io)?;
-    if bytes.len() > max_bytes {
-        wipe_bytes(&mut bytes);
-        return Err(RegularReadError::TooLarge);
-    }
-    Ok(bytes)
+    read_bounded_file(file, &metadata, max_bytes)
 }
 
 /// Open a regular file through a pinned parent directory descriptor (`openat` +
@@ -184,7 +200,9 @@ pub(crate) fn read_bounded_regular_checked(
         if dir_fd_is_reserved_system_namespace(dir_file.as_fd(), name) {
             return Err(RegularReadError::ReservedTarget);
         }
-        if let Some(state_id) = reserved_state_identity(reserved.state_dir)
+        let resolved_state = canonicalize_existing_prefix(reserved.state_dir)
+            .ok_or(RegularReadError::ReservedTarget)?;
+        if let Some(state_id) = reserved_state_identity(reserved.state_dir, &resolved_state)
             && dir_fd_is_inside_state(dir_file.as_fd(), dir_id, state_id).unwrap_or(true)
         {
             return Err(RegularReadError::ReservedTarget);
@@ -204,18 +222,7 @@ pub(crate) fn read_bounded_regular_checked(
     if opened_fd_is_reserved(&metadata, reserved) {
         return Err(RegularReadError::ReservedTarget);
     }
-    if metadata.len() > max_bytes as u64 {
-        return Err(RegularReadError::TooLarge);
-    }
-    let mut bytes = Vec::with_capacity(max_bytes.saturating_add(1));
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| RegularReadError::Io)?;
-    if bytes.len() > max_bytes {
-        wipe_bytes(&mut bytes);
-        return Err(RegularReadError::TooLarge);
-    }
-    Ok(bytes)
+    read_bounded_file(file, &metadata, max_bytes)
 }
 
 pub(crate) fn read_bounded_regular_scrubbed(
@@ -265,26 +272,40 @@ pub(crate) fn read_bounded_regular_scrubbed(
     if opened_fd_is_reserved_system_namespace(&metadata) {
         return Err(RegularReadError::ReservedTarget);
     }
-    if metadata.len() > max_bytes as u64 {
-        return Err(RegularReadError::TooLarge);
-    }
-    let mut buf = ScrubBytes::with_capacity(max_bytes.saturating_add(1));
-    let mut limited = file.take((max_bytes + 1) as u64);
-    let mut chunk = [0u8; 256];
+    let capacity = bounded_read_capacity(&metadata, max_bytes)?;
+    read_scrubbed(file, max_bytes, capacity, &mut [0; 256])
+}
+
+fn read_scrubbed(
+    reader: impl Read,
+    max_bytes: usize,
+    capacity: usize,
+    chunk: &mut [u8; 256],
+) -> Result<ScrubBytes, RegularReadError> {
+    let mut buf = ScrubBytes::with_capacity(capacity);
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
     loop {
-        let n = limited.read(&mut chunk).map_err(|_| RegularReadError::Io)?;
-        if n == 0 {
-            break;
-        }
-        let room = max_bytes.saturating_add(1).saturating_sub(buf.0.len());
-        let take = n.min(room);
-        buf.0.extend_from_slice(&chunk[..take]);
-        wipe_bytes(&mut chunk[..n]);
-        if buf.0.len() > max_bytes {
+        let n = match limited.read(chunk) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => n,
+            Err(_) => {
+                wipe_bytes(chunk);
+                return Err(RegularReadError::Io);
+            }
+        };
+        if n > max_bytes - buf.0.len() {
+            wipe_bytes(&mut chunk[..n]);
             return Err(RegularReadError::TooLarge);
         }
+        let needed = buf.0.len() + n;
+        if needed > buf.0.capacity() {
+            let mut grown = ScrubBytes::with_capacity(needed.saturating_mul(2).min(max_bytes));
+            grown.0.extend_from_slice(&buf);
+            buf = grown;
+        }
+        buf.0.extend_from_slice(&chunk[..n]);
+        wipe_bytes(&mut chunk[..n]);
     }
-    Ok(buf)
 }
 
 /// Read a bounded, non-private shared regular file (such as a system-installed
@@ -306,18 +327,7 @@ pub(crate) fn read_bounded_shared(
     if !metadata.is_file() {
         return Err(RegularReadError::UnsafeFile);
     }
-    if metadata.len() > max_bytes as u64 {
-        return Err(RegularReadError::TooLarge);
-    }
-    let mut bytes = Vec::with_capacity(max_bytes.saturating_add(1));
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| RegularReadError::Io)?;
-    if bytes.len() > max_bytes {
-        wipe_bytes(&mut bytes);
-        return Err(RegularReadError::TooLarge);
-    }
-    Ok(bytes)
+    read_bounded_file(file, &metadata, max_bytes)
 }
 
 pub(crate) fn validate_regular_metadata(
@@ -346,7 +356,14 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     } else {
         path
     };
-    File::open(dir)?.sync_all()
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC);
+    }
+    options.open(dir)?.sync_all()
 }
 
 #[cfg(any(test, not(unix)))]
@@ -619,15 +636,13 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn reserved_state_identity(state_dir: &Path) -> Option<(u64, u64)> {
-    let resolved = canonicalize_existing_prefix(state_dir);
-    file_identity(state_dir).or_else(|| file_identity(&resolved))
+fn reserved_state_identity(state_dir: &Path, resolved: &Path) -> Option<(u64, u64)> {
+    file_identity(state_dir).or_else(|| file_identity(resolved))
 }
 
 #[cfg(unix)]
-fn path_ancestors_match_id(path: &Path, state_id: (u64, u64)) -> bool {
-    let resolved = canonicalize_existing_prefix(path);
-    for base in [path, resolved.as_path()] {
+fn path_ancestors_match_id(path: &Path, resolved: &Path, state_id: (u64, u64)) -> bool {
+    for base in [path, resolved] {
         for ancestor in base.ancestors() {
             if ancestor.as_os_str().is_empty() {
                 break;
@@ -684,8 +699,7 @@ fn is_registration_artifact_name(name: &std::ffi::OsStr) -> bool {
 }
 
 #[cfg(unix)]
-fn config_dir_registration_ids(config_path: &Path) -> Vec<(u64, u64)> {
-    let resolved = canonicalize_existing_prefix(config_path);
+fn config_dir_registration_ids(config_path: &Path, resolved: &Path) -> Vec<(u64, u64)> {
     let Some(parent) = resolved
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -708,15 +722,13 @@ fn config_dir_registration_ids(config_path: &Path) -> Vec<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn target_is_registration_artifact(config_path: &Path, target: &Path) -> bool {
-    let Some(name) = target.file_name() else {
+fn target_is_registration_artifact(resolved_config: &Path, resolved_target: &Path) -> bool {
+    let Some(name) = resolved_target.file_name() else {
         return false;
     };
     if !is_registration_artifact_name(name) {
         return false;
     }
-    let resolved_config = canonicalize_existing_prefix(config_path);
-    let resolved_target = canonicalize_existing_prefix(target);
     let cfg_parent = resolved_config
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -762,23 +774,8 @@ fn reserved_installer_sibling_parents() -> Option<Vec<PathBuf>> {
 
 #[cfg(unix)]
 fn directory_contains_id(dir: &Path, opened_id: (u64, u64)) -> bool {
-    use std::os::unix::fs::DirEntryExt;
-    if file_identity(dir) == Some(opened_id) {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        if entry.ino() != opened_id.1 {
-            continue;
-        }
-        let path = entry.path();
-        if file_identity(&path) == Some(opened_id) {
-            return true;
-        }
-    }
-    false
+    file_identity(dir) == Some(opened_id)
+        || directory_contains_matching_id(dir, opened_id, |_| true)
 }
 
 #[cfg(unix)]
@@ -789,17 +786,16 @@ fn directory_contains_matching_id(
 ) -> bool {
     use std::os::unix::fs::DirEntryExt;
     let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+        return true;
     };
-    for entry in entries.flatten() {
-        if entry.ino() != opened_id.1 {
-            continue;
-        }
-        if !predicate(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        if file_identity(&path) == Some(opened_id) {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if entry.ino() == opened_id.1
+            && predicate(&entry.file_name())
+            && file_identity(&entry.path()).is_none_or(|id| id == opened_id)
+        {
             return true;
         }
     }
@@ -825,7 +821,9 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
     };
     let mut root_ids = Vec::with_capacity(roots.len());
     for root in &roots {
-        let resolved_root = canonicalize_existing_prefix(root);
+        let Some(resolved_root) = canonicalize_existing_prefix(root) else {
+            return true;
+        };
         if let Some(rid) = file_identity(root).or_else(|| file_identity(&resolved_root)) {
             if dir_id == rid {
                 return true;
@@ -844,7 +842,9 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
     }
     let mut sib_ids = Vec::with_capacity(sibling_parents.len());
     for parent_dir in &sibling_parents {
-        let resolved_dir = canonicalize_existing_prefix(parent_dir);
+        let Some(resolved_dir) = canonicalize_existing_prefix(parent_dir) else {
+            return true;
+        };
         if let Some(sib_id) = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir)) {
             if dir_id == sib_id && is_installer_temp_name(file_name) {
                 return true;
@@ -895,7 +895,9 @@ pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) ->
     };
     let hardlinked = !metadata.is_dir() && metadata.nlink() > 1;
     for root in &roots {
-        let resolved_root = canonicalize_existing_prefix(root);
+        let Some(resolved_root) = canonicalize_existing_prefix(root) else {
+            return true;
+        };
         let root_id = file_identity(root).or_else(|| file_identity(&resolved_root));
         if root_id == Some(opened_id) {
             return true;
@@ -914,7 +916,9 @@ pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) ->
         return true;
     };
     for parent_dir in &sibling_parents {
-        let resolved_dir = canonicalize_existing_prefix(parent_dir);
+        let Some(resolved_dir) = canonicalize_existing_prefix(parent_dir) else {
+            return true;
+        };
         let dir_id = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir));
         if dir_id.is_some_and(|(dev, _)| dev == metadata.dev())
             && directory_contains_matching_id(&resolved_dir, opened_id, is_installer_temp_name)
@@ -926,7 +930,9 @@ pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) ->
 }
 
 fn path_targets_reserved_sibling(target: &Path, resolved_target: &Path, parent_dir: &Path) -> bool {
-    let resolved_dir = canonicalize_existing_prefix(parent_dir);
+    let Some(resolved_dir) = canonicalize_existing_prefix(parent_dir) else {
+        return true;
+    };
     if let Ok(rel) = resolved_target.strip_prefix(&resolved_dir)
         && let Some(Component::Normal(first)) = rel.components().next()
         && is_installer_temp_name(first)
@@ -960,9 +966,13 @@ pub fn is_reserved_system_namespace(target: &Path) -> bool {
     let Some(sibling_parents) = reserved_installer_sibling_parents() else {
         return true;
     };
-    let resolved_target = canonicalize_existing_prefix(target);
+    let Some(resolved_target) = canonicalize_existing_prefix(target) else {
+        return true;
+    };
     for root in &roots {
-        let resolved_root = canonicalize_existing_prefix(root);
+        let Some(resolved_root) = canonicalize_existing_prefix(root) else {
+            return true;
+        };
         if resolved_target == resolved_root || resolved_target.starts_with(&resolved_root) {
             return true;
         }
@@ -973,8 +983,7 @@ pub fn is_reserved_system_namespace(target: &Path) -> bool {
             }
             let root_id = file_identity(root).or_else(|| file_identity(&resolved_root));
             if let Some(rid) = root_id
-                && (path_ancestors_match_id(target, rid)
-                    || path_ancestors_match_id(&resolved_target, rid))
+                && path_ancestors_match_id(target, &resolved_target, rid)
             {
                 return true;
             }
@@ -1014,30 +1023,38 @@ pub fn is_reserved_system_namespace(target: &Path) -> bool {
 fn opened_fd_is_reserved(metadata: &fs::Metadata, reserved: &ReservedContext<'_>) -> bool {
     use std::os::unix::fs::MetadataExt;
     let opened_id = (metadata.dev(), metadata.ino());
-    let resolved_config = canonicalize_existing_prefix(reserved.config_path);
+    let Some(resolved_config) = canonicalize_existing_prefix(reserved.config_path) else {
+        return true;
+    };
     let config_id = file_identity(reserved.config_path).or_else(|| file_identity(&resolved_config));
     if config_id == Some(opened_id) {
         return true;
     }
     let companion = origins_companion_path(reserved.config_path);
-    let resolved_companion = canonicalize_existing_prefix(&companion);
+    let Some(resolved_companion) = canonicalize_existing_prefix(&companion) else {
+        return true;
+    };
     let companion_id = file_identity(&companion).or_else(|| file_identity(&resolved_companion));
     if companion_id == Some(opened_id) {
         return true;
     }
     if !reserved.credential_file.as_os_str().is_empty() {
-        let resolved_cred = fs::canonicalize(reserved.credential_file)
-            .unwrap_or_else(|_| canonicalize_existing_prefix(reserved.credential_file));
+        let Some(resolved_cred) = canonicalize_existing_prefix(reserved.credential_file) else {
+            return true;
+        };
         let cred_id =
             file_identity(reserved.credential_file).or_else(|| file_identity(&resolved_cred));
         if cred_id == Some(opened_id) {
             return true;
         }
     }
-    if reserved_state_identity(reserved.state_dir) == Some(opened_id) {
+    let Some(resolved_state) = canonicalize_existing_prefix(reserved.state_dir) else {
+        return true;
+    };
+    if reserved_state_identity(reserved.state_dir, &resolved_state) == Some(opened_id) {
         return true;
     }
-    if config_dir_registration_ids(reserved.config_path).contains(&opened_id) {
+    if config_dir_registration_ids(reserved.config_path, &resolved_config).contains(&opened_id) {
         return true;
     }
     opened_fd_is_reserved_system_namespace(metadata)
@@ -1064,7 +1081,7 @@ fn same_parent_case_insensitive_name(a: &Path, b: &Path) -> bool {
         .unwrap_or_else(|| Path::new("."));
     match (file_identity(parent_a), file_identity(parent_b)) {
         (Some(id_a), Some(id_b)) => id_a == id_b,
-        _ => canonicalize_existing_prefix(parent_a) == canonicalize_existing_prefix(parent_b),
+        _ => parent_a == parent_b,
     }
 }
 
@@ -1078,15 +1095,27 @@ pub(crate) fn is_reserved_target(
     state_dir: &Path,
     target: &Path,
 ) -> bool {
-    let resolved_target = canonicalize_existing_prefix(target);
-    let resolved_config = canonicalize_existing_prefix(config_path);
+    let Some(resolved_target) = canonicalize_existing_prefix(target) else {
+        return true;
+    };
+    let Some(resolved_config) = canonicalize_existing_prefix(config_path) else {
+        return true;
+    };
     let companion = origins_companion_path(config_path);
-    let resolved_companion = canonicalize_existing_prefix(&companion);
-    let resolved_state = canonicalize_existing_prefix(state_dir);
-    let resolved_cred = (!credential_file.as_os_str().is_empty()).then(|| {
-        fs::canonicalize(credential_file)
-            .unwrap_or_else(|_| canonicalize_existing_prefix(credential_file))
-    });
+    let Some(resolved_companion) = canonicalize_existing_prefix(&companion) else {
+        return true;
+    };
+    let Some(resolved_state) = canonicalize_existing_prefix(state_dir) else {
+        return true;
+    };
+    let resolved_cred = if credential_file.as_os_str().is_empty() {
+        None
+    } else {
+        let Some(path) = canonicalize_existing_prefix(credential_file) else {
+            return true;
+        };
+        Some(fs::canonicalize(credential_file).unwrap_or(path))
+    };
     if resolved_target == resolved_config
         || resolved_target == resolved_companion
         || resolved_cred.as_ref() == Some(&resolved_target)
@@ -1103,7 +1132,7 @@ pub(crate) fn is_reserved_target(
                 .or_else(|| resolved_cred.as_deref().and_then(file_identity))
         });
         let cred_id = cred_id.flatten();
-        let state_id = reserved_state_identity(state_dir);
+        let state_id = reserved_state_identity(state_dir, &resolved_state);
 
         let target_ids = [
             file_identity(target),
@@ -1113,7 +1142,7 @@ pub(crate) fn is_reserved_target(
                 (meta.dev(), meta.ino())
             }),
         ];
-        let reg_ids = config_dir_registration_ids(config_path);
+        let reg_ids = config_dir_registration_ids(config_path, &resolved_config);
         for tid in target_ids.into_iter().flatten() {
             if config_id == Some(tid)
                 || companion_id == Some(tid)
@@ -1131,14 +1160,14 @@ pub(crate) fn is_reserved_target(
             || resolved_cred
                 .as_deref()
                 .is_some_and(|cred| same_parent_case_insensitive_name(&resolved_target, cred))
-            || target_is_registration_artifact(config_path, &resolved_target)
+            || target_is_registration_artifact(&resolved_config, &resolved_target)
         {
             return true;
         }
         // Walk ancestors of both raw and resolved target paths so non-existent children
         // under case-folded or hardlinked aliases of `state_dir` are also rejected.
         if let Some(sid) = state_id
-            && path_ancestors_match_id(target, sid)
+            && path_ancestors_match_id(target, &resolved_target, sid)
         {
             return true;
         }
@@ -1167,31 +1196,45 @@ pub(crate) fn is_companion_target_reserved(
     {
         return true;
     }
-    let resolved_companion = canonicalize_existing_prefix(companion_path);
-    let resolved_config = canonicalize_existing_prefix(config_path);
-    let resolved_state = canonicalize_existing_prefix(state_dir);
-    let resolved_cred = (!credential_file.as_os_str().is_empty()).then(|| {
-        fs::canonicalize(credential_file)
-            .unwrap_or_else(|_| canonicalize_existing_prefix(credential_file))
-    });
-    let resolved_guidance: Vec<PathBuf> = guidance_paths
-        .iter()
-        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| canonicalize_existing_prefix(path)))
-        .collect();
-    if resolved_companion == resolved_config
-        || resolved_cred.as_ref() == Some(&resolved_companion)
-        || (!credential_file.as_os_str().is_empty()
-            && canonicalize_existing_prefix(credential_file) == resolved_companion)
-        || resolved_companion == resolved_state
-        || resolved_companion.starts_with(&resolved_state)
-        || resolved_guidance
-            .iter()
-            .any(|path| path == &resolved_companion)
-        || guidance_paths
-            .iter()
-            .any(|path| canonicalize_existing_prefix(path) == resolved_companion)
-    {
+    let Some(resolved_companion) = canonicalize_existing_prefix(companion_path) else {
         return true;
+    };
+    let Some(resolved_config) = canonicalize_existing_prefix(config_path) else {
+        return true;
+    };
+    let Some(resolved_state) = canonicalize_existing_prefix(state_dir) else {
+        return true;
+    };
+    if resolved_companion == resolved_config || resolved_companion.starts_with(&resolved_state) {
+        return true;
+    }
+    let resolved_cred = if credential_file.as_os_str().is_empty() {
+        None
+    } else {
+        let Some(path) = canonicalize_existing_prefix(credential_file) else {
+            return true;
+        };
+        if path == resolved_companion {
+            return true;
+        }
+        Some(fs::canonicalize(credential_file).unwrap_or(path))
+    };
+    if resolved_cred.as_ref() == Some(&resolved_companion) {
+        return true;
+    }
+    let mut resolved_guidance = Vec::with_capacity(guidance_paths.len());
+    for path in guidance_paths {
+        let Some(prefix) = canonicalize_existing_prefix(path) else {
+            return true;
+        };
+        if prefix == resolved_companion {
+            return true;
+        }
+        let resolved = fs::canonicalize(path).unwrap_or(prefix);
+        if resolved == resolved_companion {
+            return true;
+        }
+        resolved_guidance.push(resolved);
     }
     if let Some(name) = resolved_companion.file_name()
         && is_registration_artifact_name(name)
@@ -1226,8 +1269,8 @@ pub(crate) fn is_companion_target_reserved(
                 resolved_cred.as_deref().and_then(file_identity),
             ]
         };
-        let state_id = reserved_state_identity(state_dir);
-        let reg_ids = config_dir_registration_ids(config_path);
+        let state_id = reserved_state_identity(state_dir, &resolved_state);
+        let reg_ids = config_dir_registration_ids(config_path, &resolved_config);
         let mut guidance_ids = Vec::with_capacity(guidance_paths.len() * 3);
         for (raw, resolved) in guidance_paths.iter().zip(&resolved_guidance) {
             guidance_ids.extend(
@@ -1253,12 +1296,12 @@ pub(crate) fn is_companion_target_reserved(
             || resolved_guidance
                 .iter()
                 .any(|path| same_parent_case_insensitive_name(&resolved_companion, path))
-            || target_is_registration_artifact(config_path, &resolved_companion)
+            || target_is_registration_artifact(&resolved_config, &resolved_companion)
         {
             return true;
         }
         if let Some(sid) = state_id
-            && path_ancestors_match_id(companion_path, sid)
+            && path_ancestors_match_id(companion_path, &resolved_companion, sid)
         {
             return true;
         }
@@ -1269,8 +1312,8 @@ pub(crate) fn is_companion_target_reserved(
 /// Resolve symlinks component-by-component before collapsing `..` (including missing tails),
 /// anchoring relative paths to `current_dir()`. Prevents `/dir/symlink/../file` bypasses of
 /// path-overlap checks and resolves platform aliases like macOS `/var` -> `/private/var`.
-pub fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
-    fn walk(path: &Path, resolved: &mut PathBuf, links: &mut usize) -> bool {
+pub fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    fn walk(path: &Path, resolved: &mut PathBuf, links: &mut usize) -> Option<()> {
         for component in path.components() {
             match component {
                 Component::RootDir => *resolved = PathBuf::from("/"),
@@ -1280,41 +1323,33 @@ pub fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
                 }
                 Component::Normal(name) => {
                     resolved.push(name);
-                    if let Ok(metadata) = fs::symlink_metadata(&resolved)
-                        && metadata.file_type().is_symlink()
-                    {
-                        if *links >= 40 {
-                            return false;
+                    match fs::symlink_metadata(&resolved) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            if *links >= 40 {
+                                return None;
+                            }
+                            *links += 1;
+                            let target = fs::read_link(&resolved).ok()?;
+                            resolved.pop();
+                            walk(&target, resolved, links)?;
                         }
-                        *links += 1;
-                        let Ok(target) = fs::read_link(&resolved) else {
-                            return false;
-                        };
-                        resolved.pop();
-                        if !walk(&target, resolved, links) {
-                            return false;
-                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
                     }
                 }
                 Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
             }
         }
-        true
+        Some(())
     }
-    let anchored = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
     let mut resolved = PathBuf::new();
     let mut links = 0;
-    if walk(&anchored, &mut resolved, &mut links) {
-        resolved
-    } else {
-        anchored
+    if !path.is_absolute() {
+        walk(&std::env::current_dir().ok()?, &mut resolved, &mut links)?;
     }
+    walk(path, &mut resolved, &mut links)?;
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -1335,6 +1370,10 @@ mod tests {
         let file = dir.path().join("regular.txt");
         fs::write(&file, b"hello").unwrap();
         assert_eq!(read_bounded_regular(&file, 64, false).unwrap(), b"hello");
+        assert_eq!(
+            read_bounded_regular(&file, usize::MAX, false).unwrap(),
+            b"hello"
+        );
         assert_eq!(
             read_bounded_regular(&file, 4, false).unwrap_err(),
             RegularReadError::TooLarge
@@ -1385,6 +1424,102 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_directory_requires_a_directory_and_follows_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let file_link = dir.path().join("file-link");
+        let dir_link = dir.path().join("dir-link");
+        fs::write(&file, b"data").unwrap();
+        symlink(&file, &file_link).unwrap();
+        symlink(dir.path(), &dir_link).unwrap();
+        for path in [&file, &file_link] {
+            assert_eq!(
+                sync_directory(path).unwrap_err().raw_os_error(),
+                Some(libc::ENOTDIR)
+            );
+        }
+        sync_directory(&dir_link).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_fails_closed_for_reserved_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..41 {
+            symlink(
+                format!("link-{}", (i + 1) % 41),
+                dir.path().join(format!("link-{i}")),
+            )
+            .unwrap();
+        }
+        let target = dir.path().join("link-0/report");
+        let config = dir.path().join("config.toml");
+        let cred = dir.path().join("credential");
+        let state = dir.path().join("state");
+        let companion = origins_companion_path(&config);
+        assert_eq!(canonicalize_existing_prefix(&target), None);
+        assert!(is_reserved_system_namespace(&target));
+        assert!(is_reserved_target(&config, &cred, &state, &target));
+        let report = dir.path().join("report");
+        assert!(is_reserved_target(&config, &target, &state, &report));
+        assert!(is_companion_target_reserved(
+            &config,
+            &cred,
+            &state,
+            &[&target],
+            &companion
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_fails_closed_for_hardlink_identity() {
+        if crate::os::account::euid() == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let protected = dir.path().join("protected");
+        fs::create_dir(&protected).unwrap();
+        let file = dir.path().join("alias");
+        fs::write(&file, b"data").unwrap();
+        let id = file_identity(&file).unwrap();
+        assert!(!directory_contains_id(&protected, id));
+        fs::hard_link(&file, protected.join(".stage.test")).unwrap();
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o100)).unwrap();
+        let contained = directory_contains_id(&protected, id);
+        let matching = directory_contains_matching_id(&protected, id, is_installer_temp_name);
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(contained);
+        assert!(matching);
+    }
+
+    #[test]
+    fn scrubbed_reads_wipe_scratch_on_io_error_and_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let write_only = File::create(&path).unwrap();
+        let mut chunk = [0x5a; 256];
+        assert!(matches!(
+            read_scrubbed(write_only, 512, 1, &mut chunk),
+            Err(RegularReadError::Io)
+        ));
+        assert_eq!(chunk, [0; 256]);
+        let data = [0xa5; 300];
+        let bytes = read_scrubbed(&data[..], data.len(), 1, &mut chunk).unwrap();
+        assert_eq!(bytes.as_ref(), data);
+        assert_eq!(chunk, [0; 256]);
+        assert!(matches!(
+            read_scrubbed(&data[..], data.len() - 1, 1, &mut chunk),
+            Err(RegularReadError::TooLarge)
+        ));
+        assert_eq!(chunk, [0; 256]);
+        fs::write(&path, data).unwrap();
+        let bytes = read_bounded_regular_scrubbed(&path, usize::MAX, false).unwrap();
+        assert_eq!(bytes.as_ref(), data);
+    }
+
     #[test]
     fn canonicalize_existing_prefix_resolves_symlinks_before_parent_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -1397,7 +1532,7 @@ mod tests {
         {
             let link = outside.join("link");
             symlink(&sub, &link).unwrap();
-            let resolved = canonicalize_existing_prefix(&link.join("../secret.md"));
+            let resolved = canonicalize_existing_prefix(&link.join("../secret.md")).unwrap();
             let canon_state = fs::canonicalize(&state).unwrap();
             assert_eq!(resolved, canon_state.join("secret.md"));
             assert!(resolved.starts_with(&canon_state));

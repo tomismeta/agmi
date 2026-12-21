@@ -1,4 +1,5 @@
 use super::*;
+use crate::decision::store_control::{SealAdmissibility, SealRecord, classify_seal_admissibility};
 
 fn exact_keys(value: &Value, keys: &[&str]) -> bool {
     value.as_object().is_some_and(|object| {
@@ -35,33 +36,21 @@ pub(super) fn target(token: &str, sealed: &Value) -> Result<i64> {
         "post_evidence_digest",
         "sealed_generation",
     ];
-    ensure!(
-        sealed.as_object().is_some_and(|object| object.len()
-            == keys.len() + usize::from(!historical)
-            && keys.iter().all(|key| object.contains_key(*key)))
-            && sealed["format"] == FORMAT,
-        "unrecognized sealed migration structure; exact historical recovery implementation required"
-    );
-    let target = if historical {
-        3
-    } else {
-        sealed["target_journal_format"]
-            .as_i64()
-            .context("invalid sealed target journal format")?
-    };
-    ensure!(
-        historical || matches!(target, 4 | CURRENT_JOURNAL_FORMAT),
-        "unsupported sealed target journal format; matching migration implementation required"
-    );
-    let source = sealed["snapshot"]["source_schema"].as_i64();
-    ensure!(
-        if historical {
-            matches!(source, Some(1 | 2))
-        } else {
-            matches!(source, Some(1..=CURRENT_JOURNAL_FORMAT))
-        },
-        "unrecognized sealed source journal format; exact historical recovery implementation required"
-    );
+    let keys_match = sealed.as_object().is_some_and(|object| {
+        object.len() == keys.len() + usize::from(!historical)
+            && keys.iter().all(|key| object.contains_key(*key))
+    });
+    let target = sealed
+        .get("target_journal_format")
+        .map(|value| {
+            value
+                .as_i64()
+                .context("invalid sealed target journal format")
+        })
+        .transpose()?;
+    let source = sealed["snapshot"]["source_schema"]
+        .as_i64()
+        .context("sealed source journal format missing")?;
     if historical {
         ensure!(
             exact_keys(
@@ -143,12 +132,9 @@ pub(super) fn target(token: &str, sealed: &Value) -> Result<i64> {
     ensure!(
         matches!(
             (source, branch),
-            (Some(1), "initial_adoption")
-                | (Some(2), "legacy_adoption" | "established_authority")
-                | (
-                    Some(3 | 4 | CURRENT_JOURNAL_FORMAT),
-                    "established_authority"
-                )
+            (1, "initial_adoption")
+                | (2, "legacy_adoption" | "established_authority")
+                | (3 | 4 | CURRENT_JOURNAL_FORMAT, "established_authority")
         ),
         "sealed source authority branch mismatch"
     );
@@ -180,7 +166,7 @@ pub(super) fn target(token: &str, sealed: &Value) -> Result<i64> {
     let generation = s["generation"]
         .as_i64()
         .context("sealed source generation missing")?;
-    let expected_generation = if source.is_some_and(|source| source >= 3) {
+    let expected_generation = if source >= 3 {
         Some(generation)
     } else {
         generation.checked_add(1)
@@ -226,12 +212,26 @@ pub(super) fn target(token: &str, sealed: &Value) -> Result<i64> {
     ] {
         object.remove(field);
     }
-    ensure!(
-        token == format!("{FORMAT}:{}", digest(serde_json::to_vec(&approval)?)),
-        "sealed token does not authenticate the exact approved historical structure"
-    );
     approved_admission_inode(s)?;
-    Ok(target)
+    let record = SealRecord {
+        source,
+        target,
+        exact_keys: keys_match,
+        evidence_valid: sealed["format"] == FORMAT,
+        token_matches: token == format!("{FORMAT}:{}", digest(serde_json::to_vec(&approval)?)),
+        complete: false,
+    };
+    match classify_seal_admissibility(Ok(Some(record))) {
+        SealAdmissibility::Recoverable { target } => Ok(target),
+        SealAdmissibility::TokenMismatch { .. } => {
+            bail!("sealed token does not authenticate the exact approved historical structure")
+        }
+        SealAdmissibility::Invalid | SealAdmissibility::Absent | SealAdmissibility::Unreadable => {
+            bail!(
+                "unrecognized sealed migration structure or journal format; matching migration implementation required"
+            )
+        }
+    }
 }
 
 pub(super) fn raw_record(db: &Connection, token: Option<&str>) -> Result<(String, String, String)> {

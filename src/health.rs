@@ -500,6 +500,7 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
         "operational_now",
         "historical_uncertainty",
         "operator_action_required",
+        "issue_count",
         "severity",
         "heartbeat_age_seconds",
         "observation_age_seconds",
@@ -528,6 +529,7 @@ pub fn enrich_status(status: &mut Value, options: Options, at: i64) {
     if let Some(obj) = status.as_object_mut() {
         obj.remove("read_schedule");
     }
+    status["operator_decision"] = assessment::operator_decision(status);
 }
 
 pub use intervention::{unknown as unknown_intervention, unknown_work};
@@ -621,11 +623,26 @@ pub(crate) fn qualify_doctor(report: &mut Value, repairs: &Value) {
 }
 
 pub fn check(config_path: &Path, config: &Config, options: Options) -> Result<Value> {
-    check_with(config_path, config, options, false)
+    checked_report(config_path, config, options, false)
 }
 
 pub fn check_compact(config_path: &Path, config: &Config, options: Options) -> Result<Value> {
-    check_with(config_path, config, options, true)
+    checked_report(config_path, config, options, true)
+}
+
+fn checked_report(
+    config_path: &Path,
+    config: &Config,
+    options: Options,
+    compact: bool,
+) -> Result<Value> {
+    let mut report = check_with(config_path, config, options, compact)?;
+    report["operator_decision"] = assessment::operator_decision(&report);
+    Ok(report)
+}
+
+pub(crate) fn check_for_doctor(config_path: &Path, config: &Config) -> Result<Value> {
+    check_with(config_path, config, Options::default(), false)
 }
 
 fn check_with(
@@ -800,7 +817,7 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
         runtime::status_evidence(config)
     };
     match loaded {
-        Ok(status) => {
+        Ok(mut status) => {
             let mut reads = status["reads"].clone();
             api::annotate_read_dependencies(&mut reads, &status);
             let mut out = json!({
@@ -831,7 +848,10 @@ fn reads_projection_with(config: &Config, compact: bool) -> Result<Value> {
                 out["read_schedule"] = Value::Array(sched.clone());
             }
             if status["operational_disposition"].is_object() {
-                out["operational_disposition"] = status["operational_disposition"].clone();
+                out["operational_disposition"] = status["operational_disposition"].take();
+            }
+            if let Some(markers) = status.get_mut("corrupt_snapshots") {
+                out["corrupt_snapshots"] = markers.take();
             }
             Ok(out)
         }
@@ -1006,6 +1026,14 @@ fn work_timing(status: &Value, lane: &str, options: Options) -> Option<WorkTimin
 pub(crate) fn evaluate(config: &Config, options: Options, status: &Value, at: i64) -> Value {
     let mut result = evaluate_evidence(options, status, at);
     result["captured_work"] = status["captured_work"].clone();
+    if let Some(authority) = status.get("writer_authority") {
+        result["writer_authority"] = json!({
+            "state":authority["state"],"recovery_prerequisite":authority["recovery_prerequisite"]
+        });
+    }
+    if let Some(corrupt) = status.get("corrupt_snapshots") {
+        result["corrupt_snapshots"] = corrupt.clone();
+    }
     result["pending_work"] = status["pending_work"].clone();
     if status.get("pending_work_totals").is_some() {
         result["pending_work_totals"] = status["pending_work_totals"].clone();
@@ -1459,6 +1487,10 @@ pub fn managed_health_wait(report: &Value) -> bool {
 }
 
 pub fn classify_managed_wait(report: &Value) -> WaitClass {
+    classify_wait(report, true)
+}
+
+fn classify_wait(report: &Value, managed_only: bool) -> WaitClass {
     let Some(at) = report["checked_at"].as_i64() else {
         return WaitClass::None;
     };
@@ -1540,7 +1572,15 @@ pub fn classify_managed_wait(report: &Value) -> WaitClass {
         && report["intervention"]["status"] == "undetermined"
         && report["intervention"]["reason"] == "hosted_identity_unavailable";
 
-    if !assessment::managed_controller_ready(report)
+    let ready = if managed_only {
+        assessment::managed_controller_ready(report)
+    } else {
+        assessment::controller_continuous(report)
+            && report["process_observation"]["owner"]
+                == report["intervention"]["controller"]["owner"]
+            && report["process_observation"]["run_mode"] == "continuous"
+    };
+    if !ready
         || (report["intervention"]["unattended"] != true
             && !judge_pending_unattended
             && !identity_pending_unattended)
@@ -1889,13 +1929,49 @@ pub fn summary_report(report: &Value) -> Value {
                 "reasons": report["components"][lane]["reasons"],
                 "progress": report["work"][lane]["progress"],
                 "intervention": report["work"][lane]["intervention"]["status"],
+                "admission": {
+                    "allowed":report["work"][lane]["admission"]["allowed"],
+                    "state":report["work"][lane]["admission"]["state"],
+                    "reason":report["work"][lane]["admission"]["reason"],
+                },
+                "continuation":report["work"][lane]["continuation"],
                 "reason": report["work"][lane]["intervention"]["reason"],
                 "next_at": report["work"][lane]["intervention"]["next_at"],
             }),
         );
     }
+    for (lane, keys) in [
+        (
+            "answer",
+            &["retry_lineage", "lint", "lint_operation_id"][..],
+        ),
+        ("judge", &["same_assignment_unknown"][..]),
+    ] {
+        for &key in keys {
+            if let Some(value) = report["work"][lane].get(key) {
+                lanes[lane][key] = value.clone();
+            }
+        }
+    }
+    let model = &report["work"]["answer"]["model"];
+    if model.is_object() {
+        lanes["answer"]["model"] = json!({
+            "scope":model["scope"],"state":model["state"],"operation_id":model["operation_id"],
+            "corrupt_completion":model["corrupt_completion"]
+        });
+    }
+    let root = &report["intervention"];
     let mut summary = json!({
         "summary": true,
+        "operator_decision": report["operator_decision"],
+        "operator_action_required": report["operator_action_required"],
+        "severity":report["severity"],
+        "intervention":{
+            "status":root["status"],"reason":root["reason"],"owner":root["owner"],
+            "unattended":root["unattended"],"unattended_reason":root["unattended_reason"],
+            "next_at":root["next_at"]
+        },
+        "pending_work_totals":{"settlement_window_closed":report["pending_work_totals"]["settlement_window_closed"]},
         "healthy": report["healthy"],
         "attention_required": report["attention_required"],
         "checked_at": report["checked_at"],
@@ -1931,10 +2007,15 @@ pub fn summary_report(report: &Value) -> Value {
         "current_epoch": report["current_epoch"],
         "answerloop": report["work"]["answer"]["answerloop"],
         "issues": report["issues"],
+        "issue_count": report["issue_count"],
         "warnings": report["warnings"],
-        "next_actions": report["next_actions"],
         "evidence": "local_only",
     });
+    for name in ["writer_authority", "corrupt_snapshots"] {
+        if let Some(value) = report.get(name) {
+            summary[name] = value.clone();
+        }
+    }
     if let Some(sampled_at) = report["sampled_at"].as_i64().filter(|&ts| ts >= 0) {
         summary["sampled_at"] = json!(sampled_at);
     }
@@ -1955,10 +2036,17 @@ pub fn summary_report(report: &Value) -> Value {
     if let Some(activity) = extract_request_activity_compact(report) {
         summary["request_activity"] = activity;
     }
+    compact::finish_summary(&mut summary, &report["next_actions"]);
     summary
 }
 
+pub fn finalize_diagnostics(report: &mut Value) {
+    operational_summary(report);
+    report["operator_decision"] = assessment::operator_decision(report);
+}
+
 fn operational_summary(report: &mut Value) {
+    report["issue_count"] = json!(report["issues"].as_array().map(Vec::len));
     report["operational_now"] = report["operational"]["status"].clone();
     let historical = report["risk"]["historical_eligible_answers"].as_u64();
     let unresolved = report["risk"]["unresolved_effects"].as_u64();
