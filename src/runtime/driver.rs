@@ -621,6 +621,11 @@ impl HostAccess {
         self.ctx.collect_physical_challenge_flights()?;
         self.ctx.collect_identity()?;
         self.ctx.collect_effect()?;
+        // Collection clears the read slots. A targeted subscriber must keep its
+        // own ordinary schedule even when it shared the physical GET.
+        let targeted = Some(crate::runtime::read_adapter::SOURCE_TARGET);
+        let ordinary_only = self.lanes.answer.read_source() != targeted
+            && self.lanes.mine.read_source() != targeted;
         let pending_answer = self
             .lanes
             .answer
@@ -663,8 +668,9 @@ impl HostAccess {
                 }
                 // Compare both final deadlines: the recovering lane may be earlier
                 // than a healthy peer that has already earned an idle extension.
-                if (answer.is_some_and(|hint| hint.source_epoch.is_some())
-                    || mine.is_some_and(|hint| hint.source_epoch.is_some()))
+                if ordinary_only
+                    && (answer.is_some_and(|hint| hint.source_epoch.is_some())
+                        || mine.is_some_and(|hint| hint.source_epoch.is_some()))
                     && !self.lanes.answer.has_read()
                     && !self.lanes.mine.has_read()
                 {
