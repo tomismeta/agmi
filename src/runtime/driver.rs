@@ -639,6 +639,9 @@ impl HostAccess {
                     && a.flight_id == m.flight_id
                     && self.ctx.answer_mine_phase_locked() =>
             {
+                if a.source_epoch.is_some() && m.source_epoch.is_some() {
+                    self.ctx.align_shared_challenge_bases()?;
+                }
                 let shared_ext = a.extension_seconds.min(m.extension_seconds);
                 self.ctx
                     .apply_ordinary_idle_extension(LaneId::Answer, shared_ext)?;
@@ -647,25 +650,30 @@ impl HostAccess {
                 self.ctx.install_scheduled_idle_pair(&a, &m)?;
             }
             (answer, mine) => {
-                if let Some(hint) = answer {
+                if let Some(hint) = &answer {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Answer, hint.extension_seconds)?;
                     self.ctx
-                        .install_scheduled_idle_single(LaneId::Answer, &hint)?;
-                    if hint.shared_phase_locked && !self.lanes.mine.has_read() {
-                        self.ctx
-                            .converge_phase_locked_challenge_deadline(LaneId::Answer)?;
-                    }
+                        .install_scheduled_idle_single(LaneId::Answer, hint)?;
                 }
-                if let Some(hint) = mine {
+                if let Some(hint) = &mine {
                     self.ctx
                         .apply_ordinary_idle_extension(LaneId::Mine, hint.extension_seconds)?;
+                    self.ctx.install_scheduled_idle_single(LaneId::Mine, hint)?;
+                }
+                // A solo flight can rejoin a configured pair. Compare final deadlines,
+                // never extend a base shortened by the peer's previous success.
+                if answer.is_some_and(|hint| hint.source_epoch.is_some())
+                    && !self.lanes.mine.has_read()
+                {
                     self.ctx
-                        .install_scheduled_idle_single(LaneId::Mine, &hint)?;
-                    if hint.shared_phase_locked && !self.lanes.answer.has_read() {
-                        self.ctx
-                            .converge_phase_locked_challenge_deadline(LaneId::Mine)?;
-                    }
+                        .converge_phase_locked_challenge_deadline(LaneId::Answer)?;
+                }
+                if mine.is_some_and(|hint| hint.source_epoch.is_some())
+                    && !self.lanes.answer.has_read()
+                {
+                    self.ctx
+                        .converge_phase_locked_challenge_deadline(LaneId::Mine)?;
                 }
             }
         }

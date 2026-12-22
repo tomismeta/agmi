@@ -18,16 +18,17 @@ import threading
 import time
 from pathlib import Path
 
-PRIOR_V060 = {
-    "package_version": "0.6.0",
-    "commit": "5a9bf41a0fb05a0aa5916d9ad3d3d9868e09dec5",
+PRIOR = {
+    "package_version": "0.7.0",
+    "commit": "d1c2ca8fc20e4c9d27b3b1e4426bcf479cdbaadc",
     "target": "x86_64-unknown-linux-musl",
     "journal_schema": "5",
     "update_protocol": "1",
     "source_dirty": "clean",
     "profile": "release",
-    "binary_sha256": "d3fcc977a291c251e148010185cab9652c2f6800d981d4765aece988cd0ec873",
+    "binary_sha256": "4089e26a8e20e4aa785b8ff591d390cf8eeb5b1c7ded432d87a96ad8d7479ce4",
 }
+PRIOR_TAG = f"v{PRIOR['package_version']}"
 
 
 def check(cond, msg: str):
@@ -73,13 +74,13 @@ def validate_binaries(
     expected_cand_version: str | None = None,
     expected_cand_commit: str | None = None,
 ):
-    pinned_alias = prior_arg == "v0.6.0"
+    pinned_alias = prior_arg == PRIOR_TAG
     if pinned_alias:
         env_prior = os.environ.get("AGMI_PRIOR_BIN")
         if not env_prior:
-            raise SystemExit("--prior v0.6.0 requires AGMI_PRIOR_BIN pointing to the verified v0.6.0 binary")
+            raise SystemExit(f"--prior {PRIOR_TAG} requires AGMI_PRIOR_BIN pointing to the verified {PRIOR_TAG} binary")
         prior_abs = abs_non_symlink_regular(env_prior, "prior")
-        expected_prior_sha = PRIOR_V060["binary_sha256"]
+        expected_prior_sha = PRIOR["binary_sha256"]
     else:
         prior_abs = abs_non_symlink_regular(prior_arg, "prior")
         expected_prior_sha = (prior_sha_arg or os.environ.get("AGMI_PRIOR_SHA256") or "").strip().lower()
@@ -125,35 +126,35 @@ def validate_binaries(
         )
 
     prior_matches_pinned = all(
-        prior_m.get(k) == PRIOR_V060[k]
+        prior_m.get(k) == PRIOR[k]
         for k in ("package_version", "commit", "target", "source_dirty", "profile")
-    ) and prior_sha == PRIOR_V060["binary_sha256"]
+    ) and prior_sha == PRIOR["binary_sha256"]
 
     cand_is_release_musl = (
-        cand_m.get("target") == PRIOR_V060["target"]
+        cand_m.get("target") == PRIOR["target"]
         and cand_m.get("profile") == "release"
         and cand_m.get("source_dirty") == "clean"
-        and cand_m.get("package_version") != PRIOR_V060["package_version"]
-        and cand_m.get("commit") != PRIOR_V060["commit"]
+        and cand_m.get("package_version") != PRIOR["package_version"]
+        and cand_m.get("commit") != PRIOR["commit"]
     )
 
     if pinned_alias and not prior_matches_pinned:
-        raise SystemExit(f"prior v0.6.0 manifest/digest mismatch: {prior_m} sha={prior_sha}")
+        raise SystemExit(f"prior {PRIOR_TAG} manifest/digest mismatch: {prior_m} sha={prior_sha}")
 
     if not allow_rehearsal:
         if not prior_matches_pinned:
             raise SystemExit(
-                f"release acceptance requires exact pinned prior v0.6.0 tuple (use --allow-rehearsal for other priors): {prior_m}"
+                f"release acceptance requires exact pinned prior {PRIOR_TAG} tuple (use --allow-rehearsal for other priors): {prior_m}"
             )
         if not cand_is_release_musl:
             raise SystemExit(
-                f"release acceptance requires clean release {PRIOR_V060['target']} candidate distinct from prior v0.6.0: {cand_m}"
+                f"release acceptance requires clean release {PRIOR['target']} candidate distinct from prior {PRIOR_TAG}: {cand_m}"
             )
         mode = "release_acceptance"
     else:
-        if prior_m.get("package_version") != PRIOR_V060["package_version"] or prior_m.get("commit") != PRIOR_V060["commit"]:
+        if prior_m.get("package_version") != PRIOR["package_version"] or prior_m.get("commit") != PRIOR["commit"]:
             raise SystemExit(
-                f"rehearsal prior must still match v0.6.0 version/commit ({PRIOR_V060['package_version']}@{PRIOR_V060['commit']}): {prior_m}"
+                f"rehearsal prior must still match {PRIOR_TAG} version/commit ({PRIOR['package_version']}@{PRIOR['commit']}): {prior_m}"
             )
         mode = "rehearsal"
 
@@ -3289,8 +3290,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             # Identical 2-origin + .origins.toml fixture without 429 proves:
             #  1) Candidate fails over due answer discovery A(502) -> B(200, epoch 501).
             #  2) Rolling back to Prior with the exact same due-judge precondition (0 judge read_state/schedule)
-            #     ACTUALLY dispatches judge's due /assignments read directly to primary A while ignoring
-            #     .origins.toml (0 new mirror B requests).
+            #     dispatches the due /assignments read on an authorized origin.
             #  3) Rolling forward again to Candidate resumes .origins.toml failover on due mine discovery
             #     A(502) -> B(200, epoch 502).
             pos_cfg, pos_comp, pos_state, pos_comp_bytes = init_fb_fixture("origins-rollback-due-control", fb_pos_chain)
@@ -3304,7 +3304,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             run_json(cand, ["--config", str(pos_cfg), "run", "--once"], expect_ok=True)
             check(fb_a_state["hits"] > a_before_1, f"candidate did not attempt primary A first: {fb_a_state}")
             check(fb_b_state["challenge_hits"] > b_ch_before_1, f"candidate did not fail over to mirror B: {fb_b_state}")
-            st_pos_1 = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)
+            st_pos_1 = run_json(cand, ["--config", str(pos_cfg), "status", "--verbose"], expect_ok=True)
             check(
                 st_pos_1["data"]["observations"]["answer"]["epoch"] == 501,
                 f"expected candidate answer epoch 501 from mirror B: {st_pos_1}",
@@ -3377,7 +3377,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
                 fb_b_state["challenge_hits"] > b_ch_before_3,
                 f"candidate did not resume .origins.toml failover to mirror B on roll-forward: {fb_b_state}",
             )
-            st_pos_3 = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)
+            st_pos_3 = run_json(cand, ["--config", str(pos_cfg), "status", "--verbose"], expect_ok=True)
             check(
                 st_pos_3["data"]["observations"]["mine"]["epoch"] == 502,
                 f"expected candidate mine epoch 502 from mirror B after roll-forward: {st_pos_3}",
@@ -3558,9 +3558,9 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
                 f"(origin_delivery_windows + legacy origin_delivery, binding-scoped retired_404 ack, supersession/timeout metadata, operational_disposition & --outstanding/--recent parity)"
             )
 
-            # Case 16: Bidirectional v0.6.0 <-> v0.7.0 pacing & relaxed-schedule rollback matrix.
+            # Case 16: Bidirectional pacing & relaxed-schedule rollback matrix.
             # Verifies all 5 schedule/restriction admission cases on candidate-written format-5 state:
-            #   (1) relaxed schedule.next_at with intact last_success_at -> prior clamps safely to at+61,
+            #   (1) relaxed schedule.next_at with intact last_success_at -> both retain at+105,
             #   (2) intervening targeted read advancing last_success_at -> both versions stay bounded,
             #   (3) failed targeted read after relaxed schedule -> failure backoff dominates on both,
             #   (4) missing last_success_at (post-rebind) with future schedule -> candidate grants no
@@ -3600,12 +3600,12 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
                 f"case 16.1 candidate mine next_at mismatch: {cand_mine_next} vs {t16_base + 105} (work={st16_cand['work']['mine']})",
             )
             check(
-                prior_mine_next is not None and prior_mine_next == t16_base + 61,
-                f"case 16.1 prior failed to clamp relaxed schedule to half-age+1: {prior_mine_next} vs {t16_base + 61} (work={st16_prior['work']['mine']})",
+                prior_mine_next == cand_mine_next,
+                f"case 16.1 prior schedule differs from candidate: {prior_mine_next} vs {cand_mine_next} (work={st16_prior['work']['mine']})",
             )
 
             # Admission projection parity: with last_success_at = now - 70 and relaxed schedule.next_at = now + 35,
-            # candidate keeps discovery deferred (within M+E=105), while prior clamps to now - 9 (projected as due now).
+            # both keep discovery deferred within the 105-second bound.
             t16_adm = int(time.time())
             con = sqlite3.connect(pos_state / "state.sqlite3")
             con.execute(
@@ -3620,10 +3620,9 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             con.close()
             st16_adm_c = run_json(cand, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
             st16_adm_p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
-            t16_adm_after = int(time.time())
             check(
                 st16_adm_c["work"]["mine"]["next_at"] == t16_adm + 35
-                and st16_adm_p["work"]["mine"]["next_at"] <= t16_adm_after + 1,
+                and st16_adm_p["work"]["mine"]["next_at"] == t16_adm + 35,
                 f"case 16.1b admission projection parity mismatch: c={st16_adm_c['work']['mine']} p={st16_adm_p['work']['mine']}",
             )
             # Subcase 2: restore relaxed schedule + intervening targeted read advances last_success_at by +20s -> both bounded
@@ -3642,7 +3641,7 @@ def _run_cases_14_16(cand: str, prior: str, p_lbl: str, c_lbl: str, run_tag: str
             st16_2p = run_json(prior, ["--config", str(pos_cfg), "status"], expect_ok=True)["data"]
             check(
                 st16_2c["work"]["mine"]["next_at"] == t16_base + 105
-                and st16_2p["work"]["mine"]["next_at"] == t16_base + 81,
+                and st16_2p["work"]["mine"]["next_at"] == t16_base + 105,
                 f"case 16.2 intervening targeted read bounds violated: c={st16_2c['work']['mine']} p={st16_2p['work']['mine']}",
             )
 
@@ -4093,6 +4092,7 @@ def _run_cases_17_22(
                     if label == "status --verbose":
                         check("capabilities" in eff_pol, f"case 17 candidate {label} missing effective_runtime.policy")
                     check("request_activity" not in eff_pol, f"case 17 candidate {label} leaked raw request_activity in effective_runtime.policy")
+                    check("restriction_counts" not in eff_pol, f"case 17 candidate {label} leaked raw restriction_counts in effective_runtime.policy")
                     check("read_schedule" not in eff_pol, f"case 17 candidate {label} leaked raw read_schedule in effective_runtime.policy")
                 check(isinstance(c17_st_verb.get("request_activity"), dict), f"case 17 candidate verbose status missing top-level request_activity")
                 check(
@@ -4114,7 +4114,7 @@ def _run_cases_17_22(
                     f"case 17 candidate status missing qualified scheduled_idle observation_schedule: {c17_st_cand.get('work')}",
                 )
 
-                # Prior (v0.6.0) must accept live candidate-written runtime_policy across ALL 10 commands.
+                # Prior must accept live candidate-written runtime_policy across all 10 commands.
                 for p_cmd in (
                     ["--config", str(c17_cfg), "config", "check"],
                     ["--config", str(c17_cfg), "status"],
@@ -4133,7 +4133,7 @@ def _run_cases_17_22(
             finally:
                 stop_clean(c17_proc, "case 17 candidate")
 
-            # Prior overwrites runtime_policy; candidate accepts absence without resurrecting grants.
+            # Verify prior writer takeover even though both versions publish schedule and activity.
             p17_proc = subprocess.Popen(
                 [prior, "--config", str(c17_cfg), "run"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -4149,7 +4149,7 @@ def _run_cases_17_22(
                     if not row or not row[0]:
                         return False
                     pol = json.loads(row[0])
-                    return "request_activity" not in pol and "read_schedule" not in pol
+                    return (pol.get("build") or {}).get("version") == PRIOR["package_version"]
 
                 wait_until(prior_overwrote_policy, 10.0, p17_proc, "case 17 prior runtime_policy overwrite")
             finally:
@@ -4456,7 +4456,7 @@ def _run_cases_17_22(
             op101_after_c = con.execute("SELECT state, updated_at FROM operations WHERE id=101").fetchone()
             # Stage 19b: Seed missing-job streak 2 (Op 102), strict Mine blocker (Op 103), and live
             # AnswerLoop `loop_active` (Op 104) right before rollback to verify read-only inspection,
-            # strict blocker preservation, and clean writer-takeover recovery on Prior (`v0.6.0`).
+            # strict blocker preservation, and clean writer-takeover recovery on Prior.
             con.execute("DELETE FROM operations WHERE id=199")
             con.execute(
                 """INSERT INTO operations (id, kind, work_key, job_id, txid, state, request, next_at, created_at, updated_at, generation, revision, binding_revision)
@@ -4574,7 +4574,7 @@ def _run_cases_17_22(
 
             # ------------------------------------------------------------------
             # Case 20: Crash/pressure rollback (20a paired quiet grant poll>age + SIGKILL before wake,
-            # 20b header restriction + in-flight probe SIGKILL recovery, 20c v0.6.0 raw-text
+            # 20b header restriction + in-flight probe SIGKILL recovery, 20c prior raw-text
             # runtime_policy_digest fail-closed check on out-of-band sibling change).
             # ------------------------------------------------------------------
             c20_dir, c20_cfg, c20_st = init_c_fixture(
@@ -4703,7 +4703,30 @@ def _run_cases_17_22(
             con.close()
             with c_lock:
                 c_state["mode_a"] = "rate_limit_429"
-            run_json(cand, ["--config", str(c20_cfg), "run", "--once"], expect_ok=True)
+            # Observe a real restricted flight before rollback. N-1 validates the
+            # stored activity strictly, so extra counters belong outside it.
+            c20_limit = subprocess.Popen(
+                [cand, "--config", str(c20_cfg), "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                def restriction_visible():
+                    with sqlite3.connect(c20_st / "state.sqlite3") as db:
+                        row = db.execute("SELECT policy FROM runtime_policy WHERE singleton=1").fetchone()
+                    counts = (json.loads(row[0]).get("restriction_counts") or {}) if row else {}
+                    return (counts.get("window_15m") or {}).get("server_minimum", 0) > 0
+
+                wait_until(restriction_visible, 15.0, c20_limit, "case 20b live restriction telemetry")
+                args20 = ["--config", str(c20_cfg), "reads"]
+                current = run_json(cand, args20, expect_ok=True)["data"]["request_activity"]
+                legacy = run_json(prior, args20, expect_ok=True)["data"]["request_activity"]
+                counts = current["restrictions"]["window_15m"]
+                check(counts == {"server_minimum": 1, "malformed_retry_after": 0, "bare_429": 0},
+                      f"case 20b expected one physical server minimum: {counts}")
+                check(legacy["window_15m"] == current["window_15m"],
+                      "case 20b prior lost candidate activity alongside restriction telemetry")
+            finally:
+                stop_clean(c20_limit, "case 20b candidate rate limit")
             con = sqlite3.connect(c20_st / "state.sqlite3")
             r20_rows = con.execute("SELECT not_before FROM request_restrictions").fetchall()
             con.close()
@@ -4785,7 +4808,7 @@ def _run_cases_17_22(
                 c_state["hold_release"].set()
 
             # Preserve an exact copy of the crash-produced state directory right after SIGKILL,
-            # run prior (v0.6.0) FIRST on the untouched canonical state_dir (zero SQLite or config
+            # run prior FIRST on the untouched canonical state_dir (zero SQLite or config
             # edits), then restore the exact crash image at the canonical path and run candidate.
             c20_st_crash_img = c20_dir / "state_crash_img"
             shutil.copytree(c20_st, c20_st_crash_img)
@@ -4807,7 +4830,7 @@ def _run_cases_17_22(
                 c20_cfg.write_text(c20_raw_cfg)
                 shutil.rmtree(c20_st_crash_img, ignore_errors=True)
 
-            # 20c: Confirm v0.6.0 raw-text runtime_policy_digest fails closed safely if out-of-band siblings change.
+            # 20c: Confirm prior raw-text runtime_policy_digest fails closed if out-of-band siblings change.
             t20c = int(time.time())
             con = sqlite3.connect(c20_st / "state.sqlite3")
             con.execute(

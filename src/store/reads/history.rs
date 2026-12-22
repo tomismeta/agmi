@@ -44,10 +44,17 @@ pub(crate) struct HistoricalReceiptWitness {
     pub(crate) verified_due_at: Option<i64>,
 }
 
+#[derive(Debug)]
+struct ReceiptPrior {
+    lane: LaneId,
+    key: HistoricalReceiptWitnessKey,
+    repeats: u8,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct HistoricalReceiptWitnessRing {
     entries: std::collections::BTreeMap<i64, HistoricalReceiptWitness>,
-    in_flight_prior: std::collections::BTreeMap<(i64, i64, u64), (HistoricalReceiptWitnessKey, u8)>,
+    in_flight_prior: std::collections::BTreeMap<(i64, i64, u64), ReceiptPrior>,
 }
 
 impl HistoricalReceiptWitnessRing {
@@ -68,8 +75,7 @@ impl HistoricalReceiptWitnessRing {
 
     pub(crate) fn invalidate_lane(&mut self, lane: LaneId) {
         self.entries.retain(|_, w| w.lane != lane);
-        self.in_flight_prior
-            .retain(|(op_id, _, _), _| self.entries.contains_key(op_id));
+        self.in_flight_prior.retain(|_, prior| prior.lane != lane);
     }
 
     pub(crate) fn invalidate_operation(&mut self, operation_id: i64) {
@@ -101,7 +107,11 @@ impl HistoricalReceiptWitnessRing {
             }
             self.in_flight_prior.insert(
                 (operation_id, binding_revision, request_sequence),
-                (witness.key, witness.repeats),
+                ReceiptPrior {
+                    lane: witness.lane,
+                    key: witness.key,
+                    repeats: witness.repeats,
+                },
             );
         }
     }
@@ -139,8 +149,8 @@ impl HistoricalReceiptWitnessRing {
             return false;
         }
         let repeats = match prior {
-            Some((prior_key, prior_repeats)) if prior_key == key => {
-                prior_repeats.saturating_add(1).max(1)
+            Some(prior) if prior.lane == lane && prior.key == key => {
+                prior.repeats.saturating_add(1)
             }
             _ => 1,
         };

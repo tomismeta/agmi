@@ -121,7 +121,9 @@ fn row_nonblocking_and_historical(
     at: i64,
 ) -> (Option<bool>, bool, bool) {
     let nonblocking_flat = context.and_then(|ctx| {
-        if settlement_closed {
+        if settlement_closed
+            || (historical_unbound_unknown && fact.kind != LaneId::Mine && ctx.scope.admission_open)
+        {
             Some(true)
         } else {
             ctx.nonblocking(&fact.state, fact.settlement_epoch, &fact.key)
@@ -560,6 +562,98 @@ fn judging_work_current_at(assessment: &Value, key: &str, at: i64) -> Option<boo
         })
         .count() as u64;
     (assessment["excluded_work_truncated"] == false && covered >= count).then_some(false)
+}
+
+// Only for unbound unknowns in operator views and acknowledgment selection.
+// A positive exclusion is neither absence for routing/polling nor remote settlement.
+pub(super) struct UnboundHistory<'a> {
+    latest: Option<u64>,
+    judge: Option<(i64, &'a [Value])>,
+}
+
+impl<'a> UnboundHistory<'a> {
+    pub(super) fn new(latest: Option<u64>, assessment: &'a Value, at: i64) -> Self {
+        Self {
+            latest,
+            judge: Self::judge_exclusions(assessment, at),
+        }
+    }
+
+    fn judge_exclusions(assessment: &'a Value, at: i64) -> Option<(i64, &'a [Value])> {
+        let observed = assessment["observed_at"].as_i64()?;
+        let rows = assessment["excluded_work"].as_array()?;
+        let counts = assessment["exclusions"].as_object()?;
+        if observed < 0
+            || observed > at
+            || assessment["valid_until"].as_i64()? <= at
+            || !matches!(
+                assessment["source"].as_str(),
+                Some("validated_assignment_inventory" | "assignments")
+            )
+            || (!assessment["assessment_reason"].is_null()
+                && assessment["assessment_reason"] != "excluded_or_unavailable")
+            || assessment["excluded_work_truncated"] != false
+            || assessment["observed_opportunities"].as_u64()? != rows.len() as u64
+            || assessment["eligible_candidates"] != 0
+            || matches!(
+                judge_inventory(assessment),
+                JudgeInventory::Unresolved | JudgeInventory::Available
+            )
+        {
+            return None;
+        }
+        // Validate the bounded witness list once per snapshot, including per-reason
+        // coverage. A matching total alone can conceal a missing or conflicting key.
+        for (reason, count) in counts {
+            let covered = rows
+                .iter()
+                .filter(|row| row["reason"] == reason.as_str())
+                .count();
+            if count.as_u64()? != covered as u64 {
+                return None;
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let key = row["work_key"].as_str()?;
+            if key.is_empty()
+                || rows[..i].iter().any(|prev| {
+                    prev["work_key"]
+                        .as_str()
+                        .is_some_and(|other| other.eq_ignore_ascii_case(key))
+                })
+            {
+                return None;
+            }
+        }
+        Some((observed, rows))
+    }
+
+    pub(super) fn includes(
+        &self,
+        kind: LaneId,
+        key: &str,
+        epoch: Option<u64>,
+        updated_at: i64,
+    ) -> bool {
+        let Some((epoch, latest)) = epoch.zip(self.latest) else {
+            return false;
+        };
+        if kind != LaneId::Judge {
+            return latest > epoch;
+        }
+        let Some((observed, rows)) = self.judge else {
+            return false;
+        };
+        if latest.saturating_sub(epoch) < 2 || observed <= updated_at || key.is_empty() {
+            return false;
+        }
+        let witness = rows.iter().find(|row| {
+            row["work_key"]
+                .as_str()
+                .is_some_and(|other| other.eq_ignore_ascii_case(key))
+        });
+        witness.is_none_or(|row| row["reason"] == "already_attempted")
+    }
 }
 
 pub(super) fn judging_assignment_proven_absent(assessment: &Value, key: &str, at: i64) -> bool {
@@ -1795,6 +1889,7 @@ impl Store {
                 row["checkpoint_finality_recorded"] = json!(fact.state == "final");
                 row["nonblocking_for_fresh_work"] = json!(nonblocking_flat == Some(true));
                 row["settlement_window_closed"] = json!(disp.settlement_closed);
+                row["polling_retired"] = json!(disp.retired);
                 row["automatic_eligible"] = json!(disp.automatic_eligible);
                 if disp.settlement_closed && !read.in_flight {
                     row["effective_next_at"] = Value::Null;
@@ -1989,6 +2084,7 @@ impl Store {
         stopped: bool,
         reload: bool,
         accounting: &accounting::AccountingReadSnapshot,
+        latest_epoch: Option<u64>,
     ) -> Result<(Value, Vec<RemoteWorkContext>)> {
         let control = self.control()?;
         let waits = self.wait_evidence()?;
@@ -2014,9 +2110,11 @@ impl Store {
                 ..
             } = context;
             let epoch = scope.epoch;
+            let history = UnboundHistory::new(latest_epoch, assessment, at);
             let strict_epoch = sql_strict_solver_epoch_expr("request");
             let mut candidates = self.db.prepare(&format!(
-                "SELECT id,state,{strict_epoch},work_key,updated_at FROM operations WHERE kind=?1
+                "SELECT id,state,{strict_epoch},work_key,updated_at,job_id IS NULL AND txid IS NULL
+                FROM operations WHERE kind=?1
                 AND state IN ('loop_active','generating','generated','prepared','retry','dispatching','queued','unknown','included_pending','confirmed','model_unknown')
                 ORDER BY CASE WHEN state IN ('loop_active','generating','generated','prepared','retry','dispatching') THEN 0 ELSE 1 END,id DESC"
             ))?;
@@ -2036,6 +2134,14 @@ impl Store {
                     }
                 }
                 let cand_epoch: Option<u64> = candidate.get(2)?;
+                if scope.admission_open
+                    && kind != LaneId::Mine
+                    && state == "unknown"
+                    && candidate.get::<_, bool>(5)?
+                    && history.includes(kind, key, cand_epoch, op_updated_at)
+                {
+                    continue;
+                }
                 if context.lane_nonblocking(state, cand_epoch, key) == Some(false) {
                     id = Some(candidate.get::<_, i64>(0)?);
                     selected_op_epoch = cand_epoch;
@@ -2596,6 +2702,7 @@ impl Store {
             let mut sanitized = raw.clone();
             if let Some(obj) = sanitized.as_object_mut() {
                 obj.remove("request_activity");
+                obj.remove("restriction_counts");
                 obj.remove("read_schedule");
             }
             sanitized
@@ -2737,8 +2844,15 @@ impl Store {
                 ) {
                     return None;
                 }
-                let validated = serde_json::to_value(&snapshot).ok()?;
-                (&validated == raw).then_some(validated)
+                let mut validated = serde_json::to_value(&snapshot).ok()?;
+                if &validated != raw {
+                    return None;
+                }
+                crate::net::traffic::RestrictionSnapshot::attach(
+                    &mut validated,
+                    policy.get("restriction_counts"),
+                );
+                Some(validated)
             })
         } else {
             None
@@ -3252,6 +3366,7 @@ impl Store {
                 accounting
                     .as_ref()
                     .context("effective accounting missing")?,
+                facts_snapshot.latest_epoch,
             )?
         } else {
             (json!({}), Vec::new())
@@ -3358,6 +3473,7 @@ impl Store {
             .get(inspection::lane_index(LaneId::Judge))
             .map(|scope| &scope.assessment)
             .unwrap_or(&fallback_judge_assessment);
+        let history = UnboundHistory::new(latest_observed_epoch, judge_assessment, status_at);
         let mut pending_work: Vec<(u8, i64, Value)> = Vec::new();
         let mut best_bg_selected: [Option<(i64, i64)>; LaneId::COUNT] = [None; LaneId::COUNT];
         let mut best_bg_missing: [Option<(i64, i64)>; LaneId::COUNT] = [None; LaneId::COUNT];
@@ -3458,41 +3574,6 @@ impl Store {
                 )?,
                 None => None,
             };
-            let page_answer_blocked = if let Some(policy) = &effective_config {
-                let epochs: Vec<u64> = page
-                    .iter()
-                    .filter_map(|item| {
-                        let fact = &item.fact;
-                        if fact.kind == LaneId::Answer
-                            && fact.state == "unknown"
-                            && fact.job_id.is_none()
-                            && fact.txid.is_none()
-                            && crate::store::is_strictly_historical_unbound_unknown(
-                                fact.kind.as_str(),
-                                &fact.key,
-                                fact.settlement_epoch,
-                                fact.updated_at,
-                                latest_observed_epoch,
-                                judge_assessment,
-                                status_at,
-                            )
-                        {
-                            fact.settlement_epoch
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if epochs.is_empty() {
-                    None
-                } else {
-                    Some(Self::answer_retry_permanent_policy_blocked_batch(
-                        &self.db, policy, &epochs, true, has_links,
-                    )?)
-                }
-            } else {
-                None
-            };
             for item in page {
                 let fact = &item.fact;
                 let id = fact.id;
@@ -3526,23 +3607,10 @@ impl Store {
                     .eval_polling_disposition(fact, effective_config.as_ref().zip(context))?;
                 let settlement_closed = disp.settlement_closed;
                 let retired_404 = has_job && !has_tx && disp.retired;
-                let historical_unbound_unknown = if state == "unknown" && !has_job && !has_tx {
-                    self.is_historical_unbound_unknown_with_batch(
-                        HistoricalUnboundCheck {
-                            config: effective_config.as_ref(),
-                            kind: kind.as_str(),
-                            work_key: &fact.key,
-                            op_epoch,
-                            op_updated_at: fact.updated_at,
-                            latest_observed_epoch,
-                            judge_assessment,
-                            at: status_at,
-                        },
-                        page_answer_blocked.as_ref(),
-                    )?
-                } else {
-                    false
-                };
+                let historical_unbound_unknown = state == "unknown"
+                    && !has_job
+                    && !has_tx
+                    && history.includes(kind, &fact.key, op_epoch, fact.updated_at);
                 let (nonblocking_flat, historical_aged, row_historical) =
                     row_nonblocking_and_historical(
                         fact,
@@ -4060,7 +4128,8 @@ impl Store {
             }
         }
         operational_disposition.recompute_total();
-        status["uncertainty_summary"] = json!(uncertainty_summary);
+        status["uncertainty_summary"] =
+            uncertainty_summary.with_checkpoint_breakdown(totals.settlement_window_closed);
         status["operational_disposition"] = json!(operational_disposition);
         status["admission_blocked"] =
             json!(effective_config.as_ref().map(|_| !affected.is_empty()));
@@ -4382,6 +4451,7 @@ impl Store {
             let mut last_finish: Option<i64> = None;
             let mut max_slot_dur: Option<u64> = None;
             let mut invalid_slots = 0u64;
+            let mut unknown_artifact_count = 0u64;
             let mut tie_slots = 0u64;
             let mut finished_slots = 0u64;
             let mut rep_calls = 0u64;
@@ -4420,6 +4490,9 @@ impl Store {
                 if oc == "invalid" || dec.as_deref() == Some("candidate_invalid") {
                     invalid_slots = invalid_slots.saturating_add(1);
                 }
+                if super::epoch::unknown_artifact_reason(&oc, rc.as_deref()).is_some() {
+                    unknown_artifact_count += 1;
+                }
                 let counted = matches!(ex.as_str(), "completed" | "unknown")
                     || (!active_run && ex == "reserved" && la.is_some());
                 if counted {
@@ -4447,6 +4520,7 @@ impl Store {
                         duration_seconds: total_dur,
                         max_slot_duration_seconds: max_slot_dur,
                         invalid_slot_count: invalid_slots,
+                        unknown_artifact_count,
                         select_tie_count: tie_slots,
                     },
                 )

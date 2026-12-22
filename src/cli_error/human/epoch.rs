@@ -523,6 +523,9 @@ pub(super) fn render_epoch(out: &mut String, data: &Value, ui: &Ui) {
                                 format!(" {}", Ui::format_duration(s))
                             });
                             let mut meta = Vec::new();
+                            if let Some(reason) = &sl.reason_code {
+                                meta.push(reason.to_owned());
+                            }
                             if let Some(ta) = sl
                                 .timeout_attribution
                                 .as_ref()

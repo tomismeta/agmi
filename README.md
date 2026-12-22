@@ -48,7 +48,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 > first (see [Updates](#updates)).
 
 `install.sh` refuses to overwrite a symlink or directory. Pin a tag with
-`AGMI_VERSION=v0.7.0` once published or choose a directory with `AGMI_INSTALL_DIR`.
+`AGMI_VERSION=v0.7.1` once published or choose a directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
 and a C compiler/linker for bundled SQLite):
@@ -119,7 +119,7 @@ agmi init --account ADDRESS --api-key-file /path/to/key
 under `~/.config/agmi/`:
 
 - `config.toml`: participation **paused**, every lane `read_only`, authorizing both official MinePOA origins (`https://minepoa.com` and `https://minepoa.org`; pass `--no-mirror` for primary-only).
-- `config.toml.origins.toml`: strict optional companion configuring official mirror failover (`https://minepoa.com` -> `https://minepoa.org`) outside `config.toml`. Back up both files together; see [N−1 rollback to `v0.6.0`](#updates).
+- `config.toml.origins.toml`: strict optional companion configuring official mirror failover (`https://minepoa.com` -> `https://minepoa.org`) outside `config.toml`. Back up both files together; see [rollback guidance](#updates).
 - `answer/core-guidance.md` & `judge/core-guidance.md`: required core task guidance.
 - `answer/user-guidance.md` & `judge/user-guidance.md`: optional, subordinate starter
   preference files.
@@ -204,9 +204,10 @@ commits one winning answer for submission.
 
 - **Off by default:** Answer stays single-shot with zero extra inference calls
   and zero AnswerLoop SQLite writes; disabling it retires unsent winners cleanly.
-- **Resilient mid-run execution:** once admitted, intra-run slots keep
-  progressing across transient MinePOA blips while run admission and final
-  submission stay gated on fresh `/challenge` and verified `/identity` permits.
+- **Prompt freshness:** live slots reuse current `/challenge` evidence. When it
+  expires, the next call waits for a refresh, respecting backoff. A changed
+  prompt stops further calls on the old prompt, not inference already sent.
+  Submission still requires fresh evidence and a verified identity permit.
 - **Preview offline first** (opens `state.sqlite3` read-only, never submits to
   MinePOA; `--max-total-calls` enforces an upfront call cap before launching any
   harness):
@@ -284,11 +285,11 @@ shell:
 
   python3 -B tools/sign-release.py verify \
     --assets "$ASSETS" \
-    --version 0.7.0 \
+    --version 0.7.1 \
     --target x86_64-unknown-linux-musl \
     --public-key ./agmi-release-key.pub.pem \
     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
-  tar -xzf "$ASSETS/agmi-v0.7.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  tar -xzf "$ASSETS/agmi-v0.7.1-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
   BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
   printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
   agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
@@ -311,8 +312,8 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback-safe `v0.6.0 <-> v0.7.0` (default/omitted overrides):** stays on journal
-  format `5` with zero schema migration. Before reverting, [remove explicit
+- **Rollback `v0.7.0 <-> v0.7.1`:** both use journal format `5` and the same
+  configuration fields. Only if reverting further to `v0.6.0`, [remove explicit
   scheduling overrides](docs/OPERATIONS.md#configuration-and-reload).
   `--drain-seconds` drains active
   AnswerLoop runs cleanly before restarting the controller. **Spool upgrade

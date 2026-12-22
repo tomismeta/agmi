@@ -174,6 +174,26 @@ pub(super) fn usage_coverage_label(
     }
 }
 
+pub(super) fn unknown_artifact_reason<'a>(
+    outcome: &str,
+    reason: Option<&'a str>,
+) -> Option<&'a str> {
+    reason.filter(|code| {
+        outcome == "unknown"
+            && matches!(
+                *code,
+                "artifact_json_invalid"
+                    | "artifact_select_invalid"
+                    | "native_artifact_invalid"
+                    | "protocol_output_invalid"
+                    | "artifact_version_mismatch"
+                    | "artifact_request_id_mismatch"
+                    | "artifact_request_digest_mismatch"
+                    | "artifact_kind_mismatch"
+            )
+    })
+}
+
 pub(super) struct AnswerLoopObservabilityInput {
     pub(super) executed_calls: u64,
     pub(super) reported_calls: u64,
@@ -182,6 +202,7 @@ pub(super) struct AnswerLoopObservabilityInput {
     pub(super) duration_seconds: Option<u64>,
     pub(super) max_slot_duration_seconds: Option<u64>,
     pub(super) invalid_slot_count: u64,
+    pub(super) unknown_artifact_count: u64,
     pub(super) select_tie_count: u64,
 }
 
@@ -200,6 +221,9 @@ pub(super) fn build_answerloop_observability(input: &AnswerLoopObservabilityInpu
     }
     if input.invalid_slot_count >= 2 {
         highlights.push("high_invalid_slots");
+    }
+    if input.unknown_artifact_count > 0 {
+        highlights.push("unknown_artifact");
     }
     if output_complete && input.output_tokens.is_some_and(|t| t >= 6_000) {
         highlights.push("high_output_tokens");
@@ -222,6 +246,12 @@ pub(super) fn build_answerloop_observability(input: &AnswerLoopObservabilityInpu
     }
     if let Some(out) = input.output_tokens {
         obj.insert("output_tokens".into(), json!(out));
+    }
+    if input.unknown_artifact_count > 0 {
+        obj.insert(
+            "unknown_artifact_count".into(),
+            json!(input.unknown_artifact_count),
+        );
     }
     obj.insert("highlights".into(), json!(highlights));
     Value::Object(obj)
@@ -813,6 +843,7 @@ impl Store {
         let mut select_slots = 0u64;
         let mut select_tie_count = 0u64;
         let mut invalid_slot_count = 0u64;
+        let mut unknown_artifact_count = 0u64;
         let mut first_launch: Option<i64> = None;
         let mut last_finish: Option<i64> = None;
         let mut max_slot_duration: Option<u64> = None;
@@ -914,6 +945,10 @@ impl Store {
                     slot_obj["rationale_limit"] = json!(lim);
                 }
             }
+            if let Some(code) = unknown_artifact_reason(&outcome, reason_code.as_deref()) {
+                slot_obj["reason_code"] = json!(code);
+                unknown_artifact_count += 1;
+            }
             slots.push(slot_obj);
             if stage_key == "select" && reason_code.as_deref() == Some("incumbent_kept_tie") {
                 select_tie_count = select_tie_count.saturating_add(1);
@@ -975,6 +1010,7 @@ impl Store {
             "quality_telemetry": {
                 "select_tie_count": select_tie_count,
                 "invalid_slot_count": invalid_slot_count,
+                "unknown_artifact_count": unknown_artifact_count,
                 "lint_tags": naturalness_lint_tags(naturalness),
             },
         });
@@ -997,6 +1033,7 @@ impl Store {
                     duration_seconds: measured_duration,
                     max_slot_duration_seconds: max_slot_duration,
                     invalid_slot_count,
+                    unknown_artifact_count,
                     select_tie_count,
                 });
         }

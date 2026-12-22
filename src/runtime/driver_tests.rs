@@ -12,6 +12,40 @@ fn challenge_response(epoch: u64, answered: bool) -> Response {
 }
 
 #[tokio::test]
+async fn repeated_inventory_pages_compare_with_the_same_offset_and_mode() {
+    use crate::protocol::ActivityKind::{InventoryHead, InventoryPage, InventoryTarget};
+
+    let (_temp, mut runtime, _stop) = fixture_with(Config::default());
+    let generation = runtime.ctx.traffic_generation();
+    for tail in ["b", "b", "c"] {
+        for (kind, offset, id) in [
+            (InventoryHead, 0, "a"),
+            (InventoryPage, 1, tail),
+            (InventoryTarget, 0, "a"),
+        ] {
+            runtime.ctx.record_inventory_activity(
+                generation,
+                kind,
+                matches!(kind, InventoryTarget),
+                offset,
+                Some(offset == 0),
+                offset != 0,
+                &[id.to_owned()],
+                &json!([{"id": id}]),
+            );
+        }
+    }
+    let totals = runtime
+        .ctx
+        .request_activity_snapshot()
+        .unwrap()
+        .window_15m
+        .totals();
+    assert_eq!(totals.usable, 9);
+    assert_eq!(totals.changed, 4);
+}
+
+#[tokio::test]
 async fn challenge_drafts_revalidate_while_blocked_without_discarding_reusable_work() {
     for lane in [LaneId::Answer, LaneId::Mine] {
         for scenario in [
@@ -1623,6 +1657,179 @@ async fn drain_and_settle_unstopped_producer_never_acknowledges_fence_or_discard
 }
 
 #[tokio::test]
+async fn active_solo_challenge_rejoins_then_keeps_shared_cadence_across_successes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Off;
+    config
+        .capabilities
+        .answer
+        .schedule
+        .observation_max_age_seconds = 150;
+    config
+        .capabilities
+        .mine
+        .schedule
+        .observation_max_age_seconds = 150;
+    config.capabilities.mine.schedule.each_epoch = true;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let lanes = [LaneId::Answer, LaneId::Mine];
+    let mine_key = HostContext::discovery_key(LaneId::Mine);
+    runtime
+        .ctx
+        .store
+        .read_finished(&mine_key, Some(200), None)
+        .unwrap();
+    runtime.ctx.store.reset_read(&mine_key).unwrap();
+    let peer_due = now() + 15;
+    runtime
+        .ctx
+        .store
+        .defer_until(LaneId::Mine, peer_due)
+        .unwrap();
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+
+    for cycle in 0..5 {
+        for lane in lanes {
+            if runtime.ctx.discovery_allowed(lane).unwrap() {
+                runtime.ctx.stage_ordinary_challenge(lane);
+            }
+        }
+        runtime.flush_staged_ordinary_challenge().unwrap();
+        assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+        let subscribers = &runtime.ctx.physical_challenges[0].subscribers;
+        let expected = if cycle == 0 { &lanes[..1] } else { &lanes[..] };
+        assert_eq!(subscribers, expected);
+        let launch_base = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+        let (stream, request) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+            .await
+            .expect("challenge request");
+        assert!(request.contains("/challenge"));
+        reply(stream, 200, None, challenge_response(222, true).body).await;
+        wait_challenge_flight_tasks(&runtime).await;
+        if cycle == 4 {
+            // Model subscribers straddling the base: only Mine will re-anchor.
+            let delay = runtime
+                .ctx
+                .ordinary_discovery_delay(LaneId::Mine, "challenge:poll");
+            let anchor = now() - crate::decision::pacing::sat_i64(delay) - 1;
+            for (lane, offset) in [(LaneId::Answer, 5), (LaneId::Mine, -1)] {
+                runtime
+                    .ctx
+                    .persist_ordinary_discovery_base(lane, anchor + offset, "challenge:poll")
+                    .unwrap();
+            }
+        }
+        runtime.collect().await.unwrap();
+        let next = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+        assert_eq!(next, runtime.ctx.store.next_at(LaneId::Mine).unwrap());
+        if cycle == 0 {
+            assert_eq!(
+                next, peer_due,
+                "do not add the solo extension to Mine's deadline"
+            );
+        } else if cycle == 4 {
+            assert!(next >= launch_base, "both subscribers must re-anchor");
+            break;
+        } else {
+            assert_eq!(
+                next, launch_base,
+                "a previous success cannot shorten cycle {cycle}"
+            );
+        }
+
+        // Advance to the actual joint deadline, aging both successes equally.
+        // Mine has no completed work, so the shared minimum extension is zero.
+        let elapsed = next - now();
+        db.execute(
+            "UPDATE schedule SET next_at=next_at-?1 WHERE kind IN ('answer','mine')",
+            [elapsed],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE read_state SET last_success_at=last_success_at-?1
+             WHERE purpose='discovery' AND resource='challenge'",
+            [elapsed],
+        )
+        .unwrap();
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_polling_requires_a_later_success_for_the_same_model_work() {
+    let mut config = Config::default();
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.judge.mode = Mode::Active;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let generation = runtime.ctx.store.control().unwrap().generation;
+    for lane in [LaneId::Answer, LaneId::Judge] {
+        let (key, epoch, work) = match lane {
+            LaneId::Answer => ("42:prompt".to_owned(), Some(42), Some((42, "prompt"))),
+            LaneId::Judge => (format!("{:064x}", 42), None, None),
+            LaneId::Mine => unreachable!(),
+        };
+        let insert = |state: &str, work_key: &str| {
+            db.execute(
+                "INSERT INTO operations(kind,work_key,state,request,generation,revision,created_at,updated_at)
+                 VALUES(?1,?2,?3,'{}',?4,1,?5,?5)",
+                rusqlite::params![lane.as_str(), work_key, state, generation, now()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        };
+        let assert_idle = |eligible| {
+            assert_eq!(
+                !runtime
+                    .ctx
+                    .store
+                    .lane_has_ordinary_idle_blockers(lane, epoch)
+                    .unwrap(),
+                eligible
+            );
+            assert_eq!(
+                runtime
+                    .ctx
+                    .store
+                    .lane_scheduled_idle_operations_clear(&runtime.ctx.config, lane, work, now())
+                    .unwrap(),
+                eligible
+            );
+        };
+        insert("final", &key);
+        let retry = insert("retry_model", &key);
+        insert("final", "42:other");
+        insert("rejected", &key);
+        assert_idle(false);
+        insert("final", &key);
+        assert_idle(true);
+        for state in ["model_unknown", "generating", "loop_active", "prepared"] {
+            db.execute(
+                "UPDATE operations SET state=?1 WHERE id=?2",
+                rusqlite::params![state, retry],
+            )
+            .unwrap();
+            assert_idle(false);
+        }
+        db.execute(
+            "UPDATE operations SET state='retry_model' WHERE id=?1",
+            [retry],
+        )
+        .unwrap();
+        insert("retry_model", &key);
+        assert_idle(false);
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn phase_locked_answer_and_mine_reconverge_after_independent_backoff_drift() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = Config::default();
@@ -2029,7 +2236,9 @@ async fn wave6_causal_wake_and_scheduled_idle_grant_revocation() {
     let ctrl_gen = runtime.ctx.store.control().unwrap().generation;
     db.execute(
         "INSERT INTO operations (id, kind, work_key, txid, state, request, created_at, updated_at, generation, revision)
-         VALUES (801, 'mine', ?3, ?4, 'confirmed', '{}', ?1, ?1, ?2, 1)",
+         VALUES (799, 'answer', '222:old', NULL, 'retry_model', '{}', ?1, ?1, ?2, 1),
+                (800, 'answer', '222:old', NULL, 'final', '{}', ?1, ?1, ?2, 1),
+                (801, 'mine', ?3, ?4, 'confirmed', '{}', ?1, ?1, ?2, 1)",
         rusqlite::params![t0 - 10, ctrl_gen, wk_223, mine_tx],
     )
     .unwrap();

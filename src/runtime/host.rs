@@ -820,27 +820,28 @@ pub(super) struct AdmissionObservationKey {
     pub(super) valid_until: Option<i64>,
 }
 
-type InventoryDigestKey = (u64, Option<bool>, bool, [u8; 32]);
-
 #[derive(Default)]
 pub(super) struct TrafficDigestTracker {
     stamp: Option<(u64, u64, u64, i64, [i64; LaneId::COUNT])>,
     last_now: Option<i64>,
     identity: Option<HostedIdentityOutcome>,
     challenge: [Option<[u8; 32]>; LaneId::COUNT],
-    inventory: [Option<InventoryDigestKey>; 2],
+    inventory: [std::collections::BTreeMap<u64, [u8; 32]>; 2],
     hydration: std::collections::BTreeMap<String, [u8; 32]>,
     operations: std::collections::BTreeMap<(i64, i64, u8), [u8; 32]>,
 }
 
 impl TrafficDigestTracker {
+    const MAX_INVENTORY_PAGES: usize = 64;
     const MAX_HYDRATION_ENTRIES: usize = 64;
     const MAX_OPERATION_ENTRIES: usize = 256;
 
     pub(super) fn clear(&mut self) {
         self.identity = None;
         self.challenge = [None; LaneId::COUNT];
-        self.inventory = [None; 2];
+        for pages in &mut self.inventory {
+            pages.clear();
+        }
         self.hydration.clear();
         self.operations.clear();
     }
@@ -866,14 +867,12 @@ impl TrafficDigestTracker {
         changed
     }
 
-    pub(super) fn observe_inventory(
-        &mut self,
-        targeted: bool,
-        page_key: (u64, Option<bool>, bool, [u8; 32]),
-    ) -> bool {
-        let idx = usize::from(targeted);
-        let changed = self.inventory[idx] != Some(page_key);
-        self.inventory[idx] = Some(page_key);
+    fn observe_inventory(&mut self, targeted: bool, offset: u64, digest: [u8; 32]) -> bool {
+        let pages = &mut self.inventory[usize::from(targeted)];
+        let changed = pages.insert(offset, digest) != Some(digest);
+        if pages.len() > Self::MAX_INVENTORY_PAGES {
+            pages.pop_last();
+        }
         changed
     }
 
@@ -1014,7 +1013,7 @@ pub(in crate::runtime) struct LastDiscoveryFailure {
 
 pub(in crate::runtime) enum StagedChallengeKind {
     Ordinary,
-    AnswerPending(PendingWorkKey),
+    AnswerPending(super::answer::PendingTarget),
     AnswerPrepared(Box<Operation>),
     MinePrepared(Box<Operation>),
 }
@@ -1212,7 +1211,6 @@ impl HostContext {
             return;
         }
         let mut h = Sha256::new();
-        h.update(offset.to_le_bytes());
         h.update([match has_more {
             None => 0u8,
             Some(false) => 1u8,
@@ -1226,7 +1224,7 @@ impl HostContext {
         hash_json_into(&mut h, rows_json);
         let digest: [u8; 32] = h.finalize().into();
         self.finish_usable_activity(generation, kind, |d| {
-            d.observe_inventory(targeted, (offset, has_more, page_complete, digest))
+            d.observe_inventory(targeted, offset, digest)
         });
     }
 

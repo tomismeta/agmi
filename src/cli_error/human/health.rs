@@ -1,7 +1,7 @@
 use super::common::{
-    anchor_ui, fmt_opt_bool, format_operational_disposition, opt_u64, render_answerloop_strip,
-    render_findings, render_origin_delivery, render_origin_delivery_windows, render_pressure,
-    render_request_activity, severity,
+    anchor_ui, fmt_opt_bool, format_operational_disposition, identity_label, opt_u64,
+    render_answerloop_strip, render_findings, render_origin_delivery,
+    render_origin_delivery_windows, render_pressure, render_request_activity, severity,
 };
 use super::doctor::render_diagnostic_tail;
 use crate::cli_error::ui::Ui;
@@ -283,33 +283,33 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     let _ = writeln!(out);
 
     let api = &view.diag.components.api;
+    let stale_read = api
+        .identity
+        .reasons
+        .iter()
+        .any(|r| r == "stale_read_evidence");
+    let verified_idle =
+        stale_read && data["components"]["api"]["identity"]["credential_validity"] == "verified";
     let api_identity_note = match api.identity.state.as_deref() {
         Some("ok") | None => String::new(),
-        Some(other) => {
-            if api
-                .identity
-                .reasons
-                .iter()
-                .any(|r| r == "stale_read_evidence")
-            {
-                " (api identity stale)".to_owned()
-            } else {
-                format!(" (api identity {other})")
-            }
-        }
+        Some(_) if verified_idle => " (identity read stale)".to_owned(),
+        Some(_) if stale_read => " (api identity stale)".to_owned(),
+        Some(other) => format!(" (identity read {other})"),
     };
     let reads_state =
         if view.diag.reads_truncated == Some(true) || api.resources_truncated == Some(true) {
             format!("{}{api_identity_note}", ui.warn("truncated"))
         } else if let Some(lanes) = &api.lanes {
-            if api.identity.state.as_deref().is_some_and(|s| s != "ok")
-                || LaneId::NAMES.iter().any(|l| {
-                    lanes
-                        .get(*l)
-                        .and_then(|c| c.state.as_deref())
-                        .is_some_and(|s| !matches!(s, "ok" | "disabled"))
-                })
-            {
+            if LaneId::NAMES.iter().any(|l| {
+                lanes
+                    .get(*l)
+                    .and_then(|c| c.state.as_deref())
+                    .is_some_and(|s| !matches!(s, "ok" | "disabled"))
+            }) {
+                format!("{}{api_identity_note}", ui.warn("degraded"))
+            } else if verified_idle {
+                format!("{}{api_identity_note}", ui.dim("unknown"))
+            } else if !api_identity_note.is_empty() {
                 format!("{}{api_identity_note}", ui.warn("degraded"))
             } else {
                 ui.ok("clear")
@@ -332,10 +332,8 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
         .request_restrictions_count
         .or_else(|| view.request_restrictions.as_ref().map(|r| r.len() as u64))
         .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-    let hosted_identity_label = if let Some(status) = view.hosted_identity.status.as_deref() {
+    let hosted_identity_label = if let Some(status) = identity_label(data) {
         ui.status_badge(status)
-    } else if view.diag.hosted_identity_verified == Some(true) {
-        ui.status_badge("verified")
     } else if view
         .diag
         .presentation
@@ -356,6 +354,31 @@ pub(super) fn render_health(out: &mut String, data: &Value, ui: &Ui) {
     render_diagnostic_tail(out, &view.diag, ui, None);
 }
 
+pub(super) fn render_tracked(out: &mut String, summary: &UncertaintySummaryView) {
+    let count = |n| opt_u64(n, "unknown");
+    let confirmed = summary.awaiting_checkpoint_finality;
+    let closed = summary.settlement_window_closed;
+    let _ = writeln!(
+        out,
+        "Tracked: {} = {} unresolved remote effects + {} unresolved model attempts + {} confirmed without recorded checkpoint finality",
+        count(summary.total_tracked),
+        count(summary.unresolved_effects),
+        count(summary.unresolved_model_attempts),
+        count(confirmed)
+    );
+    if confirmed.is_some_and(|n| n > 0) || closed.is_some_and(|n| n > 0) {
+        let active = summary
+            .active_awaiting_checkpoint
+            .or_else(|| confirmed?.checked_sub(closed?));
+        let _ = writeln!(
+            out,
+            "Confirmed: {} awaiting checkpoint finality · {} settlement window closed (retained, not final)",
+            count(active),
+            count(closed)
+        );
+    }
+}
+
 pub(super) fn render_uncertainty(
     out: &mut String,
     summary: Option<&UncertaintySummaryView>,
@@ -371,24 +394,17 @@ pub(super) fn render_uncertainty(
     let total = summary
         .and_then(|s| s.total_tracked)
         .or_else(|| disposition?.total);
-    let count = |n| opt_u64(n, "unknown");
-    let _ = writeln!(
+    render_tracked(
         out,
-        "Tracked: {} = {} unresolved remote effects + {} unresolved model attempts + {} confirmed awaiting checkpoint finality",
-        count(total),
-        count(effects),
-        count(models),
-        count(confirmed)
+        &UncertaintySummaryView {
+            unresolved_effects: effects,
+            unresolved_model_attempts: models,
+            awaiting_checkpoint_finality: confirmed,
+            active_awaiting_checkpoint: summary.and_then(|s| s.active_awaiting_checkpoint),
+            settlement_window_closed: summary.and_then(|s| s.settlement_window_closed).or(closed),
+            total_tracked: total,
+        },
     );
-    if confirmed.is_some_and(|n| n > 0) || closed.is_some_and(|n| n > 0) {
-        let pollable = confirmed.zip(closed).and_then(|(n, c)| n.checked_sub(c));
-        let _ = writeln!(
-            out,
-            "Confirmed: {} eligible for checkpoint polling · {} settlement window closed (retained, not final)",
-            count(pollable),
-            count(closed)
-        );
-    }
     if let Some(text) = disposition.and_then(format_operational_disposition) {
         let _ = writeln!(
             out,
@@ -400,12 +416,12 @@ pub(super) fn render_uncertainty(
     if total != Some(0) || background.is_some_and(|n| n > 0) {
         let _ = writeln!(
             out,
-            "Investigation (overlapping): reviewable vs other records in `agmi recover triage` · active reads in `agmi reads`."
+            "Investigation: actionable vs automatic waits in `agmi recover triage` · active reads in `agmi reads`."
         );
         let _ = writeln!(
             out,
             "Fresh-work impact (overlapping): {} nonblocking remote records, not active polls. Inspect `agmi operations list --outstanding`.",
-            count(background)
+            opt_u64(background, "unknown")
         );
     }
     if confirmed.is_some_and(|n| n > 0) || effects.is_some_and(|n| n > 0) {
@@ -512,5 +528,48 @@ pub(super) fn render_health_summary(out: &mut String, data: &Value, ui: &Ui) {
     }
     if let Some(activity) = &view.request_activity {
         render_request_activity(out, activity, ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::render_human;
+    use super::Ui;
+    use serde_json::json;
+
+    #[test]
+    fn idle_account_proof_is_not_an_endpoint_probe() {
+        let mut report = json!({
+            "hosted_identity":{"status":"verified"},
+            "components":{"api":{
+                "identity":{"state":"unknown","reasons":["stale_read_evidence"],
+                    "read_availability":"unknown","credential_validity":"verified",
+                    "credential_age_seconds":181},
+                "lanes":{"answer":{"state":"ok"},"judge":{"state":"ok"},"mine":{"state":"ok"}}
+            }}
+        });
+        let ui = Ui::fixed(10000);
+        let summary = agmi::health::summary_report(&report);
+        for (kind, data) in [
+            ("health", &report),
+            ("health_summary", &summary),
+            ("status", &report),
+        ] {
+            let out = render_human(kind, data, &ui);
+            assert!(
+                out.contains("identity=verified (on demand, checked 3m 1s ago")
+                    && out.contains("API read availability=unknown"),
+                "{out}"
+            );
+            assert!(!out.contains("identity unknown"), "{out}");
+        }
+        let out = render_human("health", &report, &ui);
+        assert!(out.contains("reads=unknown (identity read stale)"), "{out}");
+        report["components"]["api"]["identity"]["credential_validity"] = json!("identity_mismatch");
+        let out = render_human("health", &report, &ui);
+        assert!(
+            out.contains("identity=identity_mismatch") && !out.contains("identity=verified"),
+            "{out}"
+        );
     }
 }

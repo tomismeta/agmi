@@ -5,8 +5,7 @@ const TOP_FIELDS: &str = "healthy,checked_at,sampled_at,issues,warnings,attentio
 const FINDING: &str = "status,state,reason,reasons,observed_at,age_seconds,progress,next_action,next_at,unattended,unattended_reason,evidence_fresh,observation_fresh,requires_fresh_eligibility,ready,owner,run_mode,mode,process_identity,last_http_status,last_http_status_observed_at,last_success_at,last_failure_at,failure_category,retry_at,server_floor_at,local_retry_at,retained_floor_at,unattributed_shared_floor_at,blocker_ids,required_release,release_scope,release_truncated,bound_missing,bound_read_status,bound_read_category,resolution,retry_floor,evidence,valid_until,count,bound_count,unbound_count,required_for_participation,completeness,locally_judgeable,observed_opportunities,eligible_candidates,assessment_reason";
 const ADMISSION: &str = "state,allowed,reason,structural_blocker,scope,own_count,own_limit,own_remaining,account_unresolved,required_release,blocker_ids,blocker_ids_truncated,not_before,restriction_basis,request_restriction_at,retained_uncertainty_nonblocking,linked_answer_retry_enabled,linked_answer_retry_mode,historical_eligible_count,capacity_exempt_count,unresolved_count";
 const OBSERVATION_FIELDS: &str = "status,owner,purpose,operation_id,binding_revision,not_before,floor_kind,http_status,scope,historical_cadence_qualified,cadence_seconds,binding_age_seconds,consecutive_404";
-const UNCERTAINTY_SUMMARY_FIELDS: &str =
-    "unresolved_effects,unresolved_model_attempts,awaiting_checkpoint_finality,total_tracked";
+const UNCERTAINTY_SUMMARY_FIELDS: &str = "unresolved_effects,unresolved_model_attempts,awaiting_checkpoint_finality,active_awaiting_checkpoint,settlement_window_closed,total_tracked";
 const OPERATIONAL_DISPOSITION_FIELDS: &str =
     "scope,in_flight,blocker,auto_wait,retained_risk,unassessed,total";
 const AUTHORIZATION_FIELDS: &str = "required,source,confirmed,dry_run,applies_to";
@@ -505,36 +504,59 @@ pub(crate) fn minimal_hosted_identity(source: &Value) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+fn identity_evidence(id: &Value, out: &mut Value) {
+    for key in [
+        "read_availability",
+        "credential_validity",
+        "credential_check_policy",
+    ] {
+        if let Some(text) = id[key].as_str().filter(|s| !s.is_empty() && s.len() <= 32) {
+            out[key] = json!(text);
+        }
+    }
+    for key in [
+        "observed_at",
+        "age_seconds",
+        "credential_checked_at",
+        "credential_age_seconds",
+    ] {
+        if let Some(value) = id.get(key).filter(|v| v.is_null() || v.is_u64()) {
+            out[key] = value.clone();
+        }
+    }
+}
+
+pub(super) fn minimal_api_identity(id: &Value) -> Option<Value> {
+    let state = id["state"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 32)?;
+    let mut out = json!({"state":state});
+    identity_evidence(id, &mut out);
+    if let Some(reasons) = id["reasons"].as_array() {
+        let kept: Vec<Value> = reasons
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|r| !r.is_empty() && r.len() <= 48)
+            .take(2)
+            .map(|r| json!(r))
+            .collect();
+        if !kept.is_empty() {
+            out["reasons"] = Value::Array(kept);
+        }
+    }
+    Some(out)
+}
+
 fn minimal_api_identity_and_lanes(
     source: &Value,
     current: &Value,
 ) -> (Option<Value>, Option<Value>) {
     let api_src = source.get("components").and_then(|c| c.get("api"));
     let api_cur = current.get("components").and_then(|c| c.get("api"));
-    let id_src = api_src
+    let identity = api_src
         .and_then(|a| a.get("identity"))
-        .or_else(|| api_cur.and_then(|a| a.get("identity")));
-    let identity = id_src.and_then(|id| {
-        let state = id
-            .get("state")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 32)?;
-        let mut obj = serde_json::Map::new();
-        obj.insert("state".to_owned(), json!(state));
-        if let Some(reasons) = id.get("reasons").and_then(Value::as_array) {
-            let kept: Vec<Value> = reasons
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|r| !r.is_empty() && r.len() <= 48)
-                .take(2)
-                .map(|r| json!(r))
-                .collect();
-            if !kept.is_empty() {
-                obj.insert("reasons".to_owned(), Value::Array(kept));
-            }
-        }
-        Some(Value::Object(obj))
-    });
+        .or_else(|| api_cur.and_then(|a| a.get("identity")))
+        .and_then(minimal_api_identity);
     let lanes_src = api_src
         .and_then(|a| a.get("lanes"))
         .or_else(|| api_cur.and_then(|a| a.get("lanes")));
@@ -976,11 +998,10 @@ pub fn compact_diagnostics(data: &mut Value) {
     {
         out["components"]["api"]["state"] = json!(api_state);
     }
-    out["components"]["api"]["identity"] = fields(
-        &source["components"]["api"]["identity"],
-        FINDING,
-        &mut truncated,
-    );
+    let identity = &source["components"]["api"]["identity"];
+    let mut projected = fields(identity, FINDING, &mut truncated);
+    identity_evidence(identity, &mut projected);
+    out["components"]["api"]["identity"] = projected;
     if let Some(delivery) = super::extract_origin_delivery(source) {
         out["origin_delivery"] = delivery;
     }
@@ -1146,6 +1167,13 @@ pub fn compact_diagnostics(data: &mut Value) {
         for lane in LANES {
             let bg = &source["work"][lane]["background_recovery"];
             out["work"][lane]["retry"] = json!({});
+            // Keep the full admission breakdown under participation.lanes before
+            // dropping lane controls or the pause reason for lack of space.
+            out["work"][lane]["admission"] = fields(
+                &out["work"][lane]["admission"],
+                "state,allowed,reason,scope,not_before",
+                &mut truncated,
+            );
             out["work"][lane]["background_recovery"] = fields(
                 bg,
                 "count,bound_count,unbound_count,required_for_participation,next_at",

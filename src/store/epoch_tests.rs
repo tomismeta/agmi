@@ -447,7 +447,7 @@ fn uncertainty_triage_groups_current_historical_bound_unbound_and_acknowledged()
 }
 
 #[test]
-fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
+fn past_unbound_answer_is_history_but_applied_retry_policy_still_fences_routing() {
     let (_dir, store) = fixture();
     let mut strict_cfg = Config::default();
     strict_cfg.network.chain = "base-sepolia".to_owned();
@@ -503,46 +503,42 @@ fn status_triage_and_routing_busy_share_applied_policy_for_unbound_answer() {
             )
             .unwrap();
 
-    let status_hist = |cfg: &Config| -> bool {
-        let st = store.status(cfg).unwrap();
-        st["pending_work"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["operation_id"] == 10)
-            .unwrap()["historical_unbound_unknown"]
-            .as_bool()
-            .unwrap()
+    let assert_history = || {
+        let status = store.status(&strict_cfg).unwrap();
+        assert_eq!(
+            status["pending_work"][0]["historical_unbound_unknown"],
+            true
+        );
+        let triage = store.uncertainty_triage(&strict_cfg).unwrap();
+        assert_eq!(triage["buckets"]["current_unbound"]["count"], 0);
+        assert_eq!(
+            triage["buckets"]["historical_unbound_unacknowledged"]["count"],
+            1
+        );
     };
-
-    assert!(!status_hist(&strict_cfg));
-    let triage_none = store.uncertainty_triage(&strict_cfg).unwrap();
-    assert_eq!(triage_none["buckets"]["current_unbound"]["count"], 1);
-    assert_eq!(
-        triage_none["buckets"]["historical_unbound_unacknowledged"]["count"],
-        0
-    );
+    assert_history();
     assert!(store.routing_busy(&strict_cfg).unwrap());
 
     store.runtime_state(&permissive_cfg, false).unwrap();
-    assert!(!status_hist(&strict_cfg));
-    let triage_perm = store.uncertainty_triage(&strict_cfg).unwrap();
-    assert_eq!(triage_perm["buckets"]["current_unbound"]["count"], 1);
-    assert_eq!(
-        triage_perm["buckets"]["historical_unbound_unacknowledged"]["count"],
-        0
-    );
+    assert_history();
     assert!(store.routing_busy(&strict_cfg).unwrap());
 
     store.runtime_state(&strict_cfg, false).unwrap();
-    assert!(status_hist(&strict_cfg));
-    let triage_strict = store.uncertainty_triage(&strict_cfg).unwrap();
-    assert_eq!(triage_strict["buckets"]["current_unbound"]["count"], 0);
-    assert_eq!(
-        triage_strict["buckets"]["historical_unbound_unacknowledged"]["count"],
-        1
-    );
+    assert_history();
     assert!(!store.routing_busy(&strict_cfg).unwrap());
+
+    for epoch in [json!(161), json!(162), json!("155"), Value::Null] {
+        store
+            .db
+            .execute(
+                "UPDATE operations SET request=?1 WHERE id=10",
+                [json!({"solver":{"epoch":epoch}}).to_string()],
+            )
+            .unwrap();
+        let triage = store.uncertainty_triage(&strict_cfg).unwrap();
+        assert_eq!(triage["buckets"]["current_unbound"]["count"], 1);
+        assert!(store.routing_busy(&strict_cfg).unwrap());
+    }
 }
 
 #[test]

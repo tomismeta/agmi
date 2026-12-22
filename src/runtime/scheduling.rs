@@ -934,6 +934,21 @@ impl HostContext {
         Ok(())
     }
 
+    pub(in crate::runtime) fn align_shared_challenge_bases(&mut self) -> Result<()> {
+        let base = |lane| self.ordinary_base_deadline[crate::runtime::registry::lane_index(lane)];
+        // Collection may cross the launch deadline (or a second after overrun).
+        // Anchor both to the first application, within both success ceilings.
+        if let (Some(a), Some(m)) = (base(LaneId::Answer), base(LaneId::Mine))
+            && a != m
+            && let Some(anchor) = self.store.discovery_last_success_at(LaneId::Answer)?
+        {
+            for lane in [LaneId::Answer, LaneId::Mine] {
+                self.persist_ordinary_discovery_base(lane, anchor, "challenge:poll")?;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::runtime) fn converge_phase_locked_challenge_deadline(
         &mut self,
         kind: LaneId,
@@ -993,7 +1008,7 @@ impl HostContext {
                 .lane_participation_stamp_current(LaneId::Answer, &observation.stamp)?
             && !self
                 .store
-                .lane_has_non_terminal_operations(LaneId::Answer, Some(challenge.epoch))?;
+                .lane_has_ordinary_idle_blockers(LaneId::Answer, Some(challenge.epoch))?;
         let base_delay = self.ordinary_discovery_delay(LaneId::Answer, phase);
         self.compute_ordinary_idle_extension(LaneId::Answer, base_delay, None, eligible)
     }
@@ -1050,7 +1065,7 @@ impl HostContext {
         let legacy_eligible = raw_eligible
             && !self
                 .store
-                .lane_has_non_terminal_operations(LaneId::Judge, None)?;
+                .lane_has_ordinary_idle_blockers(LaneId::Judge, None)?;
         let base_delay = self.ordinary_discovery_delay(LaneId::Judge, "judge:poll");
         let ext =
             self.compute_ordinary_idle_extension(LaneId::Judge, base_delay, None, legacy_eligible)?;

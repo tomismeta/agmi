@@ -472,6 +472,7 @@ fn render_with_store(
     let mut al_quality_rows = 0u64;
     let mut al_select_tie_count = 0u64;
     let mut al_invalid_slot_count = 0u64;
+    let mut al_unknown_artifact_count = 0u64;
     let mut al_lint_tags = std::collections::BTreeSet::<String>::new();
     let mut page_observability_highlights = std::collections::BTreeSet::<String>::new();
     let mut page_executed_calls = 0u64;
@@ -576,6 +577,8 @@ fn render_with_store(
                     .saturating_add(qt["select_tie_count"].as_u64().unwrap_or(0));
                 al_invalid_slot_count = al_invalid_slot_count
                     .saturating_add(qt["invalid_slot_count"].as_u64().unwrap_or(0));
+                al_unknown_artifact_count = al_unknown_artifact_count
+                    .saturating_add(qt["unknown_artifact_count"].as_u64().unwrap_or(0));
                 if let Some(tags) = qt["lint_tags"].as_array() {
                     for tag in tags.iter().filter_map(Value::as_str) {
                         al_lint_tags.insert(tag.to_owned());
@@ -804,6 +807,7 @@ fn render_with_store(
         output["summary"]["quality_telemetry"] = json!({
             "select_tie_count": al_select_tie_count,
             "invalid_slot_count": al_invalid_slot_count,
+            "unknown_artifact_count": al_unknown_artifact_count,
             "lint_tags": al_lint_tags.into_iter().collect::<Vec<_>>(),
         });
     }

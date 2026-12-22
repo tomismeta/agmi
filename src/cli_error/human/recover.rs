@@ -1,6 +1,7 @@
 use super::common::{
-    fmt_opt_bool, format_linked_retries, format_operational_disposition, format_route_short,
-    format_timing_diagnostics, linked_answer_retry_clause, op_hash, opt_dur, opt_u64,
+    RETIREMENT_BASIS, fmt_opt_bool, format_linked_retries, format_operational_disposition,
+    format_route_short, format_timing_diagnostics, linked_answer_retry_clause, op_hash, opt_dur,
+    opt_u64,
 };
 use crate::cli_error::ui::{self, Ui};
 use crate::cli_error::views::{
@@ -375,21 +376,9 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         out.push_str("Uncertainty triage: journal not initialized; no retained evidence to assess. No replay authorized.\n");
         return;
     }
-    let total = view.total_unresolved.unwrap_or(0);
-    let reviewable = view.actionable_count.unwrap_or_else(|| {
-        [
-            "current_bound",
-            "current_unbound",
-            "current_model_unknown",
-            "historical_unbound_unacknowledged",
-        ]
-        .iter()
-        .map(|k| view.buckets.get(*k).and_then(|b| b.count).unwrap_or(0))
-        .sum()
-    });
-    let retained = view
-        .retained_count
-        .unwrap_or_else(|| total.saturating_sub(reviewable));
+    let disposition = view.operational_disposition.as_ref();
+    let actionable = view.actionable_count.or_else(|| disposition?.blocker);
+    let auto_wait = disposition.and_then(|d| d.auto_wait);
     let ep_part = view
         .latest_observed_epoch
         .map_or_else(String::new, |ep| format!(" · latest_epoch={ep}"));
@@ -422,21 +411,17 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
     };
     let _ = writeln!(
         out,
-        "{} reviewable={reviewable} · retained={retained}{in_flight_part} · total_unresolved={total}{ep_part}{filter_part} {}",
+        "{} actionable={} · auto_wait={}{in_flight_part} · total_unresolved={}{ep_part}{filter_part} {}",
         ui.bold("Uncertainty triage:"),
+        opt_u64(actionable, "unknown"),
+        opt_u64(auto_wait, "unknown"),
+        opt_u64(view.total_unresolved, "unknown"),
         ui.dim("(read-only · replay_authorized=false)")
     );
     if let Some(summary) = &view.uncertainty_summary {
-        let _ = writeln!(
-            out,
-            "Tracked: {} = {} unresolved remote effects + {} unresolved model attempts + {} confirmed awaiting checkpoint finality",
-            opt_u64(summary.total_tracked, "unknown"),
-            opt_u64(summary.unresolved_effects, "unknown"),
-            opt_u64(summary.unresolved_model_attempts, "unknown"),
-            opt_u64(summary.awaiting_checkpoint_finality, "unknown")
-        );
+        super::health::render_tracked(out, summary);
     }
-    if total == 0 {
+    if view.total_unresolved.is_none_or(|n| n == 0) {
         if view.total_unresolved.is_none() {
             out.push_str("  Tracked operation count unavailable.\n");
         } else if view.filters.lane.is_some()
@@ -451,18 +436,10 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         }
         return;
     }
-    if reviewable == 0 {
-        out.push_str(
-            "  No reviewable work in this view. Retain the evidence; no acknowledgement needed.\n",
-        );
-    } else {
-        out.push_str("  Investigation: reviewable + retained partition these records independently of disposition. Reviewable does not necessarily mean blocked.\n");
+    if actionable.is_some_and(|n| n > 0) {
+        out.push_str("  Actionable: review needed or admission blocked. Automatic waits alone do not require intervention.\n");
     }
-    if let Some(disp) = view
-        .operational_disposition
-        .as_ref()
-        .and_then(format_operational_disposition)
-    {
+    if let Some(disp) = disposition.and_then(format_operational_disposition) {
         let _ = writeln!(out, "  {} {disp}", ui.bold("Disposition:"));
     }
     if view.active_background_bound_count.is_some() || view.retired_bound_count.is_some() {
@@ -555,50 +532,30 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             ("current_unbound", p) if p > 0 => {
                 format!("Current & past-epoch · unbound ({p} past-epoch; no safe auto-reconcile)")
             }
-            ("current_bound", p) if all_retired_bound && p > 0 && p == count => {
-                "Past-epoch · bound (polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
-                    .to_owned()
-            }
-            ("current_bound", p) if all_retired_bound && p > 0 => {
-                format!(
-                    "Current & past-epoch · bound ({p} past-epoch; polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
-                )
-            }
-            ("current_bound", _) if all_retired_bound => {
-                "Current · bound (polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
-                    .to_owned()
-            }
-            ("current_bound", p) if mixed_retired_bound && p > 0 && p == count => {
-                format!(
-                    "Past-epoch · bound ({active_bound} poll-eligible, {retired_404} retired (14d 404))"
-                )
-            }
-            ("current_bound", p) if mixed_retired_bound && p > 0 => {
-                format!(
-                    "Current & past-epoch · bound ({p} past-epoch; {active_bound} poll-eligible, {retired_404} retired (14d 404))"
-                )
-            }
-            ("current_bound", _) if mixed_retired_bound => {
-                format!(
-                    "Current · bound ({active_bound} poll-eligible, {retired_404} retired (14d 404))"
-                )
+            ("current_bound" | "historical_bound", p)
+                if all_retired_bound || mixed_retired_bound =>
+            {
+                let scope = match (key, p) {
+                    ("historical_bound", _) => "Historical · bound (retained · ".to_owned(),
+                    (_, p) if p == count => "Past-epoch · bound (".to_owned(),
+                    (_, 0) => "Current · bound (".to_owned(),
+                    _ => format!("Current & past-epoch · bound ({p} past-epoch; "),
+                };
+                if all_retired_bound {
+                    format!(
+                        "{scope}polling retired: {RETIREMENT_BASIS}; 0 automatic polls; on-demand resolve available)"
+                    )
+                } else {
+                    format!(
+                        "{scope}{active_bound} poll-eligible, {retired_404} retired ({RETIREMENT_BASIS}))"
+                    )
+                }
             }
             ("current_bound", p) if p > 0 && p == count => {
                 "Past-epoch · bound (reconcilable)".to_owned()
             }
             ("current_bound", p) if p > 0 => {
                 format!("Current & past-epoch · bound ({p} past-epoch; reconcilable)")
-            }
-            ("historical_bound", _)
-                if all_retired_bound && bucket.active_bound_count.is_some() =>
-            {
-                "Historical · bound (retained · polling retired: 14d 404; 0 automatic polls; on-demand resolve available)"
-                    .to_owned()
-            }
-            ("historical_bound", _) if mixed_retired_bound => {
-                format!(
-                    "Historical · bound (retained · {active_bound} poll-eligible, {retired_404} retired (14d 404))"
-                )
             }
             ("current_model_unknown", p) if p > 0 && p == count => {
                 "Past-epoch · model_unknown (unassessed)".to_owned()
@@ -619,14 +576,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
             .map(|id| format!("#{id}"))
             .collect();
         let retired = if retired_404 > 0 {
-            if all_retired_bound && key == "historical_bound" && bucket.active_bound_count.is_none()
-            {
-                format!(
-                    " · retired_404={retired_404} · polling retired (14d 404; 0 automatic polls; on-demand resolve available)"
-                )
-            } else {
-                format!(" · retired_404={retired_404}")
-            }
+            format!(" · retired_404={retired_404}")
         } else {
             String::new()
         };
@@ -705,9 +655,9 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
                         || item.polling_status.as_deref() == Some("retired")
                     {
                         if item.retired_acknowledged == Some(true) {
-                            parts.push("polling retired (14d 404; binding-acked)".to_owned());
+                            parts.push("polling retired (binding-acked)".to_owned());
                         } else {
-                            parts.push("polling retired (14d 404)".to_owned());
+                            parts.push("polling retired".to_owned());
                         }
                     }
                     if let Some(parent) = item.retry_of {
@@ -777,7 +727,7 @@ pub(super) fn render_recovery_triage(out: &mut String, data: &Value, ui: &Ui) {
         };
         let _ = writeln!(
             out,
-            "Hint: hide retired 14d-404 samples with `agmi recover triage --hide-retired`{ack_hint}."
+            "Hint: hide polling-retired samples with `agmi recover triage --hide-retired`{ack_hint}."
         );
     }
     if unack_hist > 0 || retired_acked < retired_total {

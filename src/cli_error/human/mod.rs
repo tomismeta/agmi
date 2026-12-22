@@ -746,12 +746,32 @@ mod tests {
         let out = render_human("health_summary", &data, &Ui::fixed(1_700_000_900));
         assert!(out.contains("Requests · last 15m: 1 logical"));
         assert!(out.contains("1 usable (accepted locally; 0 changed)"));
-        assert!(out.contains("1 restricted (server limits observed)"));
+        assert!(out.contains("1 restricted"));
+        assert!(!out.contains("server limits observed"));
         assert!(out.contains(
             "Requests · last 1h (partial; 15m observed since 2023-11-14 22:13:20 UTC): 1 logical"
         ));
         assert!(out.contains("aggregate closed (normal pacing)"));
         assert!(out.contains("background 1/3 slots"));
+    }
+
+    #[test]
+    fn restriction_breakdown_distinguishes_server_minima_from_local_signals() {
+        let data = json!({"request_activity":{
+            "window_15m":{"rows":[{"restricted":2}]},
+            "window_1h":{"restricted":5},
+            "restrictions":{
+                "window_15m":{"server_minimum":0,"malformed_retry_after":1,"bare_429":1},
+                "window_1h":{"server_minimum":3,"malformed_retry_after":1,"bare_429":1}
+            }
+        }});
+        let out = render_human("health_summary", &data, &Ui::fixed(1_700_000_900));
+        assert!(
+            out.contains("2 restricted (server minima: 0, malformed Retry-After: 1, bare 429: 1)")
+        );
+        assert!(
+            out.contains("5 restricted (server minima: 3, malformed Retry-After: 1, bare 429: 1)")
+        );
     }
 
     #[test]
@@ -855,7 +875,7 @@ mod tests {
     {
         let ui = Ui::fixed(1_700_000_000);
 
-        // 1. B1 + U1 + U11: recover triage retired 14d 404 vs mixed bound jobs + retry lineage + policy note.
+        // 1. B1 + U1 + U11: recover triage retired vs mixed bound jobs + retry lineage + policy note.
         let triage_all_retired = json!({
             "total_unresolved": 2,
             "actionable_count": 1,
@@ -885,7 +905,7 @@ mod tests {
                         "linked_retry_ids": [2622],
                         "linked_retry_state": "confirmed"
                     }],
-                    "recovery_path": "Bound job(s) retired after 14d+ HTTP 404; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
+                    "recovery_path": "Polling retired; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
                 },
                 "historical_bound": {
                     "count": 1,
@@ -908,7 +928,7 @@ mod tests {
         let triage_out = render_human("recovery_triage", &triage_all_retired, &ui);
         assert!(
             triage_out.contains(
-                "polling retired: 14d 404; 0 automatic polls; on-demand resolve available"
+                "polling retired: binding age ≥14d; 404 streak 2/2, capped; 0 automatic polls; on-demand resolve available"
             ),
             "{triage_out}"
         );
@@ -947,7 +967,8 @@ mod tests {
         });
         let triage_mixed_out = render_human("recovery_triage", &triage_mixed, &ui);
         assert!(
-            triage_mixed_out.contains("1 poll-eligible, 2 retired (14d 404)"),
+            triage_mixed_out
+                .contains("1 poll-eligible, 2 retired (binding age ≥14d; 404 streak 2/2, capped)"),
             "{triage_mixed_out}"
         );
 
@@ -1189,7 +1210,7 @@ mod tests {
             "{retry_wait_health_out}"
         );
 
-        // 3. B6 + B7 + U6 + U8: reads in_flight, floor_source, separate latest transient failure vs 14d 404 retirement.
+        // 3. B6 + B7 + U6 + U8: reads in_flight, floor_source, separate latest transient failure vs retirement.
         let reads_payload = json!({
             "sampled_at": 1_700_000_000,
             "reads_truncated": false,
@@ -1250,8 +1271,8 @@ mod tests {
         let retired_line = reads_out.lines().find(|l| l.contains("op #919")).unwrap();
         assert!(
             retired_line.contains("latest failure: HTTP 503 server_error")
-                && retired_line.contains("polling retired (14d 404)")
-                && retired_line.contains("retired: 14d 404 streak (404_streak=2, binding_age=15d)"),
+                && retired_line
+                    .contains("polling retired (binding age 15d ≥14d; 404 streak 2/2, capped)"),
             "{retired_line}"
         );
 

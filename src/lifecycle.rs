@@ -505,7 +505,12 @@ async fn verify_once(protocol: &Protocol, config: &Config) -> Result<String> {
                 (!expected_address.is_empty()).then_some(expected_address),
                 &config.network.chain,
             ) {
-                HostedIdentityBody::Verified(address) => return Ok(address.to_owned()),
+                HostedIdentityBody::Verified(address) => {
+                    if let Some(settlement) = hosted.class_settlement {
+                        settlement.mark_valid();
+                    }
+                    return Ok(address.to_owned());
+                }
                 HostedIdentityBody::Mismatch => (
                     "credential_identity_unverified",
                     "The key belongs to a different account or chain. No credential was saved.",

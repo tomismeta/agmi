@@ -383,6 +383,17 @@ pub struct UncertaintySummary {
 }
 
 impl UncertaintySummary {
+    /// Preserve the aggregate confirmed count; only the open window is still waiting.
+    pub(super) fn with_checkpoint_breakdown(&self, closed: u64) -> serde_json::Value {
+        let mut summary = serde_json::json!(self);
+        summary["active_awaiting_checkpoint"] = self
+            .awaiting_checkpoint_finality
+            .saturating_sub(closed)
+            .into();
+        summary["settlement_window_closed"] = closed.into();
+        summary
+    }
+
     pub(crate) fn add_state(&mut self, state: OperationState, count: u64) {
         match state {
             OperationState::Dispatching
@@ -482,7 +493,7 @@ pub struct OperationalDisposition {
     pub blocker: u64,
     /// Non-blocking bound operations actively eligible for automatic background or checkpoint polling.
     pub auto_wait: u64,
-    /// Non-blocking retained historical uncertainty (retired 14d-404 bindings,
+    /// Non-blocking retained historical uncertainty (polling-retired bindings,
     /// settlement-closed confirmations, acknowledged historical unknowns, superseded/historical model_unknown).
     pub retained_risk: u64,
     /// Tracked items whose operational disposition could not be assessed from available evidence.

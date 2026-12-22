@@ -290,19 +290,39 @@ impl Store {
             .flatten())
     }
 
-    pub(crate) fn lane_has_non_terminal_operations(
+    pub(crate) fn lane_has_ordinary_idle_blockers(
         &self,
         lane: LaneId,
         epoch_prefix: Option<u64>,
     ) -> Result<bool> {
-        let in_list = crate::store::state::OperationState::NON_TERMINAL_SQL_IN_LIST;
+        self.has_idle_blockers(
+            lane,
+            epoch_prefix,
+            crate::store::state::OperationState::NON_TERMINAL_SQL_IN_LIST,
+        )
+    }
+
+    fn has_idle_blockers(
+        &self,
+        lane: LaneId,
+        epoch_prefix: Option<u64>,
+        in_list: &str,
+    ) -> Result<bool> {
         let (lo, hi) = epoch_prefix
             .map(|epoch| (Some(format!("{epoch}:")), Some(format!("{epoch};"))))
             .unwrap_or((None, None));
+        // A retry label remains in the attempt ledger after a replacement wins.
+        // Only a later success for that same model work item makes it idle history.
         let exists: bool = self.db.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM operations
-                 WHERE kind=?1 AND (?2 IS NULL OR (work_key>=?2 AND work_key<?3)) AND state IN ({in_list}))"
+                "SELECT EXISTS(SELECT 1 FROM operations o
+                 WHERE o.kind=?1 AND (?2 IS NULL OR (o.work_key>=?2 AND o.work_key<?3))
+                 AND o.state IN ({in_list})
+                 AND (o.state!='retry_model' OR NOT EXISTS(
+                    SELECT 1 FROM operations later
+                    WHERE later.kind=o.kind AND later.work_key=o.work_key COLLATE NOCASE
+                    AND later.id>o.id AND later.state IN ('completed','confirmed','final')
+                 )))"
             ),
             params![lane.as_str(), lo, hi],
             |row| row.get(0),
@@ -322,16 +342,12 @@ impl Store {
         if !self.fresh_lane_admission_open(config, kind, current_epoch, at, &mut totals)? {
             return Ok(false);
         }
-        let has_blocking_local: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operations
-             WHERE kind=?1 AND state IN (
-                 'generating','loop_active','retry_model','model_unknown',
-                 'generated','prepared','retry','dispatching'
-             ))",
-            [kind.as_str()],
-            |row| row.get(0),
-        )?;
-        if has_blocking_local {
+        if self.has_idle_blockers(
+            kind,
+            None,
+            "'generating','loop_active','retry_model','model_unknown',
+             'generated','prepared','retry','dispatching'",
+        )? {
             return Ok(false);
         }
         let mut stmt = self.db.prepare(

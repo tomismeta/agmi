@@ -714,7 +714,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
     assert!(
         rendered_health.contains("Upstream:      identity=verified · reads=clear · restrictions=0")
     );
-    assert!(rendered_health.contains("Tracked: unknown = 1 unresolved remote effects + 0 unresolved model attempts + unknown confirmed awaiting checkpoint finality"));
+    assert!(rendered_health.contains("Tracked: unknown = 1 unresolved remote effects + 0 unresolved model attempts + unknown confirmed without recorded checkpoint finality"));
     assert!(rendered_health.contains(
         "Fresh-work impact (overlapping): 1 nonblocking remote records, not active polls."
     ));
@@ -888,7 +888,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         rendered_summary.contains("Controller:   running · heartbeat 8s ago · disk 4096 MiB free")
     );
     assert!(rendered_summary.contains(
-        "Tracked: unknown = 3 unresolved remote effects + 1 unresolved model attempts + unknown confirmed awaiting checkpoint finality"
+        "Tracked: unknown = 3 unresolved remote effects + 1 unresolved model attempts + unknown confirmed without recorded checkpoint finality"
     ));
 
     let rendered_triage = render_human(
@@ -910,7 +910,7 @@ fn golden_human_views_render_distinct_scannable_output_without_leaking_tokens() 
         &ui,
     );
     assert!(rendered_triage.contains(
-        "Uncertainty triage: reviewable=1 · retained=0 · total_unresolved=1 · latest_epoch=161"
+        "Uncertainty triage: actionable=unknown · auto_wait=unknown · total_unresolved=1 · latest_epoch=161"
     ));
     assert!(rendered_triage.contains(
         "Historical · unbound & unacknowledged (reviewable · non-reconcilable) count=1 (mine=1) · oldest=2h · ids=[#1351]"
@@ -1751,11 +1751,11 @@ fn dirty_state_operator_ux_contracts() {
     });
     let rendered_triage = render_human("recovery_triage", &triage_data, &wave2_ui);
     assert!(
-        rendered_triage.contains("reviewable=1 · retained=5 · total_unresolved=6"),
+        rendered_triage.contains("actionable=unknown · auto_wait=unknown · total_unresolved=6"),
         "{rendered_triage}"
     );
     assert!(
-        rendered_triage.contains("Historical · bound (retained · background reconcilable)")
+        rendered_triage.contains("Historical · bound (retained · polling retired:")
             && rendered_triage.contains("retired_404=2"),
         "{rendered_triage}"
     );
@@ -1832,14 +1832,14 @@ fn dirty_state_operator_ux_contracts() {
     });
     let rendered_retired_reads = render_human("reads", &retired_reads, &wave2_ui);
     assert!(
-        rendered_retired_reads.contains("4 retired (14d 404)")
+        rendered_retired_reads.contains("4 retired (binding age ≥14d; 404 streak 2/2, capped)")
             && rendered_retired_reads.contains("polling retired")
             && !rendered_retired_reads.contains("next due now"),
         "{rendered_retired_reads}"
     );
     let rendered_retired_all = render_human("reads_all", &retired_reads, &wave2_ui);
     assert!(
-        rendered_retired_all.contains("polling retired (14d 404)")
+        rendered_retired_all.contains("polling retired (binding age ≥14d; 404 streak 2/2, capped)")
             && !rendered_retired_all.contains("due now"),
         "{rendered_retired_all}"
     );
@@ -2040,7 +2040,7 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     let rendered_summary = render_human("health_summary", &missing_summary, &ui);
     assert!(
         rendered_summary.contains(
-            "Tracked: unknown = unknown unresolved remote effects + unknown unresolved model attempts + unknown confirmed awaiting checkpoint finality"
+            "Tracked: unknown = unknown unresolved remote effects + unknown unresolved model attempts + unknown confirmed without recorded checkpoint finality"
         ),
         "{rendered_summary}"
     );
@@ -2061,7 +2061,7 @@ fn wave4_human_truth_missing_unknown_masked_service_and_exact_read_grouping() {
     let rendered_health = render_human("health", &missing_health, &ui);
     assert!(
         rendered_health.contains(
-            "Tracked: unknown = unknown unresolved remote effects + unknown unresolved model attempts + unknown confirmed awaiting checkpoint finality"
+            "Tracked: unknown = unknown unresolved remote effects + unknown unresolved model attempts + unknown confirmed without recorded checkpoint finality"
         ),
         "{rendered_health}"
     );
@@ -2699,7 +2699,7 @@ fn status_and_reads_distinguish_retired_from_decay_eligible_and_never_claim_due_
         .find(|l| l.starts_with("- answer:"))
         .unwrap();
     assert!(
-        answer_line.contains("polling retired (14d 404)")
+        answer_line.contains("polling retired (binding age ≥14d; 404 streak 2/2, capped)")
             && !answer_line.contains("decay-eligible")
             && !answer_line.contains("due now")
             && !answer_line.contains("historical polling eligible"),
@@ -2717,7 +2717,7 @@ fn status_and_reads_distinguish_retired_from_decay_eligible_and_never_claim_due_
     );
     let mine_line = rendered.lines().find(|l| l.starts_with("- mine:")).unwrap();
     assert!(
-        mine_line.contains("polling retired (14d 404)")
+        mine_line.contains("polling retired (binding age ≥14d; 404 streak 2/2, capped)")
             && !mine_line.contains("due now")
             && !mine_line.contains("not before"),
         "{mine_line}"
@@ -2730,12 +2730,12 @@ fn status_and_reads_distinguish_retired_from_decay_eligible_and_never_claim_due_
     );
     assert!(
         rendered.contains(
-            "Pending work: total=10 · current=1 · blocking=1 · retained_background=9 (2 retired 14d 404)"
+            "Pending work: total=10 · current=1 · blocking=1 · retained_background=9 (2 retired: binding age ≥14d; 404 streak 2/2, capped)"
         ),
         "{rendered}"
     );
 
-    // Reads row with retired=true or decay_cadence_seconds=0 must never print `due now`.
+    // An explicit polling disposition, not the binding tombstone, controls scheduling.
     let retired_read = render_human(
         "reads",
         &json!({
@@ -2747,15 +2747,16 @@ fn status_and_reads_distinguish_retired_from_decay_eligible_and_never_claim_due_
                 "state": "idle",
                 "status": 404,
                 "failures": 50,
-                "retired": true,
-                "decay_cadence_seconds": 0,
+                "retired": false,
+                "polling_retired": true,
                 "next_at": 1_699_999_000
             }]
         }),
         &ui,
     );
     assert!(
-        retired_read.contains("polling retired (14d 404)") && !retired_read.contains("due now"),
+        retired_read.contains("polling retired (binding age ≥14d; 404 streak 2/2, capped)")
+            && !retired_read.contains("due now"),
         "{retired_read}"
     );
 }
@@ -3200,7 +3201,7 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
     );
     assert!(grouped_out.contains("· 1 decay-eligible"), "{grouped_out}");
     assert!(
-        grouped_out.contains("· 1 retired (14d 404)"),
+        grouped_out.contains("· 1 retired (binding age ≥14d; 404 streak 2/2, capped)"),
         "{grouped_out}"
     );
 
@@ -3278,8 +3279,23 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
         [at - 5],
     )
     .unwrap();
+    db.execute(
+        "UPDATE runtime_state SET lane_participation=(
+            SELECT json_object('challenge_provenance',json_object('answer',json_object(
+                'request_sequence',1,'stamp',json_object('account_generation',c.generation,
+                'lane_control_revision',l.control_revision,'authority_epoch',2,'lane_config_revision','rev'))))
+            FROM control c,lane_control l WHERE l.lane='answer') WHERE singleton=1",
+        [],
+    )
+    .unwrap();
 
-    for (id, ep, auth_ep, streak) in [(10_i64, 1_u64, 1_u64, 2_u8), (11, 1, 2, 1), (12, 50, 1, 2)] {
+    for (id, ep, auth_ep, streak) in [
+        (10_i64, 1_u64, 1_u64, 2_u8),
+        (11, 1, 2, 1),
+        (12, 50, 1, 2),
+        (13, 1, 2, 2),
+    ] {
+        let bound_since = at - 15 * 86_400;
         db.execute(
             "INSERT INTO operations(id,kind,work_key,state,request,job_id,binding_revision,generation,revision,created_at,updated_at)
              SELECT ?1,'answer',?2,'queued',?3,?4,1,generation,'rev',?5,?5 FROM control",
@@ -3288,7 +3304,7 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
                 format!("{ep}:op-{id}"),
                 json!({"solver": {"kind": "answer", "epoch": ep}}).to_string(),
                 format!("job-{id}"),
-                at - 200_000,
+                bound_since,
             ],
         )
         .unwrap();
@@ -3299,8 +3315,8 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
                 json!({
                     "reconciliation": {
                         "binding_revision": 1,
-                        "bound_since": at - 200_000,
-                        "first_observed_at": at - 200_000,
+                        "bound_since": bound_since,
+                        "first_observed_at": at - 120,
                         "consecutive_404": streak,
                         "last_result_at": at - 60,
                         "last_status": 404,
@@ -3327,7 +3343,7 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
         .unwrap();
     }
 
-    let projected = agmi::health::reads_projection(&config).unwrap();
+    let projected = agmi::health::reads_projection_compact(&config).unwrap();
     let rows = projected["reads"].as_array().unwrap();
     let row_old = rows.iter().find(|r| r["operation_id"] == 10).unwrap();
     assert_eq!(row_old["reconfirming_404_streak"], 0, "{row_old}");
@@ -3336,6 +3352,13 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
     assert_eq!(row_one["reconfirming_404_streak"], 1, "{row_one}");
     assert_eq!(row_one["reconfirming_404_required"], 2, "{row_one}");
     let row_cur = rows.iter().find(|r| r["operation_id"] == 12).unwrap();
+    assert_eq!(row_cur["polling_retired"], false);
+    let retired = rows.iter().find(|r| r["operation_id"] == 13).unwrap();
+    assert_eq!(retired["retired"], false);
+    assert_eq!(retired["polling_retired"], true, "{retired}");
+    assert_eq!(retired["consecutive_404"], 2);
+    assert_eq!(retired["automatic_eligible"], false);
+    assert!(retired["effective_next_at"].is_null());
     assert!(
         row_cur.get("reconfirming_404_streak").is_none(),
         "current-epoch 404 must not emit post-restart historical reconfirmation hint: {row_cur}"
@@ -3346,6 +3369,44 @@ fn reads_post_restart_reconfirming_404_renders_rows_summary_and_sqlite_projectio
             && rendered.contains("(confirming 404 1/2)")
             && !rendered.contains("1/2 after restart"),
         "{rendered}"
+    );
+    assert!(
+        rendered.contains("polling retired (binding age 15d ≥14d; 404 streak 2/2, capped)"),
+        "{rendered}"
+    );
+
+    for (id, epoch) in [(14, 50), (15, 1)] {
+        db.execute(
+            "INSERT INTO operations(id,kind,work_key,state,request,txid,binding_revision,generation,revision,created_at,updated_at)
+             SELECT ?1,'answer',?2,'confirmed',?3,?4,1,generation,'rev',?5,?5 FROM control",
+            rusqlite::params![
+                id,
+                format!("{epoch}:op-{id}"),
+                json!({"solver": {"kind": "answer", "epoch": epoch}}).to_string(),
+                format!("{id:064x}"),
+                at - 86_400,
+            ],
+        )
+        .unwrap();
+    }
+    let triage = agmi::runtime::recovery_triage_filtered(&config, Default::default()).unwrap();
+    assert_eq!(triage["actionable_count"], 0, "{triage}");
+    assert_eq!(triage["operational_disposition"]["auto_wait"], 4);
+    assert_eq!(
+        triage["uncertainty_summary"]["awaiting_checkpoint_finality"],
+        2
+    );
+    assert_eq!(
+        triage["uncertainty_summary"]["active_awaiting_checkpoint"],
+        1
+    );
+    assert_eq!(triage["uncertainty_summary"]["settlement_window_closed"], 1);
+    let human = render_human("recovery_triage", &triage, &ui::Ui::fixed(at));
+    assert!(human.contains("actionable=0 · auto_wait=4"), "{human}");
+    assert!(
+        human.contains("Confirmed: 1 awaiting checkpoint finality · 1 settlement window closed")
+            && !human.contains("2 confirmed awaiting checkpoint"),
+        "{human}"
     );
 }
 

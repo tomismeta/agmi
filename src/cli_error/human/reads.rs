@@ -1,5 +1,5 @@
 use super::common::{
-    anchor_ui, format_operational_disposition, render_origin_delivery,
+    RETIREMENT_BASIS, anchor_ui, format_operational_disposition, render_origin_delivery,
     render_origin_delivery_windows, render_request_activity, short_chars,
 };
 use crate::cli_error::ui::Ui;
@@ -121,30 +121,14 @@ pub(super) fn render_read_row(out: &mut String, row: &ReadRowView, ui: &Ui) {
             });
         let _ = write!(out, " · {}{started_note}", ui.accent("in flight"));
     } else if row.is_retired() {
-        let _ = write!(out, " · {}", ui.dim("polling retired (14d 404)"));
-        if row.retirement_basis.as_deref() == Some("14d_404_streak")
-            || retired_with_separate_transient
-        {
-            let mut basis_meta = Vec::new();
-            if let Some(c) = row.consecutive_404 {
-                basis_meta.push(format!("404_streak={c}"));
-            }
-            if let Some(age) = row.binding_age_seconds.filter(|&s| s >= 0) {
-                basis_meta.push(format!("binding_age={}", Ui::format_duration(age as u64)));
-            }
-            if basis_meta.is_empty() {
-                let _ = write!(out, " · {}", ui.dim("retired: 14d 404 streak"));
-            } else {
-                let _ = write!(
-                    out,
-                    " · {}",
-                    ui.dim(&format!(
-                        "retired: 14d 404 streak ({})",
-                        basis_meta.join(", ")
-                    ))
-                );
-            }
-        }
+        let basis = match (row.binding_age_seconds, row.consecutive_404) {
+            (Some(age), Some(streak)) if age >= 0 => format!(
+                "polling retired (binding age {} ≥14d; 404 streak {streak}/2, capped)",
+                Ui::format_duration(age as u64)
+            ),
+            _ => format!("polling retired ({RETIREMENT_BASIS})"),
+        };
+        let _ = write!(out, " · {}", ui.dim(&basis));
     } else if row.is_settlement_closed() {
         let _ = write!(out, " · {}", ui.dim("settlement window closed"));
     } else if let Some(next_at) = row.polling_next_at() {
@@ -378,7 +362,7 @@ pub(super) fn render_reads(out: &mut String, data: &Value, ui: &Ui, show_all: bo
         bg.len()
     );
     if retired_404 > 0 {
-        let _ = write!(out, " · {retired_404} retired (14d 404)");
+        let _ = write!(out, " · {retired_404} retired ({RETIREMENT_BASIS})");
     }
     if closed_settlement > 0 {
         let _ = write!(out, " · {closed_settlement} settlement closed");

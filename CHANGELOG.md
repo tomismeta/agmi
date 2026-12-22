@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.1 (unreleased)
+
+- **Polling:** Answer and Mine return to a shared `/challenge` cadence after a solo poll without shortening the next shared interval. Superseded model retries no longer prevent idle pacing. Reloading one lane preserves another lane's historical receipt cadence.
+- **AnswerLoop:** Before spending another live slot, refresh expired challenge evidence and stop using a superseded prompt. `epoch` distinguishes unknown artifacts such as `artifact_json_invalid` from rejected candidates.
+- **Delivery:** Respect public assignment lookup `Retry-After` limits per transaction. Separate server minima from malformed retry signals and bare rate limits. Only validated reads earn usable mirror credit; completed attempts no longer inherit a previous authentication error. Judge inventory change counts compare corresponding pages.
+- **Recovery:** Classify past unbound Answer outcomes and qualifying old, already-attempted Judge assignments as history without treating them as settled. Separate actionable work, automatic waits and closed settlement windows. `reads` distinguishes polling retirement from retired bindings. Health reports on-demand credential verification separately from recent API availability.
+- **Compatibility:** No journal, spool or configuration migration from `0.7.0`.
+
+## 0.7.0
 
 - **Operator decisions:** `health`, `status` (including watch) and `doctor` report one scoped `operator_decision`. `next_actions` avoid pointing back to the same inspection and label actions that need approval. `commands` describes exit codes, private output and effects per spool subcommand.
 - **Diagnostics and recovery:** `reads` distinguishes pressure, logical demand and wire attempts; `epoch` separates work from close evidence and preserves the selected epoch when paging. `recover triage` separates live review from stopped-writer acknowledgement and resolution. `doctor --repair` checks routing and saved origin policy before stopping a service, bounds each repair plan and reports partial progress separately from restoration.

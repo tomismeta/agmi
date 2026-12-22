@@ -250,6 +250,223 @@ async fn body_failure_retains_header_limit_and_bare_429_uses_shared_fixed_cooldo
 }
 
 #[tokio::test]
+async fn public_hydration_header_commits_before_body_and_survives_cancel_or_interruption() {
+    for (status, cancel) in [(429, true), (503, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.judge.mode = Mode::ReadOnly;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        let config = runtime.ctx.config.clone();
+        let id = "a".repeat(64);
+        let other = "b".repeat(64);
+        let before = now();
+        let mut flight = runtime.begin_hydration(&id, true).unwrap().unwrap();
+        let (mut stream, path) = accept(&listener).await;
+        assert!(path.contains(&id));
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} Limited\r\nRetry-After: 600\r\nContent-Length: 90\r\n\r\n{{"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), flight.wait_header_restrictions())
+            .await
+            .unwrap();
+        assert!(flight.take().is_none());
+        let floor = |store: &Store, endpoint, resource: Option<&str>| {
+            store
+                .request_not_before(&config, endpoint, resource)
+                .unwrap()
+        };
+        let committed = Store::read_only(&config).unwrap().unwrap();
+        let deadline = floor(&committed, Endpoint::ExplorerTx, Some(&id));
+        assert!(deadline >= before + 600);
+        drop(committed);
+        if cancel {
+            flight
+                .abort(tokio::time::Instant::now() + Duration::from_secs(2))
+                .await;
+            runtime.cancel_read_flight(&flight).unwrap();
+        } else {
+            drop(stream);
+            let result = read_result(&mut runtime, &mut flight).await;
+            let response = runtime.finish_read(&flight, result).unwrap().unwrap();
+            assert!(response.read_failure.is_some());
+        }
+        assert!(!runtime.can_stage_hydration(&id, true, 0).unwrap());
+        assert!(runtime.begin_hydration(&id, false).unwrap().is_none());
+        assert!(runtime.can_stage_hydration(&other, true, 0).unwrap());
+        drop(runtime);
+        let reopened = Store::read_only(&config).unwrap().unwrap();
+        assert_eq!(floor(&reopened, Endpoint::ExplorerTx, Some(&id)), deadline);
+        assert_eq!(floor(&reopened, Endpoint::ExplorerTx, Some(&other)), 0);
+        assert_eq!(floor(&reopened, Endpoint::Receipt, Some(&id)), 0);
+        for endpoint in [Endpoint::Assignments, Endpoint::Grade, Endpoint::Challenge] {
+            assert_eq!(floor(&reopened, endpoint, None), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_hydration_uses_canonical_resource_even_when_mirror_extends_header_minimum() {
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", primary.local_addr().unwrap());
+    let alternate = format!("http://{}", mirror.local_addr().unwrap());
+    config.network.trusted_origins = vec![config.network.base_url.clone(), alternate.clone()];
+    config.capabilities.judge.mode = Mode::ReadOnly;
+    let plan = crate::net::origins::OriginPlan::validated(
+        config.network.base_url.parse().unwrap(),
+        vec![alternate.parse().unwrap()],
+        None,
+        5,
+        15,
+        300,
+        true,
+    )
+    .unwrap();
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    runtime.ctx.protocol = Arc::new(
+        Protocol::with_credential_and_plan(&runtime.ctx.config, b"pk_test_fixture", plan).unwrap(),
+    );
+    let id = "a".repeat(64);
+    let other = "b".repeat(64);
+    let mut flight = runtime.begin_hydration(&id, false).unwrap().unwrap();
+    let (mut first, _) = accept(&primary).await;
+    first
+        .write_all(b"HTTP/1.1 502 Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let (second, path) = tokio::time::timeout(Duration::from_secs(5), accept(&mirror))
+        .await
+        .unwrap();
+    assert!(path.contains(&id));
+    reply(
+        second,
+        503,
+        Some(60),
+        json!({"id":other,"retry_after_seconds":900}),
+    )
+    .await;
+    let hosted = read_result(&mut runtime, &mut flight).await.unwrap();
+    let deadline = hosted.observed_at + 900;
+    runtime.finish_read(&flight, Ok(hosted)).unwrap();
+    let config = &runtime.ctx.config;
+    let store = Store::read_only(config).unwrap().unwrap();
+    assert_eq!(
+        store
+            .request_not_before(config, Endpoint::ExplorerTx, Some(&id))
+            .unwrap(),
+        deadline
+    );
+    assert_eq!(
+        store
+            .request_not_before(config, Endpoint::ExplorerTx, Some(&other))
+            .unwrap(),
+        0
+    );
+    let snap = runtime.request_activity_snapshot().unwrap();
+    assert_eq!(snap.window_15m.totals().attempts, 2);
+    assert_eq!(snap.window_15m.totals().restricted, 1);
+}
+
+#[tokio::test]
+async fn restriction_breakdown_preserves_legacy_activity_and_compact_projection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.judge.mode = Mode::ReadOnly;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    for (digit, header, body, minimum) in [
+        ("a", "", "{}", None),
+        ("b", "Retry-After: bogus\r\n", "{}", None),
+        (
+            "c",
+            "Retry-After: bogus\r\n",
+            r#"{"retry_after_seconds":120}"#,
+            Some(120),
+        ),
+        (
+            "d",
+            "Retry-After: 300\r\n",
+            r#"{"retry_after_seconds":5}"#,
+            Some(300),
+        ),
+        ("e", "", r#"{"retry_after_seconds":90}"#, Some(90)),
+    ] {
+        let id = digit.repeat(64);
+        let mut flight = runtime.begin_hydration(&id, false).unwrap().unwrap();
+        let (mut stream, _) = accept(&listener).await;
+        stream.write_all(format!(
+            "HTTP/1.1 429 Limited\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).as_bytes()).await.unwrap();
+        let hosted = read_result(&mut runtime, &mut flight).await.unwrap();
+        let expected = minimum.map_or(0, |seconds| hosted.observed_at + seconds);
+        runtime.finish_read(&flight, Ok(hosted)).unwrap();
+        assert_eq!(
+            runtime
+                .ctx
+                .store
+                .request_not_before(&runtime.ctx.config, Endpoint::ExplorerTx, Some(&id))
+                .unwrap(),
+            expected
+        );
+    }
+    runtime.refresh_runtime_state(true).unwrap();
+    let config = &runtime.ctx.config;
+    let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
+    let raw: String = db
+        .query_row("SELECT policy FROM runtime_policy", [], |row| row.get(0))
+        .unwrap();
+    let policy: Value = serde_json::from_str(&raw).unwrap();
+    let legacy: crate::net::traffic::RequestActivitySnapshot =
+        serde_json::from_value(policy["request_activity"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        policy["request_activity"]
+    );
+    assert_eq!(legacy.window_15m.totals().restricted, 5);
+    let status = runtime.ctx.store.status(config).unwrap();
+    assert!(
+        status["effective_runtime"]["policy"]
+            .get("restriction_counts")
+            .is_none()
+    );
+    let split = &status["request_activity"]["restrictions"];
+    let expected = json!({"server_minimum":3,"malformed_retry_after":1,"bare_429":1});
+    assert_eq!(split["window_15m"], expected);
+    assert_eq!(split["window_1h"], expected);
+    let summary = crate::health::summary_report(&status);
+    assert_eq!(&summary["request_activity"]["restrictions"], split);
+    assert_eq!(summary["request_activity"]["window_15m"]["restricted"], 5);
+    let mut compact = status.clone();
+    crate::health::compact_diagnostics(&mut compact);
+    assert_eq!(&compact["request_activity"]["restrictions"], split);
+    for path in [
+        "$.restriction_counts.sampled_at",
+        "$.restriction_counts.window_1h.bare_429",
+    ] {
+        db.execute(
+            "UPDATE runtime_policy SET policy=json_set(?1, ?2, 0)",
+            rusqlite::params![raw, path],
+        )
+        .unwrap();
+        let sanitized = runtime.ctx.store.status(config).unwrap();
+        assert!(sanitized["request_activity"].get("restrictions").is_none());
+        assert_eq!(
+            sanitized["request_activity"]["window_1h"]["rows"][0]["restricted"],
+            5
+        );
+    }
+}
+
+#[tokio::test]
 async fn once_launches_only_entry_due_recoveries_and_never_waits_for_future_work() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = Config::default();

@@ -54,7 +54,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
    |
    +---> queued job / tx id --> reconcile --> confirmed --> final (or settlement_window_closed)
    |                              |
-   |                              +--> 14d+ proven 404 streak (0..=2) + recent same-origin 2xx
+   |                              +--> 14d+ binding age + two proven 404s + recent same-origin 2xx
    |                                     --> polling retired (state stays unknown/queued, replay-fenced)
    |
    +---> timeout / crash / truncated / ambiguous response

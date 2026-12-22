@@ -939,6 +939,7 @@ impl Store {
         Ok(Some((op, binding)))
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_answerloop_slot(
         &mut self,
         config: &Config,
@@ -948,6 +949,32 @@ impl Store {
         binding: &OperationBinding,
         reservation: AnswerLoopSlotReservation<'_>,
     ) -> Result<Option<i64>> {
+        self.reserve_answerloop_slot_before(
+            LaneAdmissionContext {
+                config,
+                account,
+                lane_guard,
+                stamp,
+            },
+            binding,
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            reservation,
+        )
+    }
+
+    pub(crate) fn reserve_answerloop_slot_before(
+        &mut self,
+        admission: LaneAdmissionContext<'_>,
+        binding: &OperationBinding,
+        observation_admit_before: std::time::Instant,
+        reservation: AnswerLoopSlotReservation<'_>,
+    ) -> Result<Option<i64>> {
+        let LaneAdmissionContext {
+            config,
+            account,
+            lane_guard,
+            stamp,
+        } = admission;
         self.continuity()?;
         ensure!(
             lane_guard.lane_id() == LaneId::Answer && binding.lane_id == LaneId::Answer,
@@ -1050,6 +1077,9 @@ impl Store {
 
         let slot_id = tx.last_insert_rowid();
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        if std::time::Instant::now() >= observation_admit_before {
+            return Ok(None);
+        }
         tx.commit()?;
         Ok(Some(slot_id))
     }
@@ -1120,15 +1150,33 @@ impl Store {
         Ok(true)
     }
 
-    /// Guard-held launch admission mirroring `Store::admit_model_launch`.
-    /// Callers MUST keep `account` and `lane_guard` held across this commit AND
-    /// synchronous child process spawn.
+    #[cfg(test)]
     pub(crate) fn admit_answerloop_slot_launch(
         &mut self,
         admission: LaneAdmissionContext<'_>,
         binding: &OperationBinding,
         slot_id: i64,
         slot_deadline_at: i64,
+    ) -> Result<bool> {
+        self.admit_answerloop_slot_launch_before(
+            admission,
+            binding,
+            slot_id,
+            slot_deadline_at,
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        )
+    }
+
+    /// Guard-held launch admission mirroring `Store::admit_model_launch`.
+    /// Callers MUST keep `account` and `lane_guard` held across this commit AND
+    /// synchronous child process spawn.
+    pub(crate) fn admit_answerloop_slot_launch_before(
+        &mut self,
+        admission: LaneAdmissionContext<'_>,
+        binding: &OperationBinding,
+        slot_id: i64,
+        slot_deadline_at: i64,
+        observation_admit_before: std::time::Instant,
     ) -> Result<bool> {
         let LaneAdmissionContext {
             config,
@@ -1227,6 +1275,9 @@ impl Store {
             at,
         )?;
         Self::continuity_in(&tx, &self.binding, &self.writer_path, &self.database_file)?;
+        if std::time::Instant::now() >= observation_admit_before {
+            return Ok(false);
+        }
         tx.commit()?;
         Ok(true)
     }

@@ -141,9 +141,12 @@ pub(crate) struct HostedResponse {
     pub(crate) class_settlement: Option<Arc<crate::net::origins::ClassSettlement>>,
 }
 
+type HeaderIngest = Box<dyn FnOnce(&[RestrictionEvidence]) -> Result<()> + Send>;
+
 #[derive(Default)]
 struct HeaderRestrictionsInner {
     slot: Mutex<Vec<RestrictionEvidence>>,
+    ingest_on_receipt: Mutex<Option<HeaderIngest>>,
     #[cfg(test)]
     notify: tokio::sync::Notify,
     pending_fence: Mutex<Option<Arc<RetryAdmissionFence>>>,
@@ -160,13 +163,48 @@ impl HeaderRestrictionsSlot {
         Self::default()
     }
 
+    pub(crate) fn with_header_ingest(ingest: HeaderIngest) -> Self {
+        Self {
+            inner: Arc::new(HeaderRestrictionsInner {
+                ingest_on_receipt: Mutex::new(Some(ingest)),
+                ..Default::default()
+            }),
+        }
+    }
+
+    // No await between receipt and commit: aborting the body must not lose a floor.
+    pub(super) fn persist_header(&self) -> Result<()> {
+        let Some(ingest) = self
+            .inner
+            .ingest_on_receipt
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restriction ingester poisoned"))?
+            .take()
+        else {
+            return Ok(());
+        };
+        let evidence = self
+            .inner
+            .slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restriction evidence poisoned"))?;
+        if !evidence.is_empty() {
+            if let Err(error) = ingest(&evidence) {
+                self.poison_fence_on_ingest_failure();
+                return Err(error);
+            }
+            self.acknowledge_fence();
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_with_fence(
         &self,
         restrictions: Vec<RestrictionEvidence>,
         fence: &Arc<RetryAdmissionFence>,
-        malformed_retry_after: bool,
+        restriction_signal: bool,
     ) {
-        let should_fence = !restrictions.is_empty() || malformed_retry_after;
+        let should_fence = !restrictions.is_empty() || restriction_signal;
         if should_fence && let Ok(mut pending) = self.inner.pending_fence.lock() {
             if pending.is_none() {
                 fence.note_restriction_received();
@@ -236,14 +274,27 @@ pub(super) fn header_restrictions(
     header_delay: Option<u64>,
     observed_at: i64,
 ) -> Vec<RestrictionEvidence> {
-    if !context.authenticated {
-        return Vec::new();
-    }
     let mut evidence = Vec::new();
     if let Some(delay) = header_delay {
+        let scope = if context.authenticated {
+            RestrictionScope::AccountAuthenticated
+        } else if context.endpoint == Endpoint::ExplorerTx
+            && matches!(status, 429 | 503)
+            && let Some(id) = context
+                .resource
+                .as_deref()
+                .filter(|id| super::valid_txid(id))
+        {
+            RestrictionScope::Resource {
+                endpoint: Endpoint::ExplorerTx,
+                resource: id.to_owned(),
+            }
+        } else {
+            return evidence;
+        };
         evidence.push(RestrictionEvidence {
             context: context.clone(),
-            scope: RestrictionScope::AccountAuthenticated,
+            scope,
             basis: RestrictionBasis::ServerRetryAfter,
             observed_at,
             not_before: observed_at.saturating_add(i64::try_from(delay).unwrap_or(i64::MAX)),
@@ -251,7 +302,7 @@ pub(super) fn header_restrictions(
             policy: None,
             provenance: RestrictionProvenance::Request,
         });
-    } else if status == 429 {
+    } else if context.authenticated && status == 429 {
         evidence.push(RestrictionEvidence {
             context: context.clone(),
             scope: RestrictionScope::AccountAuthenticated,
@@ -442,10 +493,15 @@ impl HostedResponse {
     }
 
     pub(crate) fn restrictions(&self) -> Vec<RestrictionEvidence> {
-        if !self.context.authenticated {
-            return Vec::new();
-        }
         let server_minimum = self.server_retry_minimum();
+        if !self.context.authenticated {
+            return header_restrictions(
+                &self.context,
+                self.response.status,
+                server_minimum,
+                self.observed_at,
+            );
+        }
         let headerless_429 =
             self.response.status == 429 && self.header_retry_after_seconds.is_none();
         let mut evidence = Vec::new();

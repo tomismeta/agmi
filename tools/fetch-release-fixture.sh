@@ -7,7 +7,7 @@ usage() {
 Usage:
   tools/fetch-release-fixture.sh v0.3.2
   tools/fetch-release-fixture.sh v0.4.4
-  tools/fetch-release-fixture.sh v0.6.0
+  tools/fetch-release-fixture.sh v0.7.0
   tools/fetch-release-fixture.sh v0.5.1
   tools/fetch-release-fixture.sh v0.5.0
   tools/fetch-release-fixture.sh omp <version> <sha256>
@@ -140,33 +140,33 @@ case "$1" in
       printf 'AGMI_V050_BINARY=%s\nAGMI_V050_SHA256=%s\n' "$v050_bin" "$binary_sha" >> "$GITHUB_ENV"
     fi
     ;;
-  v0.6.0)
+  v0.7.0)
     (( $# == 1 )) || { usage; exit 2; }
     : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
-    v060_dir="$RUNNER_TEMP/agmi-v060"
-    rm -rf "$v060_dir"
-    mkdir -p "$v060_dir"
-    build_info="$v060_dir/BUILD-INFO.txt"
-    tarball="$v060_dir/agmi-v0.6.0.tar.gz"
-    binary_sha="d3fcc977a291c251e148010185cab9652c2f6800d981d4765aece988cd0ec873"
+    prior_dir="$RUNNER_TEMP/agmi-v070"
+    rm -rf "$prior_dir"
+    mkdir -p "$prior_dir"
+    build_info="$prior_dir/BUILD-INFO.txt"
+    tarball="$prior_dir/agmi-v0.7.0.tar.gz"
+    binary_sha="4089e26a8e20e4aa785b8ff591d390cf8eeb5b1c7ded432d87a96ad8d7479ce4"
     fetch_https \
-      "https://github.com/tomismeta/agmi/releases/download/v0.6.0/BUILD-INFO.txt" \
+      "https://github.com/tomismeta/agmi/releases/download/v0.7.0/BUILD-INFO.txt" \
       "$build_info"
-    verify_sha256 "42b26bacefb163a0f104cbb7250dfe4d63bc02a56b09c2efbb1d5627015d0a60" "$build_info"
-    grep -Fx "package_version=0.6.0" "$build_info"
-    grep -Fx "commit=5a9bf41a0fb05a0aa5916d9ad3d3d9868e09dec5" "$build_info"
+    verify_sha256 "50cd09dab25fd0c89a4623be5bd46803a6c70216e5093558b5b557822ce891ed" "$build_info"
+    grep -Fx "package_version=0.7.0" "$build_info"
+    grep -Fx "commit=d1c2ca8fc20e4c9d27b3b1e4426bcf479cdbaadc" "$build_info"
     grep -Fx "binary_sha256=$binary_sha" "$build_info"
     fetch_https \
-      "https://github.com/tomismeta/agmi/releases/download/v0.6.0/agmi-v0.6.0-x86_64-unknown-linux-musl.tar.gz" \
+      "https://github.com/tomismeta/agmi/releases/download/v0.7.0/agmi-v0.7.0-x86_64-unknown-linux-musl.tar.gz" \
       "$tarball"
-    verify_sha256 "c26630fa2abeb7e24162843559edf5c32c2237162d8d86da200d55432a9c51f3" "$tarball"
-    tar -xzf "$tarball" -C "$v060_dir"
-    v060_bin="$(find "$v060_dir" -type f -name agmi | head -n 1)"
-    test -n "$v060_bin" && test -f "$v060_bin" && test ! -L "$v060_bin"
-    verify_sha256 "$binary_sha" "$v060_bin"
-    chmod 0755 "$v060_bin"
+    verify_sha256 "289a63b0684fe613692706f60b677e3aba6bfc2163af3e79bdfb486bd228ee79" "$tarball"
+    tar -xzf "$tarball" -C "$prior_dir" agmi
+    prior_bin="$prior_dir/agmi"
+    test -f "$prior_bin" && test ! -L "$prior_bin"
+    verify_sha256 "$binary_sha" "$prior_bin"
+    chmod 0755 "$prior_bin"
     if [[ -n "${GITHUB_ENV:-}" ]]; then
-      printf 'AGMI_V060_BINARY=%s\nAGMI_V060_SHA256=%s\n' "$v060_bin" "$binary_sha" >> "$GITHUB_ENV"
+      printf 'AGMI_PRIOR_BIN=%s\nAGMI_PRIOR_SHA256=%s\n' "$prior_bin" "$binary_sha" >> "$GITHUB_ENV"
     fi
     ;;
   omp)

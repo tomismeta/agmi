@@ -76,9 +76,7 @@ fn empty(reason: &str) -> Value {
 }
 
 pub(super) fn unknown() -> Value {
-    json!({"identity":empty("evidence_unavailable"),
-        "lanes":{"answer":empty("evidence_unavailable"),"judge":empty("evidence_unavailable"),
-            "mine":empty("evidence_unavailable")},"resources":[],"resources_truncated":null})
+    evaluate(&Value::Null, 0, 0)
 }
 
 pub(super) fn background_bindings(status: &Value) -> std::collections::HashMap<(i64, i64), bool> {
@@ -134,10 +132,40 @@ pub(super) fn annotate_read_dependencies(reads: &mut Value, status: &Value) {
     }
 }
 
+// The endpoint is read on demand. Its availability expires like any other read,
+// but only the account-bound hosted outcome can establish credential validity.
+fn identity_observation(status: &Value, at: i64, stale: u64) -> Value {
+    let mut read = project(identity(status), at, stale);
+    let hosted = super::hosted_identity(status);
+    let checked = timestamp(hosted.evidence, "observed_at")
+        .filter(|&time| time <= at && hosted.status != "unobserved");
+    let validity = if let Some(rejection) = hosted.rejection {
+        rejection
+    } else if status["identity_matches_config"] == false {
+        "identity_mismatch"
+    } else if status["initialized"] == true
+        && status["identity_matches_config"] == true
+        && hosted.status == "verified"
+        && hosted.evidence["rejection"].is_null()
+        && !hosted.legacy_failure
+        && checked.is_some()
+        && checked == timestamp(hosted.evidence, "last_verified_at")
+    {
+        "verified"
+    } else {
+        "unknown"
+    };
+    read["read_availability"] = read["state"].clone();
+    read["credential_validity"] = json!(validity);
+    read["credential_check_policy"] = json!("on_demand");
+    read["credential_checked_at"] = json!(checked);
+    read["credential_age_seconds"] = json!(checked.map(|time| at.abs_diff(time)));
+    read
+}
+
 pub(super) fn evaluate(status: &Value, at: i64, stale: u64) -> Value {
-    let mut result = unknown();
-    result["resources_truncated"] = json!(status["reads_truncated"].as_bool());
-    result["identity"] = project(identity(status), at, stale);
+    let mut result = json!({"resources_truncated":status["reads_truncated"].as_bool()});
+    result["identity"] = identity_observation(status, at, stale);
     for lane in super::LANES {
         let local_stale = super::cycle_floor(status, lane).unwrap_or(0).max(stale);
         result["lanes"][lane] = project(discovery(status, lane), at, local_stale);

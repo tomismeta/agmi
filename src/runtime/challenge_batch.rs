@@ -189,7 +189,7 @@ impl HostAccess {
                 StagedChallengeKind::AnswerPending(key) => {
                     if !self
                         .ctx
-                        .can_fresh(lane, key.operation.operation_id, FreshTarget::Pending)
+                        .can_fresh(lane, key.operation_id(), FreshTarget::Pending)
                         || self.ctx.discovery_backed_off(lane)?
                     {
                         continue;
@@ -473,7 +473,7 @@ impl HostAccess {
                     StagedChallengeKind::AnswerPending(key) => {
                         self.ctx.consume_fresh(
                             LaneId::Answer,
-                            key.operation.operation_id,
+                            key.operation_id(),
                             FreshTarget::Pending,
                         );
                         self.lanes

@@ -341,7 +341,7 @@ impl Store {
         self.db.execute(
             "UPDATE read_state SET in_flight=0,finished_at=?4,
             status=CASE WHEN ?7 THEN status ELSE ?5 END,
-            failure_category=CASE WHEN ?6 IS NOT NULL THEN ?6 WHEN failures>0 THEN failure_category ELSE NULL END,
+            failure_category=CASE WHEN ?7 OR (?5 IS NULL AND ?6 IS NULL) THEN failure_category ELSE ?6 END,
             last_http_success_at=CASE WHEN NOT ?7 AND ?8 AND ?5>=200 AND ?5<300 THEN ?4 ELSE last_http_success_at END
             WHERE owner=?1 AND purpose=?2 AND resource=?3 AND retired=0",
             params![
@@ -662,6 +662,40 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    // A transport task cannot borrow the controller's connection. Lazily open the
+    // same journal only on a public minimum, carrying all original continuity guards.
+    pub(crate) fn public_header_ingest(
+        &self,
+    ) -> impl FnOnce(&[RestrictionEvidence]) -> Result<()> + Send + 'static + use<> {
+        let binding = self.binding.clone();
+        let writer_path = self.writer_path.clone();
+        let database_file = self.database_file.clone();
+        move |evidence| {
+            let (path, expected) = database_file.as_ref().context("journal path missing")?;
+            lane_control::check_file_identity(path, expected)?;
+            let db = {
+                let _opening = DATABASE_OPEN
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("database opening lock poisoned"))?;
+                Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?
+            };
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
+            db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+            Self {
+                db,
+                binding,
+                writer_path,
+                database_file,
+            }
+            .ingest_restrictions(evidence)
+        }
     }
 
     pub(crate) fn ingest_restrictions(&self, evidence: &[RestrictionEvidence]) -> Result<()> {

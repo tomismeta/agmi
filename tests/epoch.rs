@@ -370,7 +370,7 @@ fn epoch_view_projects_reused_answerloop_lineage_headroom_timings_and_quality_te
             rubric_digest,run_deadline_at,status,incumbent_slot_id,winner_slot_id,stop_reason,
             created_at,updated_at
          ) VALUES (100,'db','210:fp',210,'rev',?1,'pd','rd',1100,'completed_winner',NULL,NULL,'plan_completed',1000,1010)",
-        [json!({"max_calls_per_run": 3, "pitch_count": 1, "max_sharpen_rounds": 1}).to_string()],
+        [json!({"max_calls_per_run": 5, "pitch_count": 1, "max_sharpen_rounds": 2}).to_string()],
     )
     .unwrap();
     db.execute(
@@ -380,7 +380,9 @@ fn epoch_view_projects_reused_answerloop_lineage_headroom_timings_and_quality_te
          ) VALUES
             (1,100,0,'pitch',0,'{}','inv-1',1001,1005,'completed','captured','candidate_valid','captured',1001,1005),
             (2,100,1,'sharpen',1,'{}','inv-2',1005,1008,'completed','invalid','candidate_invalid','answer_too_short',1005,1008),
-            (3,100,2,'select',1,'{}','inv-3',1008,1010,'completed','captured','keep_incumbent','incumbent_kept_tie',1008,1010)",
+            (3,100,2,'select',1,'{}','inv-3',1008,1009,'completed','captured','keep_incumbent','incumbent_kept_tie',1008,1009),
+            (4,100,3,'sharpen',2,'{}','inv-4',1009,1009,'completed','captured','candidate_valid','captured',1009,1009),
+            (5,100,4,'select',2,'{}','inv-5',1009,1010,'unknown','unknown','no_decision','artifact_json_invalid',1009,1010)",
         [],
     )
     .unwrap();
@@ -425,6 +427,21 @@ fn epoch_view_projects_reused_answerloop_lineage_headroom_timings_and_quality_te
         report["summary"]["quality_telemetry"]["invalid_slot_count"],
         1
     );
+    assert_eq!(
+        report["summary"]["quality_telemetry"]["unknown_artifact_count"],
+        1
+    );
+    assert_eq!(
+        orig["answerloop"]["slots"][4]["reason_code"],
+        "artifact_json_invalid"
+    );
+    assert!(orig["answerloop"]["validation_rejections"]["artifact_json_invalid"].is_null());
+    assert!(
+        orig["answerloop"]["observability"]["highlights"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unknown_artifact"))
+    );
 
     let human = std::process::Command::new(env!("CARGO_BIN_EXE_agmi"))
         .arg("--config")
@@ -439,7 +456,9 @@ fn epoch_view_projects_reused_answerloop_lineage_headroom_timings_and_quality_te
             && text.contains("retry_of=#100")
             && text.contains("linked retries: #101 (confirmed, reused)")
             && text.contains("loop headroom at finish=+1m 30s")
-            && text.contains("Quality telemetry (local): ties=1, invalid_slots=1"),
+            && text.contains("Quality telemetry (local): ties=1, invalid_slots=1")
+            && text.contains("unknown_artifacts=1")
+            && text.contains("artifact_json_invalid"),
         "{text}"
     );
 }

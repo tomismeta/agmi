@@ -189,17 +189,6 @@ pub(crate) struct LaneAdmissionContext<'a> {
     pub(crate) stamp: &'a AdmissionStampSnapshot,
 }
 
-pub(crate) struct HistoricalUnboundCheck<'a> {
-    pub(crate) config: Option<&'a Config>,
-    pub(crate) kind: &'a str,
-    pub(crate) work_key: &'a str,
-    pub(crate) op_epoch: Option<u64>,
-    pub(crate) op_updated_at: i64,
-    pub(crate) latest_observed_epoch: Option<u64>,
-    pub(crate) judge_assessment: &'a Value,
-    pub(crate) at: i64,
-}
-
 pub(crate) fn now() -> i64 {
     crate::fs_util::now_unix_seconds()
 }
@@ -1540,43 +1529,6 @@ impl Store {
         let _ = self.db.busy_timeout(timeout);
     }
 
-    pub(crate) fn is_historical_unbound_unknown_op(
-        &self,
-        check: HistoricalUnboundCheck<'_>,
-    ) -> Result<bool> {
-        self.is_historical_unbound_unknown_with_batch(check, None)
-    }
-
-    pub(super) fn is_historical_unbound_unknown_with_batch(
-        &self,
-        check: HistoricalUnboundCheck<'_>,
-        answer_batch: Option<&std::collections::HashMap<u64, bool>>,
-    ) -> Result<bool> {
-        if !is_strictly_historical_unbound_unknown(
-            check.kind,
-            check.work_key,
-            check.op_epoch,
-            check.op_updated_at,
-            check.latest_observed_epoch,
-            check.judge_assessment,
-            check.at,
-        ) {
-            return Ok(false);
-        }
-        if check.kind != "answer" {
-            return Ok(true);
-        }
-        let (Some(policy), Some(op_ep)) = (check.config, check.op_epoch) else {
-            return Ok(false);
-        };
-        if let Some(batch) = answer_batch
-            && let Some(&blocked) = batch.get(&op_ep)
-        {
-            return Ok(blocked);
-        }
-        Ok(Self::answer_retry_permanent_policy_blocker(&self.db, policy, op_ep, None)?.is_some())
-    }
-
     pub(crate) fn latest_observed_epoch_in(db: &Connection) -> Result<Option<u64>> {
         let max_epoch: Option<i64> = db
             .query_row("SELECT MAX(epoch) FROM lane_observations", [], |row| {
@@ -1718,32 +1670,35 @@ impl Store {
             let check_at = now();
             let strict_epoch = sql_strict_solver_epoch_expr("o.request");
             let mut stmt = self.db.prepare(&format!(
-                "SELECT o.id, o.kind, o.work_key, {strict_epoch}, o.updated_at
+                "SELECT o.kind, o.work_key, {strict_epoch}, o.updated_at
                  FROM operations o
                  WHERE o.state='unknown' AND o.job_id IS NULL AND o.txid IS NULL"
             ))?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<u64>>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })?;
-            for row in rows {
-                let (_op_id, kind, work_key, op_epoch, updated_at) = row?;
-                if !self.is_historical_unbound_unknown_op(HistoricalUnboundCheck {
-                    config: effective_config.as_ref(),
-                    kind: &kind,
-                    work_key: &work_key,
-                    op_epoch,
-                    op_updated_at: updated_at,
-                    latest_observed_epoch: latest_epoch,
-                    judge_assessment: &judge_assessment,
-                    at: check_at,
-                })? {
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let kind = row.get_ref(0)?.as_str()?;
+                let epoch = row.get(2)?;
+                // Historical presentation or acknowledgment alone cannot release routing.
+                if !is_strictly_historical_unbound_unknown(
+                    kind,
+                    row.get_ref(1)?.as_str()?,
+                    epoch,
+                    row.get(3)?,
+                    latest_epoch,
+                    &judge_assessment,
+                    check_at,
+                ) {
                     return Ok(true);
+                }
+                if kind == "answer" {
+                    let (Some(policy), Some(epoch)) = (effective_config.as_ref(), epoch) else {
+                        return Ok(true);
+                    };
+                    if Self::answer_retry_permanent_policy_blocker(&self.db, policy, epoch, None)?
+                        .is_none()
+                    {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -2952,150 +2907,6 @@ impl Store {
         Ok(None)
     }
 
-    pub(super) fn answer_retry_permanent_policy_blocked_batch(
-        db: &Connection,
-        config: &Config,
-        epochs: &[u64],
-        has_ev: bool,
-        has_links: bool,
-    ) -> Result<std::collections::HashMap<u64, bool>> {
-        let mut blocked = std::collections::HashMap::new();
-        if epochs.is_empty() {
-            return Ok(blocked);
-        }
-        let mut unique: Vec<u64> = epochs.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        if config.participation(LaneId::Answer).mode == ParticipationMode::Strict
-            || !config
-                .capabilities
-                .answer
-                .participation
-                .retry_uncertain_answers
-            || config.mode(LaneId::Answer) != Mode::Active
-        {
-            for ep in unique {
-                blocked.insert(ep, true);
-            }
-            return Ok(blocked);
-        }
-        let max_attempts = config
-            .capabilities
-            .answer
-            .participation
-            .max_answer_attempts_per_epoch;
-        let prefixes_json =
-            serde_json::to_string(&unique.iter().map(u64::to_string).collect::<Vec<_>>())?;
-        let sql = if has_ev {
-            "SELECT j.value,
-                    COALESCE(MAX(CASE WHEN o.state IN ('queued','unknown') AND o.job_id IS NOT NULL AND o.txid IS NULL
-                        AND e.policy IS NOT NULL AND json_valid(e.policy)
-                        AND json_extract(CASE WHEN json_valid(e.policy) THEN e.policy ELSE '{}' END,'$.bound_job_expiry_conflict_revision')=o.binding_revision
-                        THEN 1 ELSE 0 END), 0),
-                    COUNT(CASE WHEN o.id IS NOT NULL AND (e.dispatch_sequence IS NOT NULL OR o.job_id IS NOT NULL
-                        OR o.state IN ('dispatching','queued','unknown','included_pending','confirmed','final','refused'))
-                        THEN 1 END),
-                    COALESCE(MAX(CASE WHEN o.id IS NOT NULL AND (e.dispatch_sequence IS NOT NULL OR o.job_id IS NOT NULL
-                        OR o.state IN ('dispatching','queued','unknown','included_pending','confirmed','final','refused'))
-                        AND (o.txid IS NOT NULL OR o.state IN ('included_pending','confirmed','final'))
-                        THEN 1 ELSE 0 END), 0),
-                    MAX(CASE WHEN o.state IN ('queued','unknown') AND o.txid IS NULL AND o.payload IS NOT NULL
-                        THEN o.id END)
-             FROM json_each(?1) j
-             LEFT JOIN operations o ON o.kind='answer' AND o.work_key>=(j.value || ':') AND o.work_key<(j.value || ';')
-             LEFT JOIN operation_evidence e ON e.operation_id=o.id
-             GROUP BY j.value"
-        } else {
-            "SELECT j.value,
-                    0,
-                    COUNT(CASE WHEN o.id IS NOT NULL AND (o.job_id IS NOT NULL
-                        OR o.state IN ('dispatching','queued','unknown','included_pending','confirmed','final','refused'))
-                        THEN 1 END),
-                    COALESCE(MAX(CASE WHEN o.id IS NOT NULL AND (o.job_id IS NOT NULL
-                        OR o.state IN ('dispatching','queued','unknown','included_pending','confirmed','final','refused'))
-                        AND (o.txid IS NOT NULL OR o.state IN ('included_pending','confirmed','final'))
-                        THEN 1 ELSE 0 END), 0),
-                    MAX(CASE WHEN o.state IN ('queued','unknown') AND o.txid IS NULL AND o.payload IS NOT NULL
-                        THEN o.id END)
-             FROM json_each(?1) j
-             LEFT JOIN operations o ON o.kind='answer' AND o.work_key>=(j.value || ':') AND o.work_key<(j.value || ';')
-             GROUP BY j.value"
-        };
-        let mut uncertain_by_id: std::collections::HashMap<i64, Vec<u64>> =
-            std::collections::HashMap::new();
-        {
-            let mut stmt = db.prepare(sql)?;
-            let mut rows = stmt.query([&prefixes_json])?;
-            while let Some(r) = rows.next()? {
-                let ep: u64 = r.get_ref(0)?.as_str()?.parse()?;
-                let conflict: bool = r.get(1)?;
-                let attempts: u32 = r.get(2)?;
-                let accepted: bool = r.get(3)?;
-                let latest_uncertain: Option<i64> = r.get(4)?;
-                let is_blocked = conflict || accepted || attempts >= max_attempts;
-                blocked.insert(ep, is_blocked);
-                if !is_blocked && let Some(op_id) = latest_uncertain {
-                    uncertain_by_id.entry(op_id).or_default().push(ep);
-                }
-            }
-        }
-        if has_links && !uncertain_by_id.is_empty() {
-            let mut ids: Vec<i64> = uncertain_by_id.keys().copied().collect();
-            ids.sort_unstable();
-            let ids_json = serde_json::to_string(&ids)?;
-            let mut stmt = db.prepare(
-                "WITH RECURSIVE chain(start_id, id, depth, path, cycle, missing_parent) AS (
-                    SELECT CAST(j.value AS INTEGER), CAST(j.value AS INTEGER), 0,
-                           ',' || CAST(j.value AS TEXT) || ',',
-                           0,
-                           CASE WHEN EXISTS(SELECT 1 FROM operations WHERE id=CAST(j.value AS INTEGER)) THEN 0 ELSE 1 END
-                    FROM json_each(?1) j
-                    UNION ALL
-                    SELECT
-                        c.start_id,
-                        l.retry_of,
-                        c.depth + 1,
-                        c.path || CAST(l.retry_of AS TEXT) || ',',
-                        CASE WHEN instr(c.path, ',' || CAST(l.retry_of AS TEXT) || ',') > 0 THEN 1 ELSE 0 END,
-                        CASE WHEN EXISTS(SELECT 1 FROM operations WHERE id=l.retry_of) THEN 0 ELSE 1 END
-                    FROM chain c
-                    JOIN operation_links l ON l.operation_id = c.id AND l.payload_reused = 1
-                    WHERE c.depth < 64 AND c.cycle = 0 AND c.missing_parent = 0
-                 ),
-                 ranked AS (
-                    SELECT
-                        start_id,
-                        depth,
-                        cycle,
-                        missing_parent,
-                        EXISTS(SELECT 1 FROM operation_links WHERE operation_id=chain.id AND payload_reused=1) AS has_parent,
-                        MAX(depth) OVER (PARTITION BY start_id) AS max_depth
-                    FROM chain
-                 )
-                 SELECT start_id, depth, cycle, missing_parent, has_parent
-                 FROM ranked
-                 WHERE depth = max_depth",
-            )?;
-            let mut rows = stmt.query([&ids_json])?;
-            while let Some(r) = rows.next()? {
-                let start_id: i64 = r.get(0)?;
-                let depth: u8 = r.get(1)?;
-                let cycle: bool = r.get(2)?;
-                let missing_parent: bool = r.get(3)?;
-                let has_parent: bool = r.get(4)?;
-                let complete = !cycle && !missing_parent && !has_parent;
-                if crate::decision::reconciliation::child_depth(depth, complete, cycle).is_none()
-                    && let Some(eps) = uncertain_by_id.get(&start_id)
-                {
-                    for &ep in eps {
-                        blocked.insert(ep, true);
-                    }
-                }
-            }
-        }
-        Ok(blocked)
-    }
-
     pub(crate) fn answer_retry_allowed_at(
         &self,
         config: &Config,
@@ -3742,7 +3553,7 @@ impl Store {
             policy["origin_delivery_windows"] = serde_json::to_value(windows)?;
         }
         if let Some(activity) = request_activity {
-            policy["request_activity"] = serde_json::to_value(activity)?;
+            activity.write_policy(policy.as_object_mut().context("invalid runtime policy")?)?;
         }
         if let Some(schedule) = read_schedule.filter(|s| s.validate()) {
             policy["read_schedule"] = serde_json::to_value(schedule)?;
@@ -3821,7 +3632,7 @@ impl Store {
                 );
             }
             if let Some(activity) = request_activity {
-                obj.insert("request_activity".into(), serde_json::to_value(activity)?);
+                activity.write_policy(obj)?;
             }
             if let Some(schedule_opt) = read_schedule {
                 match schedule_opt.filter(|s| s.validate()) {

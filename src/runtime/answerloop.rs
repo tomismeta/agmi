@@ -4,6 +4,7 @@ use crate::answerloop::{
     Stage, StopReason, derive_incumbent, next_directive,
 };
 use crate::config::EffectiveAnswerLoop;
+use crate::runtime::answer::{LoopInput, PendingTarget, challenge_matches};
 use crate::solver::contract::*;
 use crate::solver::{
     InferenceStart, PendingLaunch, PreflightCompletion, PreflightStart, ReceivedInference,
@@ -334,7 +335,7 @@ impl AnswerLoopSlot {
             slot: None,
         });
         // Immediately kick off Slot 0 preflight in the same turn.
-        self.advance(host)?;
+        self.advance(host, LoopInput::Cached(challenge, observation))?;
         Ok(true)
     }
 
@@ -348,15 +349,12 @@ impl AnswerLoopSlot {
         if challenge.epoch < run.request.epoch {
             return Ok(());
         }
-        let superseded = challenge.epoch > run.request.epoch
-            || challenge.answered
-            || !crate::runtime::answer::challenge_matches(
-                challenge,
-                &run.request,
-                Some(&run.challenge_fingerprint),
-                true,
-            );
-        if !superseded {
+        if challenge_matches(
+            challenge,
+            &run.request,
+            Some(&run.challenge_fingerprint),
+            true,
+        ) {
             return Ok(());
         }
         run.challenge_superseded = true;
@@ -488,7 +486,7 @@ impl AnswerLoopSlot {
         Ok(())
     }
 
-    fn advance(&mut self, host: &mut HostContext) -> Result<()> {
+    fn advance(&mut self, host: &mut HostContext, input: LoopInput<'_>) -> Result<()> {
         // Bound synchronous transitions per tick (e.g. immediate prelaunch failure ->
         // CommitWinner or CloseNoWinner) so we resolve cleanly without spinning.
         for _ in 0..8 {
@@ -574,6 +572,7 @@ impl AnswerLoopSlot {
                 LoopDirective::RunPitch { slot_index, .. } => {
                     let started_async = self.start_slot(
                         host,
+                        input,
                         SlotPlan {
                             slot_index,
                             stage: Stage::Pitch,
@@ -596,6 +595,7 @@ impl AnswerLoopSlot {
                 } => {
                     let started_async = self.start_slot(
                         host,
+                        input,
                         SlotPlan {
                             slot_index,
                             stage: Stage::Sharpen,
@@ -625,6 +625,7 @@ impl AnswerLoopSlot {
                         );
                     let started_async = self.start_slot(
                         host,
+                        input,
                         SlotPlan {
                             slot_index,
                             stage: Stage::Select,
@@ -855,10 +856,49 @@ impl AnswerLoopSlot {
         Ok(())
     }
 
+    // Gate only new spend. An in-flight response may contradict the cache; an expired
+    // observation needs a paced pending-work read, not a new read for every slot.
+    fn spend_observation<'a>(
+        host: &mut HostContext,
+        run: &ActiveRun,
+        input: LoopInput<'a>,
+    ) -> Result<Option<&'a Observation>> {
+        let kind = LaneId::Answer;
+        match input {
+            LoopInput::Reading => return Ok(None),
+            LoopInput::Cached(challenge, observation)
+                if challenge_matches(
+                    challenge,
+                    &run.request,
+                    Some(&run.challenge_fingerprint),
+                    true,
+                ) && host.scoped_observation_current(kind, observation)? =>
+            {
+                return Ok(Some(observation));
+            }
+            _ => {}
+        }
+        if !host.has_staged_challenge(kind)
+            && host.can_fresh(kind, run.op.id, FreshTarget::Pending)
+            && !host.discovery_backed_off(kind)?
+        {
+            host.stage_challenge(
+                kind,
+                StagedChallengeKind::AnswerPending(PendingTarget::Loop(run.op.id)),
+            );
+        }
+        Ok(None)
+    }
+
     /// Reserve a slot and launch preflight. Returns `Ok(true)` if an async handle
     /// was started (or we should stop advancing this tick), `Ok(false)` if preflight
     /// finished synchronously and was immediately recorded so the caller can re-evaluate.
-    fn start_slot(&mut self, host: &mut HostContext, plan: SlotPlan) -> Result<bool> {
+    fn start_slot(
+        &mut self,
+        host: &mut HostContext,
+        input: LoopInput<'_>,
+        plan: SlotPlan,
+    ) -> Result<bool> {
         let kind = LaneId::Answer;
         // Defense in depth: under `--once`, enforce the one-call lane allowance and
         // never launch multi-call AnswerLoop slots.
@@ -898,6 +938,9 @@ impl AnswerLoopSlot {
         if Self::pending_expired(run) {
             return Ok(false);
         }
+        let Some(observation) = Self::spend_observation(host, run, input)? else {
+            return Ok(true);
+        };
         let prepared = Self::build_slot_request(host, run, &plan).and_then(|(req, model_cfg)| {
             let selection = ModelSelection::new(model_cfg)?;
             let requested_route_json = serde_json::to_string(&selection)?;
@@ -914,13 +957,15 @@ impl AnswerLoopSlot {
             }
         };
         let invocation_id = new_invocation_id()?;
-        let stamp = host.admission_stamp(kind)?;
-        let Some(slot_id) = host.store.reserve_answerloop_slot(
-            &host.config,
-            &account,
-            &lane,
-            &stamp,
+        let Some(slot_id) = host.store.reserve_answerloop_slot_before(
+            LaneAdmissionContext {
+                config: &host.config,
+                account: &account,
+                lane_guard: &lane,
+                stamp: &observation.stamp,
+            },
             &run.binding,
+            observation.admit_before,
             AnswerLoopSlotReservation {
                 slot_index: plan.slot_index,
                 stage: plan.stage,
@@ -1143,7 +1188,7 @@ impl AnswerLoopSlot {
         }
     }
 
-    fn launch_pending(&mut self, host: &mut HostContext) -> Result<()> {
+    fn launch_pending(&mut self, host: &mut HostContext, input: LoopInput<'_>) -> Result<()> {
         let Some(run) = self.run.as_ref() else {
             return Ok(());
         };
@@ -1196,7 +1241,6 @@ impl AnswerLoopSlot {
             host.start_identity(kind)?;
             return Ok(());
         }
-        let stamp = host.admission_stamp(kind)?;
         let slot = run.slot.as_ref().expect("pending loop slot");
         let pending = slot.pending.as_ref().expect("pending loop launch");
         if !pending.session_healthy() {
@@ -1219,16 +1263,20 @@ impl AnswerLoopSlot {
                 false,
             );
         };
-        if !host.store.admit_answerloop_slot_launch(
+        let Some(observation) = Self::spend_observation(host, run, input)? else {
+            return Ok(());
+        };
+        if !host.store.admit_answerloop_slot_launch_before(
             LaneAdmissionContext {
                 config: &host.config,
                 account: &account,
                 lane_guard: &lane,
-                stamp: &stamp,
+                stamp: &observation.stamp,
             },
             &run.binding,
             slot.slot_id,
             deadline.unix_seconds,
+            observation.admit_before,
         )? {
             if Self::pending_expired(run) {
                 drop(lane);
@@ -1242,13 +1290,14 @@ impl AnswerLoopSlot {
             }
             return Ok(());
         }
-        self.start_admitted(host, deadline, account, lane)
+        self.start_admitted(host, deadline, observation.admit_before, account, lane)
     }
 
     fn start_admitted(
         &mut self,
         host: &mut HostContext,
         deadline: crate::solver::ExecutionDeadline,
+        admit_before: Instant,
         account: AccountAdmissionGuard,
         lane: crate::store::LaneAdmissionGuard,
     ) -> Result<()> {
@@ -1275,7 +1324,7 @@ impl AnswerLoopSlot {
             .pending
             .take()
             .expect("pending loop launch")
-            .start_with_launch_deadline(deadline);
+            .start_with_launch_deadline_before(deadline, admit_before);
         match started {
             InferenceStart::Started(flight) => {
                 slot.inference_spawned_at = Some(flight.inference_spawned_at());
@@ -1826,15 +1875,17 @@ impl HostContext {
     pub(in crate::runtime) fn advance_answerloop(
         &mut self,
         slot: &mut AnswerLoopSlot,
+        input: LoopInput<'_>,
     ) -> Result<()> {
-        slot.advance(self)
+        slot.advance(self, input)
     }
 
     pub(in crate::runtime) fn launch_answerloop(
         &mut self,
         slot: &mut AnswerLoopSlot,
+        input: LoopInput<'_>,
     ) -> Result<()> {
-        slot.launch_pending(self)
+        slot.launch_pending(self, input)
     }
 
     pub(in crate::runtime) fn observe_answerloop_challenge(

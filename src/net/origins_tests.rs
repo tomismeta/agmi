@@ -257,7 +257,7 @@ fn router_stickiness_single_flight_probe_drop_guard_and_reconfigure() {
         true,
     )
     .unwrap();
-    let router = OriginRouter::new(plan.clone(), Arc::clone(&fence));
+    let router = Arc::new(OriginRouter::new(plan.clone(), Arc::clone(&fence)));
     let t0 = Instant::now();
 
     let mut a1 = router.begin_at(t0, true);
@@ -296,6 +296,28 @@ fn router_stickiness_single_flight_probe_drop_guard_and_reconfigure() {
     assert_eq!(concurrent.take_next_origin(), Some(1));
 
     drop(probe);
+    let mut probe = router.begin_at(t_exp, true);
+    assert!(probe.is_primary_probe());
+    assert_eq!(probe.take_next_origin(), Some(0));
+    let pending = Arc::new(ClassSettlement::new(
+        Arc::clone(&router),
+        probe,
+        None,
+        0,
+        25,
+        None,
+        None,
+    ));
+    let sibling = Arc::clone(&pending);
+    drop(pending);
+    assert!(!router.begin_at(t_exp, true).is_primary_probe());
+    drop(sibling);
+    assert_eq!(router.delivery_snapshot().preferred_index, 1);
+    let windows = router.delivery_windows_snapshot();
+    assert_eq!(
+        windows.window_15m.origins[0].failures_by_reason["unusable_http"],
+        1
+    );
     let mut probe2 = router.begin_at(t_exp, true);
     assert!(probe2.is_primary_probe());
     assert_eq!(probe2.take_next_origin(), Some(0));
@@ -369,10 +391,21 @@ fn router_reconfigure_revokes_authority_and_invalidates_stale_ttl_updates() {
         true,
     )
     .unwrap();
-    let router = OriginRouter::new(plan_300, Arc::clone(&fence));
+    let router = Arc::new(OriginRouter::new(plan_300, Arc::clone(&fence)));
     let t0 = Instant::now();
 
     let mut inflight_old = router.begin_at(t0, true);
+    assert_eq!(inflight_old.take_next_origin(), Some(0));
+    assert_eq!(inflight_old.take_next_origin(), Some(1));
+    let pending = ClassSettlement::new(
+        Arc::clone(&router),
+        inflight_old,
+        None,
+        1,
+        20,
+        Some(OriginFailure::Connect),
+        None,
+    );
     let plan_10 = OriginPlan::validated(
         url("https://minepoa.com"),
         vec![url("https://minepoa.org")],
@@ -384,14 +417,8 @@ fn router_reconfigure_revokes_authority_and_invalidates_stale_ttl_updates() {
     )
     .unwrap();
     let reloaded = router.reconfigure(plan_10, false);
-    router.record_success_at(
-        t0,
-        2000,
-        &mut inflight_old,
-        1,
-        true,
-        Some(OriginFailure::Connect),
-    );
+    pending.mark_valid();
+    assert!(!reloaded.delivery_windows_snapshot().has_activity());
     assert_eq!(reloaded.delivery_snapshot().preferred_index, 0);
     assert_eq!(reloaded.delivery_snapshot().preference_until, None);
 
@@ -1111,7 +1138,7 @@ fn wave3_single_origin_breaker_and_structured_503_isolation() {
         let (_plan, mut bl) = lease.into_parts();
         bl.as_mut().unwrap().mark_sent();
         let cs = router.settle_breaker_transport(
-            bl.as_mut(),
+            bl,
             0,
             crate::decision::circuit_breaker::ObservationKind::Structured503,
             false,
@@ -1138,7 +1165,7 @@ fn wave3_single_origin_breaker_and_structured_503_isolation() {
         let (_plan, mut bl) = lease.into_parts();
         bl.as_mut().unwrap().mark_sent();
         let _ = router.settle_breaker_transport(
-            bl.as_mut(),
+            bl,
             0,
             crate::decision::circuit_breaker::ObservationKind::TransportOutage,
             false,
@@ -1176,13 +1203,13 @@ fn wave3_isolated_failover_preserved_vs_correlated_aggregate_open() {
     assert_eq!(ap1.take_next_origin(), Some(1));
     let cs1 = router
         .settle_breaker_transport(
-            bl1.as_mut(),
+            bl1,
             1,
             crate::decision::circuit_breaker::ObservationKind::Http2xxUnresolved,
             false,
         )
         .expect("2xx returns class settlement");
-    cs1.mark_valid();
+    cs1.settle_class_valid();
     let pv1 = router.pressure_view(1_700_000_000, 0, &crate::protocol::ACTIVITY_CLASS_NAMES);
     assert!(
         !pv1.aggregate_open,
@@ -1193,7 +1220,7 @@ fn wave3_isolated_failover_preserved_vs_correlated_aggregate_open() {
     let (_ap2, mut bl2) = lease2.into_parts();
     bl2.as_mut().unwrap().mark_sent();
     let _ = router.settle_breaker_transport(
-        bl2.as_mut(),
+        bl2,
         1,
         crate::decision::circuit_breaker::ObservationKind::TransportOutage,
         false,
@@ -1236,7 +1263,7 @@ fn wave3_poisoned_router_mutex_fails_open_for_breaker_gating() {
 fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
     let fence = Arc::new(RetryAdmissionFence::new());
     let plan = OriginPlan::primary_only(url("https://primary.example"));
-    let router = OriginRouter::new(plan, Arc::clone(&fence));
+    let router = Arc::new(OriginRouter::new(plan, Arc::clone(&fence)));
     let t0 = Instant::now();
 
     for _ in 0..2 {
@@ -1244,7 +1271,7 @@ fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
         let (_ap, mut bl) = lease.into_parts();
         bl.as_mut().unwrap().mark_sent();
         let _ = router.settle_breaker_transport(
-            bl.as_mut(),
+            bl,
             0,
             crate::decision::circuit_breaker::ObservationKind::Structured503,
             false,
@@ -1256,20 +1283,27 @@ fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
     let lease = router
         .reserve_read_lease_at(t_probe, 1)
         .expect("class probe");
-    let (_ap, mut bl) = lease.into_parts();
+    let (mut ap, mut bl) = lease.into_parts();
+    assert_eq!(ap.take_next_origin(), Some(0));
     bl.as_mut().unwrap().mark_sent();
     let cs = router
         .settle_breaker_transport(
-            bl.as_mut(),
+            bl,
             0,
             crate::decision::circuit_breaker::ObservationKind::Http2xxUnresolved,
             false,
         )
-        .expect("2xx returns ClassSettlement");
+        .expect("2xx retains the class lease");
+    let cs = ClassSettlement::new(Arc::clone(&router), ap, Some(cs), 0, 80, None, None);
 
     assert!(router.reserve_read_lease_at(t_probe, 1).is_none());
 
     drop(cs);
+    let windows = router.delivery_windows_snapshot();
+    assert_eq!(
+        windows.window_1h.origins[0].failures_by_reason["unusable_http"],
+        1
+    );
     let t_dropped = Instant::now();
     assert!(
         router
@@ -1277,12 +1311,20 @@ fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
             .is_none(),
         "unvalidated 2xx drop must re-arm Open for 15s, not close class"
     );
-    assert!(
-        router
-            .reserve_read_lease_at(t_dropped + Duration::from_secs(16), 1)
-            .is_some(),
-        "re-armed class probe must become eligible again after 15s without wedging HalfOpen"
-    );
+    let retry = router
+        .reserve_read_lease_at(t_dropped + Duration::from_secs(16), 1)
+        .expect("re-armed class probe must become eligible again after 15s");
+    let (mut ap, mut bl) = retry.into_parts();
+    assert_eq!(ap.take_next_origin(), Some(0));
+    bl.as_mut().unwrap().mark_sent();
+    let class = router.settle_breaker_transport(bl, 0, ObservationKind::Http2xxUnresolved, false);
+    let accepted = ClassSettlement::new(Arc::clone(&router), ap, class, 0, 10, None, None);
+    accepted.mark_valid();
+    drop(accepted);
+    assert!(router.reserve_read_lease(1).is_some());
+    let windows = router.delivery_windows_snapshot();
+    assert_eq!(windows.window_1h.origins[0].requests, 2);
+    assert_eq!(windows.window_1h.origins[0].successes, 1);
 }
 
 #[test]
@@ -1308,7 +1350,7 @@ fn r1_04_isolated_open_primary_gets_recovery_probe_while_fallback_healthy() {
         bl.as_mut().unwrap().mark_sent();
         router.record_breaker_intermediate_outage(bl.as_mut().unwrap(), 0);
         let _ = router.settle_breaker_transport(
-            bl.as_mut(),
+            bl,
             1,
             crate::decision::circuit_breaker::ObservationKind::Http2xxValid,
             false,
@@ -1339,7 +1381,7 @@ fn r1_04_isolated_open_primary_gets_recovery_probe_while_fallback_healthy() {
     let (mut ap, mut bl) = probe_lease.into_parts();
     bl.as_mut().unwrap().mark_sent();
     let _ = router.settle_breaker_transport(
-        bl.as_mut(),
+        bl,
         0,
         crate::decision::circuit_breaker::ObservationKind::Http2xxValid,
         false,
@@ -1363,7 +1405,7 @@ fn r1_10_unsent_halfopen_probe_release_preserves_pressure_generation() {
         let (_ap, mut bl) = lease.into_parts();
         bl.as_mut().unwrap().mark_sent();
         let _ = router.settle_breaker_transport(
-            bl.as_mut(),
+            bl,
             0,
             crate::decision::circuit_breaker::ObservationKind::Structured503,
             false,

@@ -1463,7 +1463,6 @@ impl Store {
 
     fn collect_historical_ack_candidates(
         &self,
-        config: &Config,
         lane: Option<LaneId>,
         older_than_seconds: Option<u64>,
         at: i64,
@@ -1471,7 +1470,7 @@ impl Store {
     ) -> Result<(Vec<AckCandidate>, Option<usize>, bool)> {
         let latest_epoch = Self::latest_observed_epoch_in(&self.db)?;
         let judge_assessment = self.judge_assessment_snapshot()?;
-        let effective_config = self.applied_policy_config(config)?;
+        let history = projection::UnboundHistory::new(latest_epoch, &judge_assessment, at);
         let (policy_col, ev_join) = if self.has_table("operation_evidence")? {
             (
                 "e.policy",
@@ -1495,8 +1494,6 @@ impl Store {
         let mut selected = Vec::new();
         let mut total_matching = 0usize;
         let mut truncated = false;
-        let mut answer_epoch_ineligible: std::collections::HashMap<u64, bool> =
-            std::collections::HashMap::new();
         let mut rows = stmt.query(params![lane.map(|l| l.as_str())])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
@@ -1515,51 +1512,7 @@ impl Store {
             {
                 continue;
             }
-            if policy_raw.is_some()
-                && matches!(
-                    parse_policy_ack_timestamp(policy_raw.as_deref(), id),
-                    Ok((_, Some(_)))
-                )
-            {
-                continue;
-            }
-
-            let eligible = if kind == LaneId::Answer {
-                match (epoch, latest_epoch, effective_config.as_ref()) {
-                    (Some(op_ep), Some(latest_ep), Some(policy)) if latest_ep > op_ep => {
-                        if let Some(&cached) = answer_epoch_ineligible.get(&op_ep) {
-                            cached
-                        } else {
-                            let computed =
-                                self.is_historical_unbound_unknown_op(HistoricalUnboundCheck {
-                                    config: Some(policy),
-                                    kind: kind.as_str(),
-                                    work_key: &work_key,
-                                    op_epoch: epoch,
-                                    op_updated_at: updated_at,
-                                    latest_observed_epoch: latest_epoch,
-                                    judge_assessment: &judge_assessment,
-                                    at,
-                                })?;
-                            answer_epoch_ineligible.insert(op_ep, computed);
-                            computed
-                        }
-                    }
-                    _ => false,
-                }
-            } else {
-                self.is_historical_unbound_unknown_op(HistoricalUnboundCheck {
-                    config: effective_config.as_ref(),
-                    kind: kind.as_str(),
-                    work_key: &work_key,
-                    op_epoch: epoch,
-                    op_updated_at: updated_at,
-                    latest_observed_epoch: latest_epoch,
-                    judge_assessment: &judge_assessment,
-                    at,
-                })?
-            };
-            if !eligible {
+            if !history.includes(kind, &work_key, epoch, updated_at) {
                 continue;
             }
 
@@ -1879,7 +1832,6 @@ impl Store {
                 match bucket {
                     BulkAckBucket::HistoricalUnboundUnacknowledged => {
                         let (sel, _, trunc) = observer.collect_historical_ack_candidates(
-                            config,
                             lane,
                             older_than_seconds,
                             at,
@@ -1982,7 +1934,7 @@ impl Store {
         let at = now();
         let (selected, total_matching, truncated) = match bucket {
             BulkAckBucket::HistoricalUnboundUnacknowledged => {
-                self.collect_historical_ack_candidates(config, lane, older_than_seconds, at, true)?
+                self.collect_historical_ack_candidates(lane, older_than_seconds, at, true)?
             }
             BulkAckBucket::Retired404 => {
                 let col = self.collect_retired_404_ack_candidates(
@@ -2691,6 +2643,7 @@ impl Store {
         let facts_snapshot = inspection::SnapshotFacts::load(&self.db, at)?;
         let latest_epoch = facts_snapshot.latest_epoch;
         let judge_assessment = self.judge_assessment_snapshot()?;
+        let history = projection::UnboundHistory::new(latest_epoch, &judge_assessment, at);
         let policy = if self.has_table("runtime_policy")? && self.has_table("runtime_state")? {
             self.diagnostic_runtime_policy()?
         } else {
@@ -3052,52 +3005,6 @@ impl Store {
             if page_count == 0 {
                 break;
             }
-            let page_answer_blocked = if let Some(eff) = effective_config.as_ref() {
-                let epochs: Vec<u64> = page
-                    .iter()
-                    .filter_map(|row| {
-                        let lane_parsed = parse_lane_id(&row.kind_raw);
-                        let safe_kind = lane_parsed.map_or("unknown", LaneId::as_str);
-                        if let Some(lane_filter) = filter.lane
-                            && safe_kind != lane_filter.as_str()
-                        {
-                            return None;
-                        }
-                        if let Some(ep_filter) = filter.epoch
-                            && row.epoch != Some(ep_filter)
-                        {
-                            return None;
-                        }
-                        let bound = row.job_id.is_some() || row.txid.is_some();
-                        if row.state_raw == "unknown"
-                            && !bound
-                            && row.kind_raw == "answer"
-                            && crate::store::is_strictly_historical_unbound_unknown(
-                                &row.kind_raw,
-                                &row.work_key,
-                                row.epoch,
-                                row.updated_at,
-                                latest_epoch,
-                                &judge_assessment,
-                                at,
-                            )
-                        {
-                            row.epoch
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if epochs.is_empty() {
-                    None
-                } else {
-                    Some(Self::answer_retry_permanent_policy_blocked_batch(
-                        &self.db, eff, &epochs, has_ev, has_links,
-                    )?)
-                }
-            } else {
-                None
-            };
             for row in page {
                 let id = row.id;
                 let has_job = row.job_id.is_some();
@@ -3182,19 +3089,9 @@ impl Store {
                     continue;
                 }
                 let is_historical = if row.state_raw == "unknown" && !bound {
-                    self.is_historical_unbound_unknown_with_batch(
-                        HistoricalUnboundCheck {
-                            config: effective_config.as_ref(),
-                            kind: &row.kind_raw,
-                            work_key: &row.work_key,
-                            op_epoch: row.epoch,
-                            op_updated_at: row.updated_at,
-                            latest_observed_epoch: latest_epoch,
-                            judge_assessment: &judge_assessment,
-                            at,
-                        },
-                        page_answer_blocked.as_ref(),
-                    )?
+                    lane_parsed.is_some_and(|kind| {
+                        history.includes(kind, &row.work_key, row.epoch, row.updated_at)
+                    })
                 } else {
                     crate::store::is_strictly_historical_unbound_unknown(
                         &row.kind_raw,
@@ -3375,6 +3272,8 @@ impl Store {
         if !include_samples {
             return Ok((Value::Null, operational_disposition));
         }
+        const RETIRED_PATH: &str = "Polling retired (binding age ≥14d; 404 streak 2/2, capped); 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays.";
+        const MIXED_PATH: &str = "Active jobs remain eligible for background polling; retired jobs (binding age ≥14d; 404 streak 2/2, capped) have 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays.";
         let mut current_bound_json = current_bound.to_json(
             &self.db,
             has_read_state,
@@ -3382,9 +3281,9 @@ impl Store {
             at,
             true,
             if current_bound_retired_404 > 0 && current_bound_active == 0 {
-                "Bound job(s) retired after 14d+ HTTP 404; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
+                RETIRED_PATH
             } else if current_bound_retired_404 > 0 {
-                "Active bound operations remain eligible for background polling; retired 14d+ HTTP 404 jobs have 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
+                MIXED_PATH
             } else {
                 "Bound to a remote job_id/txid; controller polls automatically. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             },
@@ -3403,9 +3302,9 @@ impl Store {
             at,
             true,
             if historical_bound_retired_404 > 0 && historical_bound_active == 0 {
-                "Older epoch bound jobs retired after 14d+ HTTP 404; 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
+                RETIRED_PATH
             } else if historical_bound_retired_404 > 0 {
-                "Older epoch active jobs remain eligible for background polling; retired 14d+ HTTP 404 jobs have 0 automatic polls, ledger unchanged, routing fence active. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
+                MIXED_PATH
             } else {
                 "Older epoch bound operation; background polling may reconcile if upstream retains it. `agmi recover resolve --operation <id>` requires a stopped controller and writer ownership; network read, may write the journal, never replays."
             },
@@ -3528,11 +3427,7 @@ impl Store {
                 .saturating_add(settlement_window_closed.count),
             total_tracked: total,
         };
-        let actionable_count = current_bound
-            .count
-            .saturating_add(current_unbound.count)
-            .saturating_add(current_model_unknown.count)
-            .saturating_add(historical_unbound_unack.count);
+        let actionable_count = operational_disposition.blocker;
         let retained_count = total.saturating_sub(actionable_count);
         let in_flight_count = live_dispatching.count;
         let active_background_bound_count = current_bound_active_pollable
@@ -3562,7 +3457,7 @@ impl Store {
                 "retired_acknowledged_count": retired_acknowledged_count,
                 "linked_answer_retry_enabled": linked_answer_retry_enabled,
                 "linked_answer_retry_mode": linked_answer_retry_mode,
-                "uncertainty_summary": uncertainty_summary,
+                "uncertainty_summary": uncertainty_summary.with_checkpoint_breakdown(settlement_window_closed.count),
                 "operational_disposition": operational_disposition,
                 "replay_authorized": false,
                 "filters": {

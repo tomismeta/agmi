@@ -4250,7 +4250,7 @@ fn strict_foreign_blockers_beyond_sample_limit_count_exactly_in_totals() {
 }
 
 #[test]
-fn distinct_historical_answer_epochs_batch_retry_policy_per_page() {
+fn distinct_historical_answer_epochs_stay_bounded_with_retries_available() {
     fn run_distinct_answers(total_rows: i64) -> (Value, Value, u64, u64) {
         let (_dir, mut config, store) = fixture();
         config.capabilities.answer.mode = Mode::Active;
@@ -4326,19 +4326,19 @@ fn distinct_historical_answer_epochs_batch_retry_policy_per_page() {
 
     assert_eq!(
         compact_256["pending_work_totals"]["historical_unbound_unknown"],
-        1
+        256
     );
     assert_eq!(
         compact_2560["pending_work_totals"]["historical_unbound_unknown"],
-        1
+        2560
     );
     assert_eq!(
         triage_256["buckets"]["historical_unbound_unacknowledged"]["count"],
-        1
+        256
     );
     assert_eq!(
         triage_2560["buckets"]["historical_unbound_unacknowledged"]["count"],
-        1
+        2560
     );
     let extra_pages = 9u64;
     assert!(
@@ -4873,6 +4873,10 @@ fn wave5_historical_witness_ring_bounds_eviction_and_non_open_cleanup() {
     ring.record_in_flight_start(2, 2, 2005, true);
     assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 2), ts(5_400), 2005));
     assert_eq!(ring.get(2).unwrap().repeats, 1);
+    ring.record_in_flight_start(2, 2, 2006, true);
+    ring.invalidate_lane(LaneId::Answer);
+    assert!(ring.record_open_receipt(LaneId::Answer, base_key(2, 2), ts(5_500), 2006));
+    assert_eq!(ring.get(2).unwrap().repeats, 1);
 }
 
 #[test]
@@ -5149,6 +5153,7 @@ fn wave5_c5_historical_open_receipt_bypass_both_exits_automatic_bool_and_promoti
         .unwrap();
 
     ring.record_in_flight_start(op.id, 1, 14, true);
+    ring.invalidate_lane(LaneId::Judge);
     assert!(ring.record_open_receipt(lane, witness_key.clone(), ts_at(t0), 14));
     assert_eq!(ring.get(op.id).unwrap().repeats, 2);
     let mut pass = ReconciliationPass::default();

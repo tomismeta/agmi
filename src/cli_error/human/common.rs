@@ -2,16 +2,18 @@ use super::{render_wait, sanitized_step};
 use crate::cli_error::render_argv;
 use crate::cli_error::ui::Ui;
 use crate::cli_error::views::{
-    ActivityWindowTotalsView, AnswerLoopObservabilityView, AnswerLoopStripView, ComponentView,
-    DiagnosticView, InterventionView, LinkedRetryView, NaturalnessView, OperationalDispositionView,
-    OriginDeliveryView, OriginDeliveryWindowsView, OriginLatencyHistogramView,
-    OriginWindowSummaryView, QualityTelemetryView, ReadinessView, ReleaseAdvisoryView,
-    RequestActivityView, RouteView, TimeoutAttributionView,
+    ActivityRestrictionCounts, ActivityWindowTotalsView, AnswerLoopObservabilityView,
+    AnswerLoopStripView, ComponentView, DiagnosticView, InterventionView, LinkedRetryView,
+    NaturalnessView, OperationalDispositionView, OriginDeliveryView, OriginDeliveryWindowsView,
+    OriginLatencyHistogramView, OriginWindowSummaryView, QualityTelemetryView, ReadinessView,
+    ReleaseAdvisoryView, RequestActivityView, RouteView, TimeoutAttributionView,
 };
 use agmi::capability::LaneId;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt::Write as _;
+
+pub(super) const RETIREMENT_BASIS: &str = "binding age ≥14d; 404 streak 2/2, capped";
 
 pub(super) fn str_or<'a>(v: &'a Value, fallback: &'a str) -> &'a str {
     v.as_str().unwrap_or(fallback)
@@ -100,6 +102,22 @@ fn axis(data: &Value, name: &str) -> &'static str {
     }
 }
 
+pub(super) fn identity_label(data: &Value) -> Option<&str> {
+    let hosted = data["hosted_identity"]["status"]
+        .as_str()
+        .or_else(|| data["participation"]["hosted_identity"].as_str());
+    match data["components"]["api"]["identity"]["credential_validity"].as_str() {
+        Some("unknown") => Some(match hosted {
+            Some(
+                status @ ("unavailable" | "invalid_response" | "legacy_unknown" | "unobserved"),
+            ) => status,
+            _ => "unknown",
+        }),
+        Some(validity) => Some(validity),
+        None => hosted,
+    }
+}
+
 pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
     let decision = &data["operator_decision"];
     let iv = &data["intervention"];
@@ -149,14 +167,7 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
         .filter(|v| v.is_object())
         .unwrap_or(&iv["controller"]);
     let process = str_or(&ctrl["state"], "unverified");
-    let identity = data["hosted_identity"]["status"]
-        .as_str()
-        .or_else(|| data["participation"]["hosted_identity"].as_str())
-        .unwrap_or(if data["hosted_identity_verified"] == true {
-            "verified"
-        } else {
-            "unknown"
-        });
+    let identity = identity_label(data).unwrap_or("unknown");
     let _ = write!(out, "Process: {process}");
     if process == "unknown" {
         out.push_str(" (no verified process evidence)");
@@ -168,7 +179,14 @@ pub(super) fn render_operator(out: &mut String, data: &Value, ui: &Ui) {
         }
     }
     let _ = write!(out, " · identity={identity}");
-    if data["components"]["api"]["identity"]["state"] == "unknown" {
+    let account = &data["components"]["api"]["identity"];
+    if let Some(availability) = account["read_availability"].as_str() {
+        out.push_str(" (on demand");
+        if let Some(age) = account["credential_age_seconds"].as_u64() {
+            let _ = write!(out, ", checked {} ago", Ui::format_duration(age));
+        }
+        let _ = write!(out, "; API read availability={availability})");
+    } else if account["state"] == "unknown" {
         out.push_str(" (account; API read check stale/unknown)");
     }
     for name in ["admission", "continuation"] {
@@ -395,7 +413,11 @@ pub(super) fn format_quality_telemetry(qt: &QualityTelemetryView) -> Option<Stri
     } else {
         qt.lint_tags.join(",")
     };
-    Some(format!("ties={ties}, invalid_slots={invalid}, lint={lint}"))
+    let mut text = format!("ties={ties}, invalid_slots={invalid}, lint={lint}");
+    if let Some(count) = qt.unknown_artifact_count.filter(|&n| n > 0) {
+        let _ = write!(text, ", unknown_artifacts={count}");
+    }
+    Some(text)
 }
 
 pub(super) fn format_timing_diagnostics(
@@ -823,7 +845,10 @@ pub(super) fn render_origin_delivery_windows(
     );
 }
 
-fn format_activity_window_summary(w: &ActivityWindowTotalsView) -> Option<String> {
+fn format_activity_window_summary(
+    w: &ActivityWindowTotalsView,
+    split: Option<&ActivityRestrictionCounts>,
+) -> Option<String> {
     let (logical, dispatches, attempts, joined, usable, changed, restricted, deferred) = w.summed();
     if [
         logical, dispatches, attempts, joined, usable, changed, restricted, deferred,
@@ -834,14 +859,21 @@ fn format_activity_window_summary(w: &ActivityWindowTotalsView) -> Option<String
     let mut text = format!(
         "{logical} logical, {dispatches} dispatches, {attempts} wire attempts, {usable} usable (accepted locally; {changed} changed)"
     );
-    for (n, label) in [
-        (joined, "joined"),
-        (restricted, "restricted (server limits observed)"),
-        (deferred, "deferred"),
-    ] {
-        if n > 0 {
-            let _ = write!(text, ", {n} {label}");
+    if joined > 0 {
+        let _ = write!(text, ", {joined} joined");
+    }
+    if restricted > 0 {
+        let _ = write!(text, ", {restricted} restricted");
+        if let Some(counts) = split {
+            let _ = write!(
+                text,
+                " (server minima: {}, malformed Retry-After: {}, bare 429: {})",
+                counts.server_minimum, counts.malformed_retry_after, counts.bare_429
+            );
         }
+    }
+    if deferred > 0 {
+        let _ = write!(text, ", {deferred} deferred");
     }
     Some(text)
 }
@@ -851,11 +883,17 @@ pub(super) fn render_request_activity(out: &mut String, activity: &RequestActivi
         .started_at
         .zip(activity.sampled_at)
         .map(|(start, at)| (start, at.saturating_sub(start) as u64));
-    for (span, seconds, window) in [
-        ("15m", 900, &activity.window_15m),
-        ("1h", 3600, &activity.window_1h),
+    let split = activity.restrictions.as_ref();
+    for (span, seconds, window, counts) in [
+        (
+            "15m",
+            900,
+            &activity.window_15m,
+            split.map(|s| &s.window_15m),
+        ),
+        ("1h", 3600, &activity.window_1h, split.map(|s| &s.window_1h)),
     ] {
-        if let Some(text) = format_activity_window_summary(window) {
+        if let Some(text) = format_activity_window_summary(window, counts) {
             let _ = write!(out, "Requests · last {span}");
             if let Some((start, elapsed)) = observed.filter(|&(_, elapsed)| elapsed < seconds) {
                 let _ = write!(
@@ -1205,7 +1243,7 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
         let retired = obs.is_retired();
         if retired {
             if obs.http_status != Some(404) {
-                out.push_str("; polling retired (14d 404)");
+                let _ = write!(out, "; polling retired ({RETIREMENT_BASIS})");
             }
         } else if let Some(at) = obs.not_before {
             let _ = write!(out, " not before {}", ui.format_ts(at));
@@ -1223,7 +1261,7 @@ pub(super) fn render_lane_row(out: &mut String, diag: &DiagnosticView, lane: &st
         if obs.http_status == Some(404) {
             out.push_str("; HTTP 404, outcome unknown");
             if retired {
-                out.push_str("; polling retired (14d 404)");
+                let _ = write!(out, "; polling retired ({RETIREMENT_BASIS})");
             } else if obs.historical_cadence_qualified == Some(true) {
                 match obs.cadence_seconds.filter(|&c| c > 0) {
                     Some(cadence) => {
@@ -1454,7 +1492,9 @@ pub(super) fn render_risk_caveat(out: &mut String, diag: &DiagnosticView, ui: &U
         let retired_suffix = pt
             .historical_retired_404
             .filter(|&r| r > 0)
-            .map_or_else(String::new, |r| format!(" ({r} retired 14d 404)"));
+            .map_or_else(String::new, |r| {
+                format!(" ({r} retired: {RETIREMENT_BASIS})")
+            });
         let _ = writeln!(
             out,
             "Pending work: total={total} · current={} · blocking={} · retained_background={}{retired_suffix}",

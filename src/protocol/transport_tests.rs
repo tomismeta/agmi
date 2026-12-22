@@ -48,12 +48,24 @@ fn bare_429_uses_original_observation_and_versioned_local_basis() {
     );
     response.completed_at = 999;
     assert_eq!(response.restrictions()[0].not_before, 130);
-    for delay in [None, Some(9)] {
-        let anonymous = observed(Endpoint::ExplorerTx, Value::Null, 429, delay);
-        assert_eq!(anonymous.response.retry_after_seconds, delay);
-        assert_eq!(anonymous.authenticated_retry_minimum(), None);
-        assert!(anonymous.restrictions().is_empty());
-    }
+}
+
+#[test]
+fn public_minima_require_a_bound_explorer_transaction_and_restriction_status() {
+    let mut public = observed(Endpoint::ExplorerTx, Value::Null, 429, Some(9));
+    assert!(public.restrictions().is_empty(), "unbound resource");
+    public.context.resource = Some("a".repeat(64));
+    assert_eq!(public.authenticated_retry_minimum(), None);
+    assert_eq!(
+        public.restrictions()[0].basis,
+        RestrictionBasis::ServerRetryAfter
+    );
+    public.response.status = 200;
+    assert!(public.restrictions().is_empty());
+    public.response.status = 429;
+    public.header_retry_after_seconds = None;
+    public.response.retry_after_seconds = None;
+    assert!(public.restrictions().is_empty(), "no public local cooldown");
 }
 
 #[test]
@@ -849,7 +861,7 @@ mod authority_tests {
             let (mut s, _) = mirror1.accept().await.unwrap();
             receive_headers(&mut s).await;
             m1h.fetch_add(1, Ordering::SeqCst);
-            let body = r#"{"ok":true,"job_id":"job_123"}"#;
+            let body = format!(r#"{{"ok":true,"challenge_txid":"{}"}}"#, "a".repeat(64));
             s.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -918,6 +930,13 @@ mod authority_tests {
             .unwrap();
         assert_eq!(ok.response.status, 200);
         assert_eq!(ok.context.origin, dead_primary_url);
+        assert!(matches!(
+            classify_source(LaneId::Answer, &ok.response, ResponseSource::Submit),
+            Outcome::Included { .. }
+        ));
+        assert_eq!(proto1.delivery_snapshot().usable_fallback_completions, 0);
+        ok.class_settlement.unwrap().mark_valid();
+        assert_eq!(proto1.delivery_snapshot().usable_fallback_completions, 1);
 
         let blocked = intent
             .prepare_with_header_slot_and_cutoff(
@@ -1374,8 +1393,18 @@ mod authority_tests {
         );
     }
 
+    fn accept_identity(hosted: &HostedResponse) {
+        assert!(matches!(
+            hosted
+                .response
+                .hosted_identity_body(Some(&hosted.context.address), &hosted.context.chain),
+            HostedIdentityBody::Verified(_)
+        ));
+        hosted.class_settlement.as_ref().unwrap().mark_valid();
+    }
+
     #[tokio::test]
-    async fn three_origin_probe_failover_commits_c_and_4xx_never_promotes_mirror() {
+    async fn three_origin_probe_failover_commits_c_and_only_verified_mirrors_stick() {
         use crate::net::origins::OriginPlan;
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
@@ -1402,7 +1431,7 @@ mod authority_tests {
         let ok_body = format!(r#"{{"address":"{addr}","chain_id":"poa-mainnet-1"}}"#);
 
         let a_task = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut s, _) = a.accept().await.unwrap();
                 receive_headers(&mut s).await;
                 let body = b"<html>502 Bad Gateway</html>";
@@ -1427,6 +1456,12 @@ mod authority_tests {
             )
             .await
             .unwrap();
+            let (mut invalid, _) = b.accept().await.unwrap();
+            receive_headers(&mut invalid).await;
+            invalid
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
             let (mut s2, _) = b.accept().await.unwrap();
             receive_headers(&mut s2).await;
             s2.write_all(
@@ -1500,6 +1535,36 @@ mod authority_tests {
         assert_eq!(r1.response.status, 401);
         assert_eq!(proto.origin_router().delivery_snapshot().preferred_index, 0);
 
+        let invalid = proto
+            .get(
+                Endpoint::Identity,
+                None,
+                ReadDeadline::seconds(5).unwrap(),
+                make_meta("empty-identity"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.response.status, 200);
+        assert!(invalid.response.read_failure.is_none());
+        assert!(matches!(
+            invalid
+                .response
+                .hosted_identity_body(Some(&config.network.address), &config.network.chain),
+            HostedIdentityBody::Invalid
+        ));
+        drop(invalid);
+        let snap = proto.delivery_snapshot();
+        assert_eq!(snap.logical_requests_attempting_fallback, 2);
+        assert_eq!(snap.usable_fallback_completions, 0);
+        assert_eq!(snap.preferred_index, 0);
+        assert_eq!(snap.origins[1].last_success_at, None);
+        let windows = proto.delivery_windows_snapshot();
+        assert_eq!(
+            windows.window_15m.origins[1].failures_by_reason["unusable_http"],
+            2
+        );
+        assert_eq!(windows.window_15m.origins[2].requests, 0);
+
         let r2 = proto
             .get(
                 Endpoint::Identity,
@@ -1510,7 +1575,14 @@ mod authority_tests {
             .await
             .unwrap();
         assert_eq!(r2.response.status, 200);
-        assert_eq!(proto.origin_router().delivery_snapshot().preferred_index, 1);
+        assert_eq!(proto.delivery_snapshot().preferred_index, 0);
+        accept_identity(&r2);
+        assert_eq!(proto.delivery_snapshot().preferred_index, 1);
+        assert_eq!(proto.delivery_snapshot().usable_fallback_completions, 1);
+        assert_eq!(
+            proto.delivery_windows_snapshot().window_1h.origins[1].successes,
+            1
+        );
 
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
@@ -1524,6 +1596,7 @@ mod authority_tests {
             .await
             .unwrap();
         assert_eq!(r3.response.status, 200);
+        accept_identity(&r3);
         assert_eq!(
             proto.origin_router().delivery_snapshot().preferred_index,
             2,
@@ -1632,6 +1705,7 @@ mod authority_tests {
             .await
             .unwrap();
         assert_eq!(r1.response.status, 200);
+        accept_identity(&r1);
         assert_eq!(
             old_proto
                 .origin_router()
@@ -1969,17 +2043,30 @@ mod authority_tests {
         };
 
         let r_edge = proto
-            .get(
+            .get_with_slot(
                 Endpoint::Challenge,
                 None,
                 ReadDeadline::seconds(5).unwrap(),
                 mk_meta("c4-edge-503", LaneId::Answer),
+                None,
+                None,
+                None,
+                Some(proto.reserve_read_lease(Endpoint::Challenge).unwrap()),
             )
             .await
             .unwrap();
         assert_eq!(r_edge.response.status, 200);
         assert_eq!(r_edge.context.origin, p_url);
         assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proto.delivery_snapshot().usable_fallback_completions, 0);
+        let sibling = r_edge.clone();
+        for consumer in [r_edge, sibling] {
+            crate::protocol::parse_challenge(&consumer.response).unwrap();
+            consumer.class_settlement.unwrap().mark_valid();
+        }
+        let windows = proto.delivery_windows_snapshot();
+        assert_eq!(windows.window_1h.origins[1].requests, 1);
+        assert_eq!(windows.window_1h.origins[1].successes, 1);
         let snap_a = proto.delivery_snapshot();
         assert_eq!(snap_a.logical_requests_attempting_fallback, 1);
         assert_eq!(snap_a.usable_fallback_completions, 1);

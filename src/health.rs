@@ -343,51 +343,58 @@ pub(crate) fn strip_internal_runtime_policy_fields(value: &mut Value) {
         .and_then(Value::as_object_mut)
     {
         policy.remove("request_activity");
+        policy.remove("restriction_counts");
         policy.remove("read_schedule");
     }
 }
 
 pub(crate) fn sanitize_request_activity(value: &Value, reference_at: Option<i64>) -> Option<Value> {
-    let snapshot: crate::net::traffic::RequestActivitySnapshot =
-        serde_json::from_value(value.clone()).ok()?;
-    if !snapshot.validate_with_reference(
-        crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
-        &crate::protocol::ACTIVITY_KIND_NAMES,
-        &crate::protocol::ACTIVITY_CLASS_NAMES,
-        reference_at,
-    ) {
-        return None;
-    }
-    serde_json::to_value(&snapshot).ok()
+    sanitized_activity(value, reference_at, false)
 }
 
 pub(crate) fn sanitize_request_activity_compact(
     value: &Value,
     reference_at: Option<i64>,
 ) -> Option<Value> {
-    if let Ok(snapshot) =
-        serde_json::from_value::<crate::net::traffic::RequestActivitySnapshot>(value.clone())
-        && snapshot.validate_with_reference(
-            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
-            &crate::protocol::ACTIVITY_KIND_NAMES,
-            &crate::protocol::ACTIVITY_CLASS_NAMES,
+    sanitized_activity(value, reference_at, true)
+}
+
+fn sanitized_activity(value: &Value, reference_at: Option<i64>, compact: bool) -> Option<Value> {
+    use crate::net::traffic::{
+        CompactRequestActivitySnapshot, RequestActivitySnapshot, RestrictionSnapshot,
+    };
+    use crate::protocol::{ACTIVITY_CLASS_NAMES, ACTIVITY_KIND_NAMES, CONTROLLER_ACTIVITY_SCOPE};
+
+    let mut raw = value.clone();
+    let restrictions = raw.as_object_mut()?.remove("restrictions");
+    let mut validated = if compact && raw["window_15m"].get("rows").is_none() {
+        let summary = serde_json::from_value::<CompactRequestActivitySnapshot>(raw).ok()?;
+        if !summary.validate_with_reference(
+            CONTROLLER_ACTIVITY_SCOPE,
+            &ACTIVITY_CLASS_NAMES,
             reference_at,
-        )
-    {
-        return serde_json::to_value(snapshot.compact_summary()).ok();
-    }
-    let summary = serde_json::from_value::<crate::net::traffic::CompactRequestActivitySnapshot>(
-        value.clone(),
-    )
-    .ok()?;
-    summary
-        .validate_with_reference(
-            crate::protocol::CONTROLLER_ACTIVITY_SCOPE,
-            &crate::protocol::ACTIVITY_CLASS_NAMES,
+        ) {
+            return None;
+        }
+        serde_json::to_value(summary).ok()?
+    } else {
+        let snapshot = serde_json::from_value::<RequestActivitySnapshot>(raw).ok()?;
+        if !snapshot.validate_with_reference(
+            CONTROLLER_ACTIVITY_SCOPE,
+            &ACTIVITY_KIND_NAMES,
+            &ACTIVITY_CLASS_NAMES,
             reference_at,
-        )
-        .then(|| serde_json::to_value(&summary).ok())
-        .flatten()
+        ) {
+            return None;
+        }
+        if compact {
+            serde_json::to_value(snapshot.compact_summary()).ok()?
+        } else {
+            serde_json::to_value(snapshot).ok()?
+        }
+    };
+    RestrictionSnapshot::attach(&mut validated, restrictions.as_ref());
+    Some(validated)
 }
 
 pub(super) fn scheduled_idle_wake(status: &Value, lane: &str, at: i64) -> Option<i64> {
@@ -2017,6 +2024,10 @@ pub fn summary_report(report: &Value) -> Value {
         "warnings": report["warnings"],
         "evidence": "local_only",
     });
+    if let Some(identity) = compact::minimal_api_identity(&report["components"]["api"]["identity"])
+    {
+        summary["components"]["api"]["identity"] = identity;
+    }
     for name in ["writer_authority", "corrupt_snapshots"] {
         if let Some(value) = report.get(name) {
             summary[name] = value.clone();

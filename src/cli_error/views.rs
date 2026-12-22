@@ -644,6 +644,19 @@ pub(super) struct ActivityPressureView {
     pub(super) open_classes: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct ActivityRestrictionCounts {
+    pub(super) server_minimum: u64,
+    pub(super) malformed_retry_after: u64,
+    pub(super) bare_429: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ActivityRestrictions {
+    pub(super) window_15m: ActivityRestrictionCounts,
+    pub(super) window_1h: ActivityRestrictionCounts,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct RequestActivityView {
@@ -654,6 +667,8 @@ pub(super) struct RequestActivityView {
     pub(super) window_15m: ActivityWindowTotalsView,
     #[serde(deserialize_with = "de_default")]
     pub(super) window_1h: ActivityWindowTotalsView,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) restrictions: Option<ActivityRestrictions>,
     #[serde(deserialize_with = "de_default")]
     pub(super) pressure: ActivityPressureView,
 }
@@ -696,7 +711,6 @@ pub(super) struct DiagnosticView {
     pub(super) sampled_at: Option<i64>,
     pub(super) healthy: Option<bool>,
     pub(super) attention_required: Option<bool>,
-    pub(super) hosted_identity_verified: Option<bool>,
     pub(super) reads_truncated: Option<bool>,
     #[serde(deserialize_with = "de_default")]
     pub(super) presentation: PresentationView,
@@ -780,8 +794,6 @@ pub(super) struct HealthView {
     pub(super) reload_blocked: Option<bool>,
     #[serde(deserialize_with = "de_default")]
     pub(super) assessment_scope: AssessmentScopeView,
-    #[serde(deserialize_with = "de_default")]
-    pub(super) hosted_identity: StatusFieldView,
     pub(super) request_restrictions_count: Option<u64>,
     #[serde(deserialize_with = "de_opt_vec")]
     pub(super) request_restrictions: Option<Vec<Value>>,
@@ -795,6 +807,8 @@ pub(super) struct UncertaintySummaryView {
     pub(super) unresolved_effects: Option<u64>,
     pub(super) unresolved_model_attempts: Option<u64>,
     pub(super) awaiting_checkpoint_finality: Option<u64>,
+    pub(super) active_awaiting_checkpoint: Option<u64>,
+    pub(super) settlement_window_closed: Option<u64>,
     pub(super) total_tracked: Option<u64>,
 }
 
@@ -1010,6 +1024,7 @@ pub(super) struct EpochUsageView {
 pub(super) struct QualityTelemetryView {
     pub(super) select_tie_count: Option<u64>,
     pub(super) invalid_slot_count: Option<u64>,
+    pub(super) unknown_artifact_count: Option<u64>,
     #[serde(deserialize_with = "de_vec")]
     pub(super) lint_tags: Vec<String>,
 }
@@ -1120,6 +1135,7 @@ pub(super) struct EpochSlotSummaryView {
     pub(super) slot_index: Option<i64>,
     pub(super) stage: Option<String>,
     pub(super) outcome: Option<String>,
+    pub(super) reason_code: Option<String>,
     pub(super) duration_seconds: Option<u64>,
     #[serde(deserialize_with = "de_obj")]
     pub(super) timeout_attribution: Option<TimeoutAttributionView>,
@@ -1335,7 +1351,7 @@ pub(super) struct ReadRowView {
     pub(super) last_failure_at: Option<i64>,
     pub(super) cadence_reason: Option<String>,
     pub(super) decay_cadence_seconds: Option<u64>,
-    pub(super) retired: Option<bool>,
+    pub(super) polling_retired: Option<bool>,
     pub(super) retirement_basis: Option<String>,
     pub(super) consecutive_404: Option<u8>,
     pub(super) binding_age_seconds: Option<i64>,
@@ -1358,10 +1374,11 @@ impl ReadRowView {
     }
 
     pub(super) fn is_retired(&self) -> bool {
-        self.cadence_reason.as_deref() == Some("missing_job_retired")
-            || self.retirement_basis.as_deref() == Some("14d_404_streak")
-            || self.retired == Some(true)
-            || self.decay_cadence_seconds == Some(0)
+        self.polling_retired.unwrap_or_else(|| {
+            self.cadence_reason.as_deref() == Some("missing_job_retired")
+                || self.retirement_basis.as_deref() == Some("14d_404_streak")
+                || self.decay_cadence_seconds == Some(0)
+        })
     }
 
     pub(super) fn is_settlement_closed(&self) -> bool {
@@ -1470,7 +1487,6 @@ pub(super) struct RecoveryTriageView {
     pub(super) journal_initialized: Option<bool>,
     pub(super) total_unresolved: Option<u64>,
     pub(super) actionable_count: Option<u64>,
-    pub(super) retained_count: Option<u64>,
     pub(super) in_flight_count: Option<u64>,
     pub(super) active_background_bound_count: Option<u64>,
     pub(super) retired_bound_count: Option<u64>,

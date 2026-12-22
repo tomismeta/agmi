@@ -104,11 +104,21 @@ on an unsuccessful check.
 
 ## Operator telemetry
 
+- **Identity:** `components.api.identity.read_availability` describes recent
+  read evidence. `credential_validity` and `credential_checked_at` describe
+  the last on-demand check, not an active permit. An idle account can report
+  `verified` with `unknown` availability when that read becomes stale.
+  These local reports do not probe the API.
 - **Requests (`request_activity`, rolling 15m/1h):** `log` = logical demand;
   `join` = consumers sharing a dispatch; `disp` = dispatches; `att` = wire
   attempts, including fallback. `ok` = usable results, **of which** `chg`
   changed evidence. `restr` = restricted; `def` = deferred. Do not sum these
   as disjoint outcomes. `saturated` means counter overflow, not exhausted capacity.
+  Judge inventory changes compare the same offset within ordinary or targeted
+  reads, not consecutive pages. The first observation of a page counts as a change.
+  `request_activity.restrictions`, when available, counts each restricted
+  flight once: `server_minimum` takes precedence over `malformed_retry_after`,
+  then `bare_429`. Only a valid minimum is a server-provided deadline.
 - **Network windows** describe attempts and delivery per origin. `fallback_success`
   is a [logical request ratio](#operator-glossary), not the success rate of a
   mirror or the fraction of traffic sent there.
@@ -134,6 +144,9 @@ on an unsuccessful check.
   `lint=[crammed]` on the current/latest Answer is a non-gating naturalness
   advisory, not a rejection or jury grade. `slow_slot` means at least 90 seconds;
   `high_output_tokens` means at least 6,000 output tokens for a slot.
+  `unknown_artifact` points to an uncertain slot, not a rejected candidate.
+  Check `quality_telemetry.unknown_artifact_count` and the affected slot's
+  `reason_code` (for example, `artifact_json_invalid`). Raw model output is private.
 
 ## Epoch evidence
 
@@ -176,7 +189,7 @@ This source tree accepts one current configuration shape, without `schema_versio
 
 Each lane's base schedule is 120-second polling, 120-second observation max age, 180-second retry, a 900-second exponential-backoff cap and 30-second deterministic staggering. Targeted preflight pacing stays clamped to half `observation_max_age_seconds`; ordinary background discovery anchors at `min(poll_seconds, max(1, observation_max_age_seconds / 2))` plus deterministic account spread within `min(jitter_seconds, observation_max_age_seconds / 4, observation_max_age_seconds - base - 2)` (60–90 seconds at defaults, re-anchored on application if a slow response overruns the launch deadline, while observation TTL remains `observation_max_age_seconds` and slow HTTP within `read_http_seconds` can still expire cached observations). New configs explicitly set discovery retry/backoff to 30/120 seconds and queued-job polling to 15 seconds initially, capped at 120 seconds. Existing files that omit these overrides retain base retry/backoff. The mining interval is 86400 seconds when `each_epoch` is false; new configs set `each_epoch = true`.
 
-`schedule.observation_max_age_seconds` independently limits usable discovery evidence (default 120 seconds). It is not the HTTP request timeout. Targeted preflight pacing stays clamped to half this age (minimum one second), while ordinary background discovery adds deterministic spread within nominal freshness headroom (`min(jitter_seconds, max_age / 4, max_age - base - 2)`) and persists its durable deadline in SQLite (re-anchoring on application if a slow response overruns the launch deadline, with bounded residual clamping across restarts). Optional hot-reloadable controls: `runtime.coalesce_discovery` (defaults to `true` when omitted) coalesces simultaneous ordinary `/challenge` polls for Answer and Mine into one physical GET when identity, origin, authority, and `read_http_seconds` match (with phase-locked cadence when poll/max_age/jitter and effective `idle_extension_seconds` also match); `capabilities.<lane>.schedule.idle_extension_seconds` (`0..=15`) controls idle discovery relaxation: omitting it (`None`) enables both the legacy `<= 15s` idle extension and the transparent runtime-only `scheduled_idle` overlay on quiet active lanes (see [Operator telemetry](#operator-telemetry) for schedule visibility and revoked immediately on new work, causal wake, failure, or `now == wake_at`); explicitly setting `15` pins legacy `<= 15s` idle relaxation only (opting out of `scheduled_idle`); explicitly setting `0` disables idle relaxation live. Omitting both fields keeps `config.toml` compatible with `v0.6.0` N−1 rollback; clear any explicit overrides via JSON `null` in `agmi config apply` before downgrading to `v0.6.0`. Server restrictions and failure backoff still take precedence; slow HTTP within `read_http_seconds` or an outage can still leave evidence stale without silently extending its validity. Each page retains its original completion time and expiry.
+`schedule.observation_max_age_seconds` independently limits usable discovery evidence (default 120 seconds). It is not the HTTP request timeout. Targeted preflight pacing stays clamped to half this age (minimum one second), while ordinary background discovery adds deterministic spread within nominal freshness headroom (`min(jitter_seconds, max_age / 4, max_age - base - 2)`) and persists its durable deadline in SQLite (re-anchoring on application if a slow response overruns the launch deadline, with bounded residual clamping across restarts). Optional hot-reloadable controls: `runtime.coalesce_discovery` (defaults to `true` when omitted) coalesces simultaneous ordinary `/challenge` polls for Answer and Mine into one physical GET when identity, origin, authority, and `read_http_seconds` match (with phase-locked cadence when poll/max_age/jitter and effective `idle_extension_seconds` also match); `capabilities.<lane>.schedule.idle_extension_seconds` (`0..=15`) controls idle discovery relaxation: omitting it (`None`) enables both the legacy `<= 15s` idle extension and the transparent runtime-only `scheduled_idle` overlay on quiet active lanes (see [Operator telemetry](#operator-telemetry) for schedule visibility and revoked immediately on new work, causal wake, failure, or `now == wake_at`); explicitly setting `15` pins legacy `<= 15s` idle relaxation only (opting out of `scheduled_idle`); explicitly setting `0` disables idle relaxation live. Both fields are supported by `v0.7.0`; clear any explicit overrides via JSON `null` in `agmi config apply` before downgrading to `v0.6.0`. Server restrictions and failure backoff still take precedence; slow HTTP within `read_http_seconds` or an outage can still leave evidence stale without silently extending its validity. Each page retains its original completion time and expiry.
 
 The mining interval starts with a new operation's first durable dispatch intent, not preparation. A draft discarded during fresh challenge validation does not consume the interval; a possibly-sent request does, including an unknown outcome. This local cadence survives restart, while safe retries of that same operation do not restart it. `each_epoch = true` instead limits new mining attempts to one per observed epoch; neither mode bypasses server-imposed request minima.
 
@@ -205,6 +218,10 @@ evidence: an interrupted 503 body may be labeled `timeout`, not a proven halt.
 The longest parseable `Retry-After` header (seconds or HTTP-date) and valid top-level JSON `retry_after_seconds` wins. An ambiguous bound `408` body is quarantined as outcome evidence, but its valid delay still applies. Complete JSON bodies that echo credentials or carry trailing data are discarded (`null`) while retaining sanitized contradiction metadata and valid top-level `retry_after_seconds`; unparseable, interrupted, or oversized bodies retain independent header evidence. A valid queued `202` minimum is resource-local, not a global pause. A stale completion can retain a genuine limit without changing the operation. Deadlines and reported minima larger than the journal can store saturate at its maximum instead of dropping the restriction.
 
 An authenticated headerless `429` (no parseable `Retry-After` header) always applies a fixed, versioned 30-second local account cooldown anchored to the original observation—alongside any valid body `retry_after_seconds` minimum so a shorter body delay cannot suppress the 30-second local floor (effective deadline at least `observed_at + 30`). Displayed deadlines mean **retry no earlier than**, not “the service will recover then.” Free-form outage prose never supplies a recovery timestamp.
+
+A `429` or `503` during a public Judge transaction lookup can defer that
+transaction alone. A valid `Retry-After` survives a failed body read. This is
+not an account cooldown and does not defer unrelated assignments.
 
 For submissions, a complete, structurally valid JSON HTTP 429 refusal or a 503
 with the exact halt middleware error on answer/judge submission permits retry
@@ -278,7 +295,7 @@ Omitted routes inherit shipped defaults. Templates are origin-relative paths, no
 
 ### Configurable origin fallback (`<config>.origins.toml`)
 
-Delivery mirrors are configured separately from canonical backend identity (`network.base_url`) and credential authorization (`network.trusted_origins`) via a strict optional companion file (`<config>.origins.toml`, e.g., `~/.config/agmi/config.toml.origins.toml`; see [`examples/config.toml.origins.toml`](../examples/config.toml.origins.toml)). The companion keeps mirror settings out of the strict `config.toml` schema for N−1 rollback to `v0.6.0`. [Remove newer scheduling overrides](#configuration-and-reload) first.
+Delivery mirrors are configured separately from canonical backend identity (`network.base_url`) and credential authorization (`network.trusted_origins`) via a strict optional companion file (`<config>.origins.toml`, e.g., `~/.config/agmi/config.toml.origins.toml`; see [`examples/config.toml.origins.toml`](../examples/config.toml.origins.toml)). The companion is supported by `v0.7.0`. [Remove newer scheduling overrides](#configuration-and-reload) if reverting further to `v0.6.0`.
 
 `doctor` distinguishes saved origin policy from last-reported delivery; neither
 attests current application. A mirror is optional. Invalid policy is a controller
@@ -379,6 +396,10 @@ Before issuing a grant, saved routing must match the journal binding; a mismatch
 Reconciliation is separately paced per lane with bounded read slots, fair service for recent/ordinary bound work and sparse service for repeatedly missing jobs. Fresh discovery remains independent. Repeated 404s can reduce polling urgency but never establish failure or permit a duplicate POST. A bound `408 job_expired` is different: it supplies positive nonprocessing evidence. Upstream finished-job retention is not a local retirement timer measured from submission. Identifierless uncertainty has no job to poll.
 
 Operation pages add sanitized `reconciliation` explanations: binding presence/age source, latest check versus usable evidence, missing streak, original floors and next eligible follow-up. Bearer IDs stay private. Identifierless work cannot be polled; a missing job stays unresolved without authoritative terminal evidence.
+
+`reads` shows `polling_retired` on bound operations. It can be true for a
+current binding (`retired: false`). The [retirement criteria](#operator-glossary)
+use binding age, not the time between missing responses.
 
 Extra slow polling requires positively historical, nonblocking work and two consecutive complete 404s under the current binding/runtime authority. At 24 hours it adds a six-hour cadence; at seven days, one day, plus at most five minutes of jitter. Every original floor still applies. New bindings use committed binding time; legacy bindings wait from first observation, never operation creation. The missing streak is bounded to 0..=2: once it reaches 2, cancellation, transport errors, and 5xx preserve 2 without fabricating new 404 evidence, while transient failures from 1, incomplete or non-5xx non-404 responses, and authority changes reset the streak to 0. Changed relevance or stale proof removes only this extra delay. Finite totals stream once per relevant scheduling pass; the unbounded path avoids cumulative history reconstruction.
 
@@ -745,11 +766,20 @@ forward the captured payload, admission evidence or identifiers.
 | Evidence | Safe next step |
 |---|---|
 | In flight or bound to a job/transaction | Let active reads reconcile; inspect `agmi reads` and retry floors. A past epoch alone is not terminal. |
-| Current unbound, including retry-eligible or unassessed past work | Inspect the operation and lane policy. No identifier means no safe job lookup; do not guess one or resend. |
+| Current unbound, including unassessed work | Inspect the operation and lane policy. No identifier means no safe job lookup; do not guess one or resend. |
 | Model uncertainty | Inspect the attempt and regeneration policy. `recover-model` is separate stopped maintenance, not a submission repair. |
 | Historical unbound, unacknowledged | Review privately; preview the matching audit bucket below. |
 | Retired 404 | No automatic polls. Retain the fence, review for acknowledgement or use stopped on-demand resolution if new evidence warrants it. |
 | Acknowledged history or closed settlement window | Retain for audit; no cleanup required. A closed window is not checkpoint finality. |
+
+Unused same-epoch Answer retry budget does not make an older unbound outcome
+current once a newer epoch is established. For Judge, an exact `already_attempted`
+exclusion can count as historical after two epoch advances when a fresh,
+complete inventory postdates the operation. This is not proof of settlement
+or permission to retry. `recover triage` excludes automatic waits and live
+dispatches from `actionable_count`. `uncertainty_summary.awaiting_checkpoint_finality`
+is still the combined total; use `active_awaiting_checkpoint` for open waits
+and `settlement_window_closed` for history.
 
 For `ack`, only a bulk **preview** can run alongside the writer. Optionally
 narrow either bucket with `--lane` or `--older-than` (at most 500 per run):
@@ -807,9 +837,11 @@ do not renew it. The initial HTTP attempt also rechecks its cutoff. Pause
 acknowledgement cannot cancel inference or a request already sent.
 
 AnswerLoop admits the **run** against the participation permit, not a new run
-per slot. A brief permit outage mid-run need not abort later slots. Each slot
-still has its own guarded handoff and deadline; submitting the winner is a
-separate admission decision. For spool work a visible request can still be
+per slot. Live model calls reuse fresh challenge evidence and wait for a refresh
+when it expires. A newer prompt, an epoch change or an already-answered
+challenge stops spending on the old work. Neither backoff nor a refresh extends
+the original deadline. Submission of the winner remains a separate admission
+decision. For spool work a visible request can still be
 `NotStarted` when a winning `Void` proves it was **never claimed**. A claimed
 or indeterminate start is not refunded on timeout. See the [spool arbitration
 rules](SPOOL-HARNESS.md#1-five-noun-mental-model).
@@ -1588,10 +1620,11 @@ Key terms used across `status`, `health`, `doctor`, `reads`, `epoch`, and `recov
   - **Retained risk history:** durable historical accounting rows (such as past-epoch `unknown`s, superseded `model_unknown` attempts, acknowledged historical items, or `settlement_window_closed` entries) surfaced for audit visibility rather than active incidents or current new-work blockers.
 - **Reconciliation & retirement:**
   - `active` background polling: scheduled job or receipt reconciliation governed by per-binding backoff, server retry floors, and lane read slots.
-  - **`14d 404` polling retired (`missing_job_retired`):** once a nonblocking historical bound job satisfies the `14d+` HTTP `404` criteria with proven recent same-origin `2xx` reachability, automatic background polling drops to `0` polls (`cadence_seconds = 0`) while keeping `operations.state` immutable (`unknown`/`queued`, `replay_authorized = false`) and keeping the API routing fence active; on-demand `agmi recover resolve --operation ID` still works with the writer stopped.
+  - **Polling retired (`missing_job_retired`):** a nonblocking historical job needs at least 14 days of **binding age**, two qualifying consecutive complete `404` responses and recent same-origin `2xx` reachability. This does **not** mean 14 days of continuous `404`s. In `reads`, `polling_retired` describes automatic polling, while `retired` describes a superseded binding. Polling stops without changing `unknown`/`queued`, authorizing replay or clearing the routing fence. On-demand `agmi recover resolve --operation ID` still works with the writer stopped.
   - **Latest failure vs. retirement basis:** the most recent probe error (for example, a transient `5xx` or timeout) is reported separately from the durable retirement basis (the proven consecutive `404` streak plus age/reachability qualification); neither erases the other or proves remote nonexecution.
 - **Origin fallback delivery:**
   - `failover_count`: count of failover switches onto an authorized fallback mirror (from primary or from another fallback mirror, excluding ordinary failback to primary, and still incrementing on fallback failover even when `sticky_seconds = 0` / stickiness is disabled), not a total request count or success percentage.
   - **Logical fallback success rate:** `usable_fallback_completions / logical_requests_attempting_fallback`, measuring how often logical requests that attempted a fallback origin returned a usable response; reported as unavailable when `0` logical requests attempted fallback, and excluding single-attempt sticky-mirror hits where no fallback occurred on that request.
+    A successful HTTP status alone does not establish a usable read or promote a mirror. For example, an empty JSON object is not a usable challenge.
 
 See [architecture](../ARCHITECTURE.md) and [security boundaries](../SECURITY.md). Protocol reference: [MinePOA agent instructions](https://minepoa.com/go.md). Experimental network; no earnings or monetary-value guarantees.

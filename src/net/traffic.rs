@@ -187,6 +187,62 @@ impl PressureView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestrictionCounts {
+    server_minimum: u64,
+    malformed_retry_after: u64,
+    bare_429: u64,
+}
+
+impl RestrictionCounts {
+    fn total(self) -> u64 {
+        self.server_minimum
+            .saturating_add(self.malformed_retry_after)
+            .saturating_add(self.bare_429)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestrictionSnapshot {
+    sampled_at: i64,
+    started_at: i64,
+    window_15m: RestrictionCounts,
+    window_1h: RestrictionCounts,
+}
+
+impl RestrictionSnapshot {
+    // Join only to a validated, fresh activity snapshot from the same sample.
+    pub(crate) fn attach(activity: &mut serde_json::Value, raw: Option<&serde_json::Value>) {
+        let Some(raw) = raw else { return };
+        let Ok(split) = Self::deserialize(raw) else {
+            return;
+        };
+        let matches = |key: &str, counts: RestrictionCounts| {
+            let window = &activity[key];
+            let total = window["restricted"].as_u64().or_else(|| {
+                Some(window["rows"].as_array()?.iter().fold(0u64, |sum, row| {
+                    sum.saturating_add(row["restricted"].as_u64().unwrap_or_default())
+                }))
+            });
+            total == Some(counts.total())
+        };
+        let short = split.window_15m;
+        let long = split.window_1h;
+        if activity["sampled_at"] == split.sampled_at
+            && activity["started_at"] == split.started_at
+            && short.server_minimum <= long.server_minimum
+            && short.malformed_retry_after <= long.malformed_retry_after
+            && short.bare_429 <= long.bare_429
+            && matches("window_15m", short)
+            && matches("window_1h", long)
+        {
+            activity["restrictions"] = raw.clone();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestActivitySnapshot {
@@ -198,6 +254,9 @@ pub struct RequestActivitySnapshot {
     pub window_15m: Window,
     pub window_1h: Window,
     pub pressure: PressureView,
+    // Never widen the strict persisted request_activity envelope.
+    #[serde(skip)]
+    restrictions: Option<RestrictionSnapshot>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,6 +289,19 @@ fn valid_reference_window(sampled_at: i64, reference_at: Option<i64>) -> bool {
 }
 
 impl RequestActivitySnapshot {
+    pub(crate) fn write_policy(
+        &self,
+        policy: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> serde_json::Result<()> {
+        policy.insert("request_activity".into(), serde_json::to_value(self)?);
+        if let Some(split) = &self.restrictions {
+            policy.insert("restriction_counts".into(), serde_json::to_value(split)?);
+        } else {
+            policy.remove("restriction_counts");
+        }
+        Ok(())
+    }
+
     pub fn has_activity(&self) -> bool {
         self.window_15m.has_activity() || self.window_1h.has_activity()
     }
@@ -344,6 +416,12 @@ impl CompactRequestActivitySnapshot {
     }
 }
 
+fn accumulate(count: &mut u64, delta: u64) -> bool {
+    let (next, overflow) = count.overflowing_add(delta);
+    *count = if overflow { u64::MAX } else { next };
+    overflow
+}
+
 struct TrafficState {
     generation: u64,
     revision: u64,
@@ -352,6 +430,7 @@ struct TrafficState {
     head_minute: u64,
     saturated: bool,
     buckets: Box<BucketRing>,
+    restrictions: [[u64; 3]; WINDOW_BUCKETS],
 }
 
 impl TrafficState {
@@ -364,6 +443,7 @@ impl TrafficState {
             head_minute: 0,
             saturated: false,
             buckets: Box::new([[[0; COUNTER_COUNT]; KIND_COUNT]; WINDOW_BUCKETS]),
+            restrictions: [[0; 3]; WINDOW_BUCKETS],
         }
     }
 
@@ -378,32 +458,48 @@ impl TrafficState {
         }
         if delta >= WINDOW_BUCKETS as u64 {
             *self.buckets = [[[0; COUNTER_COUNT]; KIND_COUNT]; WINDOW_BUCKETS];
+            self.restrictions.fill([0; 3]);
         } else {
             for step in 1..=delta {
                 let idx = ((self.head_minute + step) % WINDOW_BUCKETS as u64) as usize;
                 self.buckets[idx] = [[0; COUNTER_COUNT]; KIND_COUNT];
+                self.restrictions[idx] = [0; 3];
             }
         }
         self.head_minute = current_min;
     }
 
-    fn sum_window(&self, minutes: usize) -> ([[u64; COUNTER_COUNT]; KIND_COUNT], bool) {
+    fn sum_window(
+        &self,
+        minutes: usize,
+    ) -> ([[u64; COUNTER_COUNT]; KIND_COUNT], RestrictionCounts, bool) {
         let mut totals = [[0u64; COUNTER_COUNT]; KIND_COUNT];
+        let mut restrictions = [0u64; 3];
         let mut overflowed = false;
         let span = (self.head_minute.saturating_add(1)).min(minutes as u64);
         for age in 0..span {
             let idx = ((self.head_minute - age) % WINDOW_BUCKETS as u64) as usize;
             let bucket = &self.buckets[idx];
+            for (sum, count) in restrictions.iter_mut().zip(self.restrictions[idx]) {
+                overflowed |= accumulate(sum, count);
+            }
             for (kind, dst_kind) in totals.iter_mut().enumerate() {
                 let src_kind = &bucket[kind];
                 for (c, dst) in dst_kind.iter_mut().enumerate() {
-                    let (next, ov) = dst.overflowing_add(src_kind[c]);
-                    *dst = if ov { u64::MAX } else { next };
-                    overflowed |= ov;
+                    overflowed |= accumulate(dst, src_kind[c]);
                 }
             }
         }
-        (totals, overflowed)
+        let [bare_429, malformed_retry_after, server_minimum] = restrictions;
+        (
+            totals,
+            RestrictionCounts {
+                server_minimum,
+                malformed_retry_after,
+                bare_429,
+            },
+            overflowed,
+        )
     }
 }
 
@@ -445,6 +541,7 @@ impl TrafficCounter {
         state.head_minute = 0;
         state.saturated = false;
         *state.buckets = [[[0; COUNTER_COUNT]; KIND_COUNT]; WINDOW_BUCKETS];
+        state.restrictions.fill([0; 3]);
         state.generation
     }
 
@@ -472,9 +569,7 @@ impl TrafficCounter {
         state.rotate_to(now_instant);
         let slot = (state.head_minute % WINDOW_BUCKETS as u64) as usize;
         let cell = &mut state.buckets[slot][kind][counter as usize];
-        let (next, overflow) = cell.overflowing_add(delta);
-        *cell = if overflow { u64::MAX } else { next };
-        if overflow {
+        if accumulate(cell, delta) {
             state.saturated = true;
         }
         state.revision = state.revision.saturating_add(1);
@@ -502,8 +597,8 @@ impl TrafficCounter {
             return None;
         };
         state.rotate_to(now_instant);
-        let (sum_15m, ov_15m) = state.sum_window(WINDOW_15M_MINUTES);
-        let (sum_1h, ov_1h) = state.sum_window(WINDOW_BUCKETS);
+        let (sum_15m, window_15m, ov_15m) = state.sum_window(WINDOW_15M_MINUTES);
+        let (sum_1h, window_1h, ov_1h) = state.sum_window(WINDOW_BUCKETS);
         let sampled_at = sampled_at.max(0);
         let started_at = state.started_at.min(sampled_at);
         let saturated = state.saturated || ov_15m || ov_1h;
@@ -533,6 +628,12 @@ impl TrafficCounter {
                 rows: build_rows(&sum_1h),
             },
             pressure,
+            restrictions: (window_1h.total() > 0).then_some(RestrictionSnapshot {
+                sampled_at,
+                started_at,
+                window_15m,
+                window_1h,
+            }),
         })
     }
 }
@@ -542,7 +643,7 @@ pub struct FlightActivity {
     generation: u64,
     kind: usize,
     dispatched: AtomicBool,
-    restricted: AtomicBool,
+    restricted: Mutex<Option<(u64, usize)>>,
 }
 
 impl FlightActivity {
@@ -552,7 +653,7 @@ impl FlightActivity {
             generation,
             kind,
             dispatched: AtomicBool::new(false),
-            restricted: AtomicBool::new(false),
+            restricted: Mutex::new(None),
         }
     }
 
@@ -568,11 +669,45 @@ impl FlightActivity {
             .record(self.generation, self.kind, Counter::Attempts, 1);
     }
 
-    pub fn record_restricted_once(&self) {
-        if !self.restricted.swap(true, Ordering::Relaxed) {
-            self.counter
-                .record(self.generation, self.kind, Counter::Restricted, 1);
+    pub fn record_restricted_once(&self, server_minimum: bool, malformed: bool) {
+        // Count headers immediately, including cancelled bodies. Better evidence
+        // from the body reclassifies the original minute without a second sample.
+        let class = match (server_minimum, malformed) {
+            (true, _) => 2,
+            (false, true) => 1,
+            (false, false) => 0,
+        };
+        let Ok(mut seen) = self.restricted.lock() else {
+            return;
+        };
+        if seen.is_some_and(|(_, prior)| prior >= class) || self.kind >= KIND_COUNT {
+            return;
         }
+        let Ok(mut state) = self.counter.state.lock() else {
+            return;
+        };
+        if state.generation != self.generation {
+            return;
+        }
+        state.rotate_to(Instant::now());
+        let minute = seen.map_or(state.head_minute, |(minute, _)| minute);
+        if state.head_minute - minute >= WINDOW_BUCKETS as u64 {
+            return;
+        }
+        let slot = (minute % WINDOW_BUCKETS as u64) as usize;
+        if let Some((_, prior)) = *seen {
+            state.restrictions[slot][prior] -= 1;
+        } else {
+            let total = &mut state.buckets[slot][self.kind][Counter::Restricted as usize];
+            if accumulate(total, 1) {
+                state.saturated = true;
+            }
+        }
+        if accumulate(&mut state.restrictions[slot][class], 1) {
+            state.saturated = true;
+        }
+        state.revision = state.revision.saturating_add(1);
+        *seen = Some((minute, class));
     }
 }
 
@@ -686,6 +821,41 @@ mod tests {
             )
             .unwrap();
         assert!(after_stale.window_1h.rows.is_empty());
+    }
+
+    #[test]
+    fn body_upgrades_original_restriction_minute_without_recounting_or_crossing_reset() {
+        let start = Instant::now();
+        let counter = Arc::new(TrafficCounter::new_at(0, start));
+        let flight = FlightActivity::new(Arc::clone(&counter), counter.generation(), 0);
+        let sample = |minute: u64| {
+            counter
+                .snapshot_at(
+                    start + Duration::from_secs(minute * 60),
+                    (minute * 60) as i64,
+                    "controller_protocol",
+                    &TEST_KINDS,
+                    PressureView::healthy(0),
+                )
+                .unwrap()
+        };
+        flight.record_restricted_once(false, false);
+        assert_eq!(sample(1).restrictions.unwrap().window_15m.bare_429, 1);
+        flight.record_restricted_once(false, true);
+        flight.record_restricted_once(true, true);
+        flight.record_restricted_once(false, true);
+        let snap = sample(15);
+        let split = snap.restrictions.unwrap();
+        assert_eq!(split.window_15m.total(), 0);
+        assert_eq!(split.window_1h.total(), 1);
+        assert_eq!(split.window_1h.server_minimum, 1);
+        assert_eq!(snap.window_1h.totals().restricted, 1);
+        assert!(sample(60).restrictions.is_none());
+        let stale = FlightActivity::new(Arc::clone(&counter), counter.generation(), 0);
+        stale.record_restricted_once(false, true);
+        counter.reset_at(3600, start + Duration::from_secs(3600));
+        stale.record_restricted_once(true, false);
+        assert!(sample(61).restrictions.is_none());
     }
 
     #[test]

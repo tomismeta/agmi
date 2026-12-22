@@ -143,7 +143,7 @@ impl AnswerServices<'_> {
     pub(super) fn lane_revision(&self) -> Result<String> {
         self.host.lane_revision(LaneId::Answer)
     }
-    pub(super) fn stage_targeted_pending(&mut self, key: PendingWorkKey) {
+    pub(super) fn stage_targeted_pending(&mut self, key: super::answer::PendingTarget) {
         self.host.stage_challenge(
             LaneId::Answer,
             crate::runtime::host::StagedChallengeKind::AnswerPending(key),
@@ -223,11 +223,19 @@ impl AnswerServices<'_> {
     pub(super) fn collect_answerloop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
         self.host.collect_answerloop(slot)
     }
-    pub(super) fn advance_answerloop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
-        self.host.advance_answerloop(slot)
+    pub(super) fn advance_answerloop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        input: super::answer::LoopInput<'_>,
+    ) -> Result<()> {
+        self.host.advance_answerloop(slot, input)
     }
-    pub(super) fn launch_pending_loop(&mut self, slot: &mut AnswerLoopSlot) -> Result<()> {
-        self.host.launch_answerloop(slot)
+    pub(super) fn launch_pending_loop(
+        &mut self,
+        slot: &mut AnswerLoopSlot,
+        input: super::answer::LoopInput<'_>,
+    ) -> Result<()> {
+        self.host.launch_answerloop(slot, input)
     }
     pub(super) fn observe_answerloop_challenge(
         &mut self,

@@ -579,6 +579,94 @@ fn retained_risk_and_old_unknown_do_not_hide_overdue_work() {
 }
 
 #[test]
+fn idle_identity_keeps_account_proof_without_refreshing_read_availability() {
+    let (config, options, mut status) = fixture();
+    status["hosted_identity"]["observed_at"] = json!(9819);
+    status["hosted_identity"]["last_verified_at"] = json!(9819);
+    status["reads"].as_array_mut().unwrap().push(json!({
+        "owner":"account","purpose":"identity","resource":"identity","status":200,
+        "state":"idle","last_success_at":9820
+    }));
+    let fresh = evaluate(&config, options, &status, 10000);
+    assert_eq!(
+        fresh["components"]["api"]["identity"]["read_availability"],
+        "ok"
+    );
+    status["reads"].as_array_mut().unwrap().last_mut().unwrap()["last_success_at"] = json!(9819);
+    let report = evaluate(&config, options, &status, 10000);
+    for key in ["healthy", "intervention", "operator_decision"] {
+        assert_eq!(report[key], fresh[key], "{key}");
+    }
+    assert_eq!(managed_health_wait(&report), managed_health_wait(&fresh));
+    let summary = summary_report(&report);
+    let mut compact = report.clone();
+    crate::doctor::compact_diagnostics_with_release_advisory(&mut compact);
+    enrich_status(&mut status, options, 10000);
+    compact_diagnostics(&mut status);
+    for data in [&report, &compact, &status, &summary] {
+        let id = &data["components"]["api"]["identity"];
+        assert_eq!(id["state"], "unknown");
+        assert_eq!(id["reasons"][0], "stale_read_evidence");
+        assert_eq!(id["read_availability"], "unknown");
+        assert_eq!(id["age_seconds"], 181);
+        assert_eq!(id["credential_validity"], "verified");
+        assert_eq!(id["credential_check_policy"], "on_demand");
+        assert_eq!(id["credential_checked_at"], 9819);
+        assert_eq!(id["credential_age_seconds"], 181);
+    }
+}
+
+#[test]
+fn identity_read_success_cannot_substitute_for_current_account_proof() {
+    let (config, options, mut status) = fixture();
+    status["reads"].as_array_mut().unwrap().push(json!({
+        "owner":"account","purpose":"identity","resource":"identity"
+    }));
+    status["hosted_identity_verified"] = json!(true);
+    status["hosted_identity"] = Value::Null;
+    let never = evaluate(&config, options, &status, 10000);
+    let id = &never["components"]["api"]["identity"];
+    assert_eq!(id["reasons"][0], "never_read");
+    assert_eq!(id["credential_validity"], "unknown");
+    assert!(id["credential_checked_at"].is_null());
+    for (proof, expected) in [
+        (Value::Null, "unknown"),
+        (json!({"status":"verified"}), "unknown"),
+        (
+            json!({"status":"verified","observed_at":10001,"last_verified_at":10001}),
+            "unknown",
+        ),
+        (
+            json!({"status":"unavailable","observed_at":10000,"last_verified_at":9819}),
+            "unknown",
+        ),
+        (json!({"status":"identity_mismatch"}), "identity_mismatch"),
+        (
+            json!({"status":"unavailable","last_verified_at":9819,"rejection":"authentication_failed"}),
+            "authentication_failed",
+        ),
+    ] {
+        status["hosted_identity"] = proof;
+        for (time, availability) in [(9819, "unknown"), (10000, "ok")] {
+            let row = status["reads"].as_array_mut().unwrap().last_mut().unwrap();
+            row["last_success_at"] = json!(time);
+            let report = evaluate(&config, options, &status, 10000);
+            let id = &report["components"]["api"]["identity"];
+            assert_eq!(id["read_availability"], availability);
+            assert_eq!(id["credential_validity"], expected);
+        }
+    }
+    status["hosted_identity"] =
+        json!({"status":"verified","observed_at":9819,"last_verified_at":9819});
+    status["identity_matches_config"] = json!(false);
+    let report = evaluate(&config, options, &status, 10000);
+    assert_eq!(
+        report["components"]["api"]["identity"]["credential_validity"],
+        "identity_mismatch"
+    );
+}
+
+#[test]
 fn identity_unknown_and_rejection_remain_distinct() {
     let (config, options, mut status) = fixture();
     for state in [

@@ -753,7 +753,7 @@ enum RecoveryCommand {
         )]
         operation: Option<i64>,
         #[arg(
-            help = "Bulk-acknowledge either strictly historical unbound unknowns or dynamically retired 14d-404 bindings (capped at 500 per run)"
+            help = "Bulk-acknowledge strictly historical unbound unknowns or polling-retired bindings (binding age ≥14d; 404 streak 2/2, capped). Up to 500 per run"
         )]
         #[arg(
             long,
@@ -790,7 +790,7 @@ enum RecoveryCommand {
         #[arg(long)]
         unacknowledged: bool,
         #[arg(
-            help = "Hide dynamically retired 14d-404 bound operations from sample display (preserves all totals and replay fences)"
+            help = "Hide polling-retired bindings (binding age ≥14d; 404 streak 2/2, capped) from samples, preserving totals and replay fences"
         )]
         #[arg(long)]
         hide_retired: bool,

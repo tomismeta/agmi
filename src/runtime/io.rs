@@ -671,7 +671,13 @@ impl HostContext {
         );
         let flight_activity = self.flight_activity(activity_kind);
         let fence_token = protocol.capture_fence_token();
-        let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
+        let header_restrictions = if endpoint == Endpoint::ExplorerTx {
+            crate::protocol::HeaderRestrictionsSlot::with_header_ingest(Box::new(
+                self.store.public_header_ingest(),
+            ))
+        } else {
+            crate::protocol::HeaderRestrictionsSlot::new()
+        };
         let header_slot = header_restrictions.clone();
         let launch_order = self.next_causal_seq();
         let task = tokio::spawn(async move {
@@ -1347,7 +1353,6 @@ impl HostContext {
                         format!("{}:poll", lane.as_str())
                     };
                     self.record_ordinary_discovery_applied_with_phase(lane, now(), &phase)?;
-                    self.converge_phase_locked_challenge_deadline(lane)?;
                 }
                 Ok(Some((challenge, observation)))
             }

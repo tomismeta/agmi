@@ -914,6 +914,13 @@ impl PendingLaunch {
     pub fn start_with_launch_deadline(self, deadline: ExecutionDeadline) -> InferenceStart {
         self.start_inner(deadline, false, None)
     }
+    pub(crate) fn start_with_launch_deadline_before(
+        self,
+        deadline: ExecutionDeadline,
+        admit_before: std::time::Instant,
+    ) -> InferenceStart {
+        self.start_inner(deadline, false, Some(admit_before))
+    }
     fn start_inner(
         self,
         deadline: ExecutionDeadline,

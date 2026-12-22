@@ -557,7 +557,8 @@ async fn answerloop_hot_reload_disable_mid_loop_retires_cleanly_without_sending(
     .await
     .unwrap();
     assert!(slot.pending_slot().is_some());
-    slot.launch_pending(&mut host).unwrap();
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &obs))
+        .unwrap();
     assert!(slot.busy(), "Slot 0 must now be Running");
 
     let mut disabled = host.ctx.config.clone();
@@ -644,9 +645,11 @@ async fn answerloop_off_restart_on_cannot_revive_retired_winner_or_reused_retry(
         while slot.occupied() {
             host.collect_answerloop(&mut slot).unwrap();
             if slot.pending_slot().is_some() {
-                slot.launch_pending(&mut host).unwrap();
+                slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &obs))
+                    .unwrap();
             } else {
-                host.advance_answerloop(&mut slot).unwrap();
+                host.advance_answerloop(&mut slot, LoopInput::Cached(&challenge, &obs))
+                    .unwrap();
             }
             tokio::task::yield_now().await;
         }
@@ -1358,7 +1361,8 @@ print(json.dumps({{
         slot.pending_slot().is_some(),
         "pending slot must stay alive within run_deadline_at despite exceeding slot_timeout_seconds"
     );
-    slot.launch_pending(&mut host).unwrap();
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &obs))
+        .unwrap();
     assert!(slot.busy(), "Slot 0 must now be Running");
 
     let slots_at_launch = host.ctx.store.answerloop_slots(op_id).unwrap();
@@ -1565,11 +1569,14 @@ n = 0
 if os.path.exists(counter_path):
     with open(counter_path) as f:
         n = int(f.read().strip() or "0")
-if n == 0:
-    time.sleep(1.3)
+# Signal launch, not completion: ordinary discovery can refresh the challenge
+# during the slow first pitch, before the targeted read is needed.
 n += 1
-with open(counter_path, "w") as f:
+with open(counter_path + ".next", "w") as f:
     f.write(str(n))
+os.replace(counter_path + ".next", counter_path)
+if n == 1:
+    time.sleep(1.3)
 
 payload = json.loads(raw)
 prompt = payload.get("prompt", "")
@@ -1658,7 +1665,6 @@ print(json.dumps({{
 
     let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
     let submit_count = Arc::new(AtomicUsize::new(0));
-    let outage_503s = Arc::new(AtomicUsize::new(0));
     let post_outage_challenge_checks = Arc::new(AtomicUsize::new(0));
     let post_outage_identity_checks = Arc::new(AtomicUsize::new(0));
     let address = host.ctx.config.network.address.clone();
@@ -1666,11 +1672,13 @@ print(json.dumps({{
     let counter_for_server = counter.clone();
     let submitted_srv = Arc::clone(&submitted);
     let submit_count_srv = Arc::clone(&submit_count);
-    let outage_503s_srv = Arc::clone(&outage_503s);
     let post_chal_srv = Arc::clone(&post_outage_challenge_checks);
     let post_id_srv = Arc::clone(&post_outage_identity_checks);
 
     let server = tokio::spawn(async move {
+        let mut rejected_challenge = false;
+        let mut rejected_identity = false;
+        let mut refreshed = false;
         loop {
             let Ok((stream, req)) =
                 tokio::time::timeout(Duration::from_secs(12), accept_full(&listener)).await
@@ -1681,8 +1689,8 @@ print(json.dumps({{
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0);
-            let in_outage = (1..5).contains(&calls);
             let first_line = req.lines().next().unwrap_or("");
+            let challenge = first_line.contains("/challenge");
             if first_line.starts_with("POST ") {
                 if let Some((_, body)) = req.split_once("\r\n\r\n")
                     && let Ok(val) = serde_json::from_str::<Value>(body)
@@ -1702,8 +1710,11 @@ print(json.dumps({{
                     }),
                 )
                 .await;
-            } else if in_outage {
-                outage_503s_srv.fetch_add(1, Ordering::SeqCst);
+            } else if calls >= 1
+                && ((challenge && !rejected_challenge) || (!challenge && !rejected_identity))
+            {
+                rejected_challenge |= challenge;
+                rejected_identity |= !challenge;
                 reply(
                     stream,
                     503,
@@ -1711,8 +1722,12 @@ print(json.dumps({{
                     json!({"ok": false, "error": "upstream_outage"}),
                 )
                 .await;
-            } else if first_line.contains("/challenge") {
-                if calls >= 5 {
+            } else if challenge {
+                if rejected_challenge && !refreshed {
+                    assert_eq!(calls, 1, "no new inference until challenge recovery");
+                    refreshed = true;
+                }
+                if calls >= 5 && refreshed {
                     post_chal_srv.fetch_add(1, Ordering::SeqCst);
                 }
                 reply(
@@ -1729,7 +1744,7 @@ print(json.dumps({{
                 )
                 .await;
             } else {
-                if calls >= 5 {
+                if calls >= 1 {
                     post_id_srv.fetch_add(1, Ordering::SeqCst);
                 }
                 reply(
@@ -1791,9 +1806,9 @@ print(json.dumps({{
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_older_epoch() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn rotation_fixture(
+    listener: &tokio::net::TcpListener,
+) -> (tempfile::TempDir, HostAccess, watch::Sender<bool>) {
     let addr = listener.local_addr().unwrap();
     let mut config = Config::default();
     config.network.base_url = format!("http://{addr}");
@@ -1813,7 +1828,7 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
         run_timeout_seconds: Some(120),
         ..AnswerLoopConfig::default()
     });
-    let (temp, mut host, _stop) = fixture_with(config);
+    let (temp, mut host, stop) = fixture_with(config);
     let counter = temp.path().join("calls.txt");
     let release = temp.path().join("release");
     let exe = write_fake_solver(temp.path(), &counter, Some(&release));
@@ -1828,8 +1843,126 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
         .store
         .runtime_state(&host.ctx.config, false)
         .unwrap();
+    identity_fixture(&mut host, listener).await;
+    (temp, host, stop)
+}
 
-    identity_fixture(&mut host, &listener).await;
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_waits_for_refresh_before_spending_on_a_rotated_prompt() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (temp, mut host, _stop) = rotation_fixture(&listener).await;
+    let counter = temp.path().join("calls.txt");
+    std::fs::write(temp.path().join("release"), b"go").unwrap();
+    let lane = LaneId::Answer;
+    let obs = crate::runtime::host::tests::observation(&host, lane);
+    let words = vec!["burn".to_owned()];
+    let challenge = Challenge {
+        epoch: 42,
+        fingerprint: digest(serde_json::to_vec(&(42u64, &words, 10usize, 200usize)).unwrap()),
+        words,
+        answered: false,
+        min_chars: 10,
+        max_chars: 200,
+    };
+    let mut slot = AnswerLoopSlot::default();
+    let key = format!("42:{}", challenge.fingerprint);
+    assert!(
+        host.begin_answerloop(&mut slot, &challenge, &key, None, &obs)
+            .unwrap()
+    );
+    let op_id = slot.run.as_ref().unwrap().op.id;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.pending_slot().is_none() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut stale = obs.clone();
+    stale.admit_before = Instant::now();
+    let read_key = HostContext::discovery_key(lane);
+    host.store.fail_read(&read_key, 60, 60, 0).unwrap();
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &stale))
+        .unwrap();
+    assert!(slot.pending_slot().is_some());
+    assert!(!host.has_staged_challenge(lane));
+    assert!(
+        host.store.answerloop_slots(op_id).unwrap()[0]
+            .launch_at
+            .is_none()
+    );
+    host.store.reset_read(&read_key).unwrap();
+
+    slot.launch_pending(&mut host, LoopInput::Reading).unwrap();
+    assert!(slot.pending_slot().is_some());
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &obs))
+        .unwrap();
+    assert!(slot.busy());
+    assert!(!host.has_staged_challenge(lane));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.busy() {
+            host.collect_answerloop(&mut slot).unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The ordinary poll is far in the future. The occupied loop must stage a
+    // targeted read instead of reserving the next pitch on expired evidence.
+    host.store.defer(lane, 3600).unwrap();
+    host.lanes.answer =
+        crate::runtime::answer::AnswerLane::with_loop_for_test(slot, challenge, stale);
+    host.store.fail_read(&read_key, 60, 60, 0).unwrap();
+    host.lanes
+        .answer
+        .plan(&mut AnswerServices::new(&mut host.ctx))
+        .unwrap();
+    assert!(!host.has_staged_challenge(lane));
+    assert_eq!(host.store.answerloop_slots(op_id).unwrap().len(), 1);
+    host.store.reset_read(&read_key).unwrap();
+    host.lanes
+        .answer
+        .plan(&mut AnswerServices::new(&mut host.ctx))
+        .unwrap();
+    assert_eq!(host.store.answerloop_slots(op_id).unwrap().len(), 1);
+    host.flush_staged_ordinary_challenge().unwrap();
+    assert!(host.lanes.answer.has_read());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (stream, req) = accept_full(&listener).await;
+        assert!(req.lines().next().unwrap().contains("/challenge"));
+        reply(
+            stream,
+            200,
+            None,
+            json!({"epoch":42,"words":["new"],"min_chars":10,"max_chars":200,"answered":false}),
+        )
+        .await;
+        while host.lanes.answer.has_read() {
+            host.collect().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!host.lanes.answer.answerloop_occupied());
+    let op = host.store.operation(op_id).unwrap().unwrap();
+    assert_eq!(op.state, "discarded");
+    assert!(op.payload.is_none());
+    assert_eq!(host.store.answerloop_slots(op_id).unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(counter).unwrap(), "1");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_older_epoch() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (temp, mut host, _stop) = rotation_fixture(&listener).await;
+    let counter = temp.path().join("calls.txt");
+    let release = temp.path().join("release");
     let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);
     let challenge = Challenge {
         epoch: 42,
@@ -1916,7 +2049,8 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
     })
     .await
     .unwrap();
-    slot.launch_pending(&mut host).unwrap();
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge_43, &obs2))
+        .unwrap();
     assert!(slot.busy());
 
     let answered_43 = Challenge {
@@ -1930,7 +2064,8 @@ async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_ol
     tokio::time::timeout(Duration::from_secs(5), async {
         while slot.occupied() {
             host.collect_answerloop(&mut slot).unwrap();
-            host.advance_answerloop(&mut slot).unwrap();
+            host.advance_answerloop(&mut slot, LoopInput::Missing)
+                .unwrap();
             tokio::task::yield_now().await;
         }
     })
@@ -2067,7 +2202,8 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
             id_policy,
         )
         .unwrap();
-    slot.launch_pending(&mut host).unwrap();
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &obs))
+        .unwrap();
     assert!(
         !slot.busy() && slot.pending_slot().is_some(),
         "authoritative 401 rejection must fence AnswerLoop slot launch"
@@ -2078,7 +2214,8 @@ async fn answerloop_401_rejection_fences_launch_and_pending_telemetry_projects_a
         .store
         .complete_identity_read(Some(200), None, HostedIdentityOutcome::Verified, id_policy)
         .unwrap();
-    slot.launch_pending(&mut host).unwrap();
+    slot.launch_pending(&mut host, LoopInput::Cached(&challenge, &obs))
+        .unwrap();
     assert!(slot.busy(), "verified identity must allow slot launch");
 
     let status_running = host.ctx.store.status(&host.ctx.config).unwrap();

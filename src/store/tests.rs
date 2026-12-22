@@ -1930,6 +1930,44 @@ fn historical_allowance_never_weakens_policy_floors_or_binding_evidence() {
 }
 
 #[test]
+fn cancelled_read_preserves_denial_but_unusable_200_replaces_it() {
+    let (_temp, config) = fixture();
+    let store = Store::open(&config).unwrap();
+    let key = ReadKey::Discovery {
+        lane: LaneId::Answer,
+        source: DiscoverySource::Challenge,
+    };
+    assert!(store.read_started(&key).unwrap());
+    store
+        .read_finished(&key, Some(401), Some("authentication_rejected"))
+        .unwrap();
+    store.fail_read(&key, 1, 1, 0).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE read_state SET local_next_at=0 WHERE owner='answer' AND purpose='discovery'",
+            [],
+        )
+        .unwrap();
+    assert!(store.read_started(&key).unwrap());
+    store.cancel_read(&key).unwrap();
+    let cancelled = store.reads_projection().unwrap();
+    let row = &cancelled["reads"][0];
+    assert_eq!(row["status"], 401);
+    assert_eq!(row["failure_category"], "authentication_rejected");
+
+    assert!(store.read_started(&key).unwrap());
+    store.read_finished(&key, Some(200), None).unwrap();
+    store.fail_read(&key, 1, 1, 0).unwrap();
+    let failed = store.reads_projection().unwrap();
+    let row = &failed["reads"][0];
+    assert_eq!(row["status"], 200);
+    assert_eq!(row["failures"], 2);
+    assert_eq!(row["failure_category"], "unusable_response");
+    assert!(row["last_success_at"].is_null());
+}
+
+#[test]
 fn read_diagnostics_distinguish_http_success_from_usable_evidence_and_bound_codes() {
     let (_temp, config) = fixture();
     let store = Store::open(&config).unwrap();
@@ -4788,6 +4826,144 @@ fn unchanged_observation_retains_transition_age_and_private_candidates() {
 }
 
 #[test]
+fn old_attempted_judge_is_acknowledgeable_history_not_remote_settlement() {
+    let (_temp, mut config, mut store) = participation_fixture();
+    config
+        .capabilities
+        .judge
+        .participation
+        .max_unresolved_operations = CountLimit::Unbounded;
+    observe(&store, 100, false).unwrap();
+    observe_read_only_lanes(&store).unwrap();
+    store
+        .record_identity_outcome(HostedIdentityOutcome::Verified)
+        .unwrap();
+    store.runtime_state(&config, false).unwrap();
+    let at = now();
+    let stamp = AdmissionStampSnapshot {
+        account_generation: store.control().unwrap().generation,
+        lane_control_revision: store.lane_control(LaneId::Judge).unwrap().control_revision,
+        authority_epoch: 1,
+        lane_config_revision: config.lane_revision(LaneId::Judge).unwrap(),
+    };
+    store
+        .db
+        .execute(
+            "INSERT INTO operations(kind,work_key,state,request,revision,generation,created_at,updated_at)
+             VALUES ('judge','assignment','unknown','{\"solver\":{\"epoch\":98}}',?1,1,?2,?2)",
+            params![stamp.lane_config_revision, at - 2 * 86_400],
+        )
+        .unwrap();
+    let id = store.db.last_insert_rowid();
+    let inventory = json!({
+        "source":"validated_assignment_inventory","observed_at":at,"valid_until":at+300,
+        "completeness":"complete","negative_proof":"single_page_request_start",
+        "observed_opportunities":1,"eligible_candidates":0,"locally_judgeable":false,
+        "exclusions":{"already_attempted":1},"excluded_work_truncated":false,
+        "excluded_work":[{"work_key":"assignment","reason":"already_attempted"}]
+    });
+    store
+        .record_lane_participation(LaneId::Judge, &stamp, &inventory)
+        .unwrap();
+    let status = store.status(&config).unwrap();
+    let pending = &status["pending_work"][0];
+    assert_eq!(pending["historical_unbound_unknown"], true);
+    assert_eq!(pending["nonblocking_for_fresh_work"], true);
+    assert_eq!(pending["settlement_window_closed"], false);
+    assert_eq!(
+        status["work"]["judge"]["next_action"],
+        "observe_assignments"
+    );
+    let health =
+        crate::health::evaluate(&config, crate::health::Options::default(), &status, now());
+    assert_eq!(health["components"]["judge"]["state"], "ok");
+    assert_eq!(health["risk"]["attention_required"], true);
+    let triage = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage["buckets"]["historical_unbound_unacknowledged"]["count"],
+        1
+    );
+    let plan = store
+        .preselect_historical_ack_plan(&config, None, None)
+        .unwrap();
+    for (field, value) in [
+        ("completeness", json!("bounded_partial")),
+        ("negative_proof", Value::Null),
+        ("assessment_reason", json!("assessment_pending")),
+        ("observed_at", json!(at + 120)),
+        ("observed_at", json!(at - 2 * 86_400)),
+        ("valid_until", json!(at)),
+        ("excluded_work_truncated", json!(true)),
+        ("eligible_candidates", json!(1)),
+        ("locally_judgeable", json!(true)),
+        ("exclusions", json!({"configured_exclusion":1})),
+        ("observed_opportunities", json!(2)),
+        ("excluded_work", json!([])),
+    ] {
+        let mut bad = inventory.clone();
+        bad[field] = value;
+        store
+            .record_lane_participation(LaneId::Judge, &stamp, &bad)
+            .unwrap();
+        let preview = store
+            .preview_acknowledge_historical_batch(&config, None, None)
+            .unwrap();
+        assert_eq!(preview["selected_count"], 0, "{bad}");
+    }
+    let mut duplicate = inventory.clone();
+    duplicate["observed_opportunities"] = json!(2);
+    duplicate["exclusions"] = json!({"already_attempted":2});
+    duplicate["excluded_work"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"work_key":"ASSIGNMENT","reason":"already_attempted"}));
+    store
+        .record_lane_participation(LaneId::Judge, &stamp, &duplicate)
+        .unwrap();
+    assert_eq!(
+        store.uncertainty_triage(&config).unwrap()["buckets"]["current_unbound"]["count"],
+        1
+    );
+    assert!(
+        store
+            .acknowledge_historical_batch_with_plan(&config, None, None, plan)
+            .is_err()
+    );
+    store
+        .record_lane_participation(LaneId::Judge, &stamp, &inventory)
+        .unwrap();
+    let ack = store
+        .acknowledge_historical_batch(&config, None, None)
+        .unwrap();
+    assert_eq!(ack["operation_ids"], json!([id]));
+    assert_eq!(ack["replay_authorized"], false);
+    assert_eq!(store.operation(id).unwrap().unwrap().state, "unknown");
+    assert!(store.routing_busy(&config).unwrap());
+    let triage = store.uncertainty_triage(&config).unwrap();
+    assert_eq!(
+        triage["buckets"]["historical_unbound_acknowledged"]["count"],
+        1
+    );
+
+    let mut current = inventory;
+    current["exclusions"] = json!({"model_retry_cooldown":1});
+    current["excluded_work"][0]["reason"] = json!("model_retry_cooldown");
+    store
+        .record_lane_participation(LaneId::Judge, &stamp, &current)
+        .unwrap();
+    let status = store.status(&config).unwrap();
+    assert_eq!(
+        status["pending_work"][0]["historical_unbound_unknown"],
+        false
+    );
+    assert_eq!(status["work"]["judge"]["same_assignment_unknown"], true);
+    assert_eq!(
+        status["pending_work_totals"]["historical_acknowledged_unknown"],
+        0
+    );
+}
+
+#[test]
 fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger() {
     let (_temp, config, mut store) = participation_fixture();
     store.set_authority_epoch(1).unwrap();
@@ -5198,6 +5374,13 @@ fn c11_c12_c3_read_time_projections_and_operator_ack_preserve_immutable_ledger()
         "settlement_window_closed"
     );
     let triage_c3 = store.uncertainty_triage(&config).unwrap();
+    let summary = &status_c3["uncertainty_summary"];
+    assert_eq!(*summary, triage_c3["uncertainty_summary"]);
+    assert_eq!(summary["settlement_window_closed"], 1);
+    assert_eq!(
+        summary["active_awaiting_checkpoint"],
+        triage_c3["buckets"]["awaiting_checkpoint"]["count"]
+    );
     let bucket_c3 = &triage_c3["buckets"]["settlement_window_closed"];
     assert_eq!(bucket_c3["settlement_window_closed"], true);
     assert_eq!(bucket_c3["automatic_eligible"], false);
@@ -6787,7 +6970,7 @@ fn binding_at_handles_absent_parent_retries_atomic_rename_and_fails_closed_on_ha
 }
 
 #[test]
-fn bulk_ack_triage_and_routing_agree_under_global_pause_and_sparse_history() {
+fn bulk_ack_and_triage_preserve_the_routing_fence_under_pause_and_sparse_history() {
     let (_temp, mut config, _path) = doctor_fixture();
     config.capabilities.answer.mode = Mode::Active;
     config.capabilities.judge.mode = Mode::Active;
@@ -6861,13 +7044,13 @@ fn bulk_ack_triage_and_routing_agree_under_global_pause_and_sparse_history() {
     let preview_paused = store
         .preview_acknowledge_historical_batch(&config, Some(LaneId::Answer), None)
         .unwrap();
-    assert_eq!(preview_paused["selected_count"], 0);
+    assert_eq!(preview_paused["operation_ids"], json!([old_answer.id]));
     let triage_paused = store.uncertainty_triage(&config).unwrap();
     assert_eq!(
         triage_paused["buckets"]["historical_unbound_unacknowledged"]["count"],
-        0
+        1
     );
-    assert_eq!(triage_paused["buckets"]["current_unbound"]["count"], 1);
+    assert_eq!(triage_paused["buckets"]["current_unbound"]["count"], 0);
     assert!(store.routing_busy(&config).unwrap());
 
     let ts_old = now() - 7200;
@@ -6889,7 +7072,7 @@ fn bulk_ack_triage_and_routing_agree_under_global_pause_and_sparse_history() {
     assert_eq!(
         preview_accepted_while_paused["operation_ids"],
         json!([old_answer.id]),
-        "global pause must not mask permanent answer_already_accepted ineligibility"
+        "an accepted sibling must not change historical acknowledgment eligibility"
     );
     let triage_accepted = store.uncertainty_triage(&config).unwrap();
     assert_eq!(

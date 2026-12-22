@@ -1,11 +1,11 @@
-use crate::decision::circuit_breaker::{AIMD_MAX_LIMIT, ObservationKind, SCOPE_CLASS};
+use crate::decision::circuit_breaker::{AIMD_MAX_LIMIT, ObservationKind};
 use crate::decision::origin_routing as kernel;
 use crate::net::circuit_breaker::{CircuitBreakerSet, ReserveDecision};
 use anyhow::{Result, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -856,7 +856,6 @@ pub(crate) struct BreakerLease {
     probe_origin: usize,
     sent: bool,
     had_prior_transport_loss: bool,
-    settled: bool,
 }
 
 impl BreakerLease {
@@ -867,14 +866,25 @@ impl BreakerLease {
     pub(crate) fn mark_transport_loss(&mut self) {
         self.had_prior_transport_loss = true;
     }
+
+    fn settle_class_valid(mut self) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.router_token == self.router_token
+        {
+            guard.breakers.settle_class_semantic_valid(
+                Instant::now(),
+                self.breaker_generation,
+                self.start_seq,
+                self.probe_owner,
+                self.endpoint_class_id,
+            );
+        }
+        self.acquired_mask = 0;
+    }
 }
 
 impl Drop for BreakerLease {
     fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        self.settled = true;
         let Some(owner) = self.probe_owner else {
             return;
         };
@@ -897,61 +907,67 @@ impl Drop for BreakerLease {
     }
 }
 
+// Shared consumers can accept the same physical response. Only the first acceptance
+// or the last unvalidated drop owns its route, window sample and optional class probe.
 pub(crate) struct ClassSettlement {
-    state: Arc<Mutex<RouterState>>,
-    router_token: u64,
-    breaker_generation: u64,
-    start_seq: u64,
-    probe_owner: Option<u64>,
-    remaining_class_mask: u8,
-    probe_origin: usize,
-    endpoint_class_id: usize,
-    settled: AtomicBool,
+    router: Arc<OriginRouter>,
+    pending: Mutex<Option<(AttemptPlan, Option<BreakerLease>)>>,
+    origin: usize,
+    elapsed_ms: u64,
+    outage: Option<OriginFailure>,
+    probe_outage: Option<OriginFailure>,
 }
 
 impl ClassSettlement {
+    pub(crate) fn new(
+        router: Arc<OriginRouter>,
+        plan: AttemptPlan,
+        class: Option<BreakerLease>,
+        origin: usize,
+        elapsed_ms: u64,
+        outage: Option<OriginFailure>,
+        probe_outage: Option<OriginFailure>,
+    ) -> Self {
+        Self {
+            router,
+            pending: Mutex::new(Some((plan, class))),
+            origin,
+            elapsed_ms,
+            outage,
+            probe_outage,
+        }
+    }
+
     pub(crate) fn mark_valid(&self) {
-        if self.settled.swap(true, Ordering::AcqRel) {
+        self.finish(true);
+    }
+
+    fn finish(&self, valid: bool) {
+        let Some((mut plan, class)) = self.pending.lock().ok().and_then(|mut slot| slot.take())
+        else {
             return;
-        }
-        if let Ok(mut guard) = self.state.lock()
-            && guard.router_token == self.router_token
-        {
-            guard.breakers.settle_class_semantic_valid(
-                Instant::now(),
-                self.breaker_generation,
-                self.start_seq,
-                self.probe_owner,
-                self.endpoint_class_id,
-            );
-        }
+        };
+        let outcome = if valid {
+            if let Some(lease) = class {
+                lease.settle_class_valid();
+            }
+            let failed_over = plan.attempted_fallback();
+            self.router
+                .record_success(&mut plan, self.origin, failed_over, self.outage);
+            WindowOutcome::Success
+        } else {
+            self.router
+                .record_unusable_completion(&mut plan, self.probe_outage);
+            WindowOutcome::Failure(WindowFailureReason::UnusableHttp)
+        };
+        self.router
+            .record_window_outcome(self.origin, outcome, Some(self.elapsed_ms));
     }
 }
 
 impl Drop for ClassSettlement {
     fn drop(&mut self) {
-        if self.settled.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if (self.remaining_class_mask & SCOPE_CLASS) == 0 {
-            return;
-        }
-        let Some(owner) = self.probe_owner else {
-            return;
-        };
-        if let Ok(mut guard) = self.state.lock()
-            && guard.router_token == self.router_token
-        {
-            guard.breakers.release_acquired_scopes(
-                Instant::now(),
-                self.breaker_generation,
-                owner,
-                SCOPE_CLASS,
-                self.probe_origin,
-                self.endpoint_class_id,
-                true,
-            );
-        }
+        self.finish(false);
     }
 }
 
@@ -1215,7 +1231,6 @@ impl OriginRouter {
                 probe_origin,
                 sent: false,
                 had_prior_transport_loss: false,
-                settled: false,
             }),
             router_token: self.router_token,
             #[cfg(test)]
@@ -1229,7 +1244,7 @@ impl OriginRouter {
         origin_index: usize,
     ) {
         lease.mark_transport_loss();
-        if lease.settled || lease.router_token != self.router_token {
+        if lease.router_token != self.router_token {
             return;
         }
         if let Ok(mut guard) = self.state.lock()
@@ -1247,16 +1262,12 @@ impl OriginRouter {
 
     pub(crate) fn settle_breaker_transport(
         &self,
-        lease: Option<&mut BreakerLease>,
+        lease: Option<BreakerLease>,
         origin_index: usize,
         kind: ObservationKind,
         restricted: bool,
-    ) -> Option<ClassSettlement> {
-        let lease = lease?;
-        if lease.settled {
-            return None;
-        }
-        lease.settled = true;
+    ) -> Option<BreakerLease> {
+        let mut lease = lease?;
         if lease.router_token != self.router_token {
             return None;
         }
@@ -1266,7 +1277,8 @@ impl OriginRouter {
         if guard.router_token != self.router_token || self.router_epoch != guard.router_epoch {
             return None;
         }
-        let remaining_class_mask = guard.breakers.settle_transport_outcome(
+        // Transport has settled all but the unresolved semantic class, if any.
+        lease.acquired_mask = guard.breakers.settle_transport_outcome(
             Instant::now(),
             lease.breaker_generation,
             lease.start_seq,
@@ -1278,21 +1290,7 @@ impl OriginRouter {
             restricted,
             lease.had_prior_transport_loss,
         );
-        if !restricted && kind == ObservationKind::Http2xxUnresolved {
-            Some(ClassSettlement {
-                state: Arc::clone(&self.state),
-                router_token: self.router_token,
-                breaker_generation: lease.breaker_generation,
-                start_seq: lease.start_seq,
-                probe_owner: lease.probe_owner,
-                remaining_class_mask,
-                probe_origin: origin_index,
-                endpoint_class_id: lease.endpoint_class_id,
-                settled: AtomicBool::new(false),
-            })
-        } else {
-            None
-        }
+        (!restricted && kind == ObservationKind::Http2xxUnresolved).then_some(lease)
     }
 
     pub fn lease_is_current(&self, lease: &RouteLease) -> bool {

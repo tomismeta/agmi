@@ -16,9 +16,27 @@ impl AnswerInputMatch {
     }
 }
 
+pub(in crate::runtime) enum PendingTarget {
+    Model(PendingWorkKey),
+    Loop(i64),
+}
+impl PendingTarget {
+    pub(super) fn operation_id(&self) -> i64 {
+        match self {
+            Self::Model(key) => key.operation.operation_id,
+            Self::Loop(id) => *id,
+        }
+    }
+}
 pub(in crate::runtime) enum Target {
     Prepared(Box<Operation>),
-    Pending(PendingWorkKey),
+    Pending(PendingTarget),
+}
+#[derive(Clone, Copy)]
+pub(super) enum LoopInput<'a> {
+    Reading,
+    Missing,
+    Cached(&'a Challenge, &'a Observation),
 }
 struct CachedChallengeHint {
     challenge: Challenge,
@@ -41,6 +59,21 @@ impl AnswerLane {
     pub(in crate::runtime) fn with_model_for_test(model: AnswerModelSlot) -> Self {
         Self {
             model,
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
+    pub(in crate::runtime) fn with_loop_for_test(
+        answerloop: AnswerLoopSlot,
+        challenge: Challenge,
+        observation: Observation,
+    ) -> Self {
+        Self {
+            answerloop,
+            observed: Some(CachedChallengeHint {
+                challenge,
+                observation,
+            }),
             ..Self::default()
         }
     }
@@ -210,8 +243,8 @@ impl AnswerLane {
                 };
                 self.emit_ready_from_proof(services, &op, proof)?;
             }
-            Target::Pending(key) => {
-                self.revalidate_pending(services, &challenge, observation.clone(), Some(&key))?;
+            Target::Pending(target) => {
+                self.finish_pending_read(services, target, &challenge, &observation)?;
                 if services.observation_current(&observation)? {
                     self.observed = Some(CachedChallengeHint {
                         challenge,
@@ -281,6 +314,23 @@ impl AnswerLane {
         Ok(())
     }
 
+    fn finish_pending_read(
+        &mut self,
+        services: &mut AnswerServices<'_>,
+        target: PendingTarget,
+        challenge: &Challenge,
+        observation: &Observation,
+    ) -> Result<()> {
+        match target {
+            PendingTarget::Model(key) => {
+                self.revalidate_pending(services, challenge, observation.clone(), Some(&key))
+            }
+            PendingTarget::Loop(_) => {
+                services.observe_answerloop_challenge(&mut self.answerloop, challenge)
+            }
+        }
+    }
+
     fn revalidate_pending(
         &mut self,
         services: &mut AnswerServices<'_>,
@@ -334,6 +384,11 @@ impl AnswerLane {
             self.ready = None;
         }
         if self.answerloop.occupied() {
+            let input = match &self.observed {
+                _ if self.read.is_some() => LoopInput::Reading,
+                Some(hint) => LoopInput::Cached(&hint.challenge, &hint.observation),
+                None => LoopInput::Missing,
+            };
             if let Some(key) = self.answerloop.pending_slot() {
                 if services.config().mode == Mode::Off || !services.answerloop_enabled() {
                     services.retire_pending_loop(
@@ -343,14 +398,14 @@ impl AnswerLane {
                         true,
                     )?;
                 } else if services.active()? {
-                    services.launch_pending_loop(&mut self.answerloop)?;
+                    services.launch_pending_loop(&mut self.answerloop, input)?;
                 }
             }
             if self.answerloop.occupied()
                 && self.answerloop.pending_slot().is_none()
                 && !self.answerloop.busy()
             {
-                services.advance_answerloop(&mut self.answerloop)?;
+                services.advance_answerloop(&mut self.answerloop, input)?;
             }
         }
         if self.model.pending_work().is_some() {
@@ -378,7 +433,7 @@ impl AnswerLane {
                         crate::runtime::host::FreshTarget::Pending,
                     ) && !services.discovery_backed_off()?
                     {
-                        services.stage_targeted_pending(key);
+                        services.stage_targeted_pending(PendingTarget::Model(key));
                     }
                 }
             }
@@ -560,12 +615,12 @@ impl AnswerLane {
                                 };
                                 record(self.emit_ready_from_proof(services, &op, proof));
                             }
-                            Target::Pending(key) => {
-                                record(self.revalidate_pending(
+                            Target::Pending(target) => {
+                                record(self.finish_pending_read(
                                     services,
+                                    target,
                                     &challenge,
-                                    observation.clone(),
-                                    Some(&key),
+                                    &observation,
                                 ));
                                 if services.observation_current(&observation).unwrap_or(false) {
                                     self.observed = Some(CachedChallengeHint {

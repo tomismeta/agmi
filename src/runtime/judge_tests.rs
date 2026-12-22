@@ -444,23 +444,23 @@ async fn partial_retries_preserve_inventory_failure_and_can_continue_paging() {
         .iter()
         .find(|read| read["owner"] == "judge" && read["purpose"] == "discovery")
         .unwrap();
-    assert_eq!(discovery["failure_category"], "unusable_response");
+    // A usable page is not whole-inventory recovery, nor a failed HTTP attempt.
+    assert_eq!(discovery["status"], 200);
+    assert!(discovery["failure_category"].is_null());
+    assert_eq!(discovery["failures"], 1);
     assert!(discovery["last_success_at"].is_null());
     for (status, category) in [(None, Some("timeout")), (Some(200), None)] {
         tests::store(&mut runtime)
             .read_finished(&key, status, category)
             .unwrap();
-        let category: String = db
+        let recorded: Option<String> = db
             .query_row(
                 "SELECT failure_category FROM read_state WHERE owner='judge' AND purpose='discovery'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            category, "timeout",
-            "new failure replaces retained evidence"
-        );
+        assert_eq!(recorded.as_deref(), category);
     }
     assert!(
         lane.start_inventory(&mut GradeServices::new(&mut runtime), None)

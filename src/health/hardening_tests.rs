@@ -958,6 +958,8 @@ fn canonical_uncertainty_summary_matches_across_status_health_summary_and_triage
         "unresolved_effects": 3,
         "unresolved_model_attempts": 2,
         "awaiting_checkpoint_finality": 1,
+        "active_awaiting_checkpoint": 1,
+        "settlement_window_closed": 0,
         "total_tracked": 6,
     });
     assert_eq!(status["uncertainty_summary"], expected);
@@ -1537,6 +1539,9 @@ fn wave4_operational_disposition_reconciles_across_status_health_summary_reads_t
         "triage: {triage}"
     );
     assert_eq!(reads["operational_disposition"], expected, "reads: {reads}");
+    assert_eq!(triage["actionable_count"], 2, "overdue and unbound only");
+    assert_eq!(triage["retained_count"], 5);
+    assert_eq!(triage["active_background_bound_count"], 2);
     assert_eq!(
         expected["total"], status["uncertainty_summary"]["total_tracked"],
         "operational_disposition.total must match uncertainty_summary.total_tracked"
@@ -1719,7 +1724,12 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
                 "identity": {
                     "state": "unknown",
                     "reasons": ["stale_read_evidence", "extra_reason_2", "extra_reason_3"],
-                    "observed_at": 1_797_378_038_i64
+                    "observed_at": 1_797_378_038_i64,
+                    "age_seconds": 962,
+                    "read_availability": "unknown",
+                    "credential_validity": "authentication_failed",
+                    "credential_checked_at": 1_797_378_038_i64,
+                    "credential_age_seconds": 962
                 },
                 "lanes": {
                     "answer": {"state": "ok", "reasons": pad_reasons},
@@ -1812,6 +1822,11 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
     assert_eq!(big["hosted_identity"]["rejection"], "authentication_failed");
     assert_eq!(big["components"]["api"]["resources_truncated"], true);
     assert_eq!(big["components"]["api"]["identity"]["state"], "unknown");
+    let account = &big["components"]["api"]["identity"];
+    assert_eq!(account["read_availability"], "unknown");
+    assert_eq!(account["credential_validity"], "authentication_failed");
+    assert_eq!(account["credential_checked_at"], 1_797_378_038_i64);
+    assert_eq!(account["credential_age_seconds"], 962);
     assert_eq!(
         big["components"]["api"]["identity"]["reasons"],
         json!(["stale_read_evidence", "extra_reason_2"])

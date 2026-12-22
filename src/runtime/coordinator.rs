@@ -427,6 +427,7 @@ impl HostContext {
             .and_then(|error| error.downcast_ref::<crate::protocol::ReadFailure>())
             .map(|failure| failure.as_str());
         let mut deferred_error: Option<anyhow::Error> = None;
+        let mut class_settlement = None;
         let response = match result {
             Ok(hosted) => {
                 let restrictions = hosted.restrictions();
@@ -444,6 +445,7 @@ impl HostContext {
                     ));
                     None
                 } else {
+                    class_settlement = hosted.class_settlement;
                     Some(hosted.response)
                 }
             }
@@ -489,6 +491,9 @@ impl HostContext {
                     Some((&effect.account_gate, &effect.lane_gate)),
                 )?;
                 if semantic_usable {
+                    if let Some(settlement) = class_settlement {
+                        settlement.mark_valid();
+                    }
                     self.record_activity_for_gen(
                         effect.activity_generation,
                         effect.activity_kind,

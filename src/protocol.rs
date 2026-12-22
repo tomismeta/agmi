@@ -1043,7 +1043,7 @@ impl Protocol {
     fn finish_unusable_transport(
         router: &OriginRouter,
         attempt_plan: &mut crate::net::origins::AttemptPlan,
-        breaker_lease: Option<&mut crate::net::origins::BreakerLease>,
+        breaker_lease: Option<crate::net::origins::BreakerLease>,
         current_origin: usize,
         probe_primary_failure: Option<OriginFailure>,
         obs_kind: crate::decision::circuit_breaker::ObservationKind,
@@ -1090,7 +1090,6 @@ impl Protocol {
         if current_origin != 0 && !router.fence().secondary_attempt_allowed(plan.fence_token) {
             return Err(anyhow::Error::new(ReadFailure::Request));
         }
-        let mut visited_alternate = false;
         let mut last_outage_reason: Option<OriginFailure> = None;
         let mut probe_primary_failure: Option<OriginFailure> = None;
 
@@ -1189,14 +1188,13 @@ impl Protocol {
                             router.record_breaker_intermediate_outage(bl, current_origin);
                         }
                         last_outage_reason = Some(OriginFailure::HeaderTimeout);
-                        visited_alternate = true;
                         current_origin = next;
                         continue;
                     }
                     Self::finish_unusable_transport(
                         &router,
                         &mut attempt_plan,
-                        breaker_lease.as_mut(),
+                        breaker_lease,
                         current_origin,
                         probe_primary_failure,
                         crate::decision::circuit_breaker::ObservationKind::TransportOutage,
@@ -1262,7 +1260,6 @@ impl Protocol {
                                 router.record_breaker_intermediate_outage(bl, current_origin);
                             }
                             last_outage_reason = outage_reason;
-                            visited_alternate = true;
                             current_origin = next;
                             continue;
                         }
@@ -1279,7 +1276,7 @@ impl Protocol {
                             Self::finish_unusable_transport(
                                 &router,
                                 &mut attempt_plan,
-                                breaker_lease.as_mut(),
+                                breaker_lease,
                                 current_origin,
                                 probe_primary_failure,
                                 obs_kind,
@@ -1304,22 +1301,24 @@ impl Protocol {
             let header_restrictions =
                 transport::header_restrictions(&context, status, header_delay, observed_at);
             let has_header_restriction =
-                !header_restrictions.is_empty() || header_retry_after_invalid;
+                !header_restrictions.is_empty() || header_retry_after_invalid || status == 429;
             if has_header_restriction && let Some(activity) = &plan.activity {
-                activity.record_restricted_once();
+                activity.record_restricted_once(header_delay.is_some(), header_retry_after_invalid);
             }
             if let Some(slot) = &header_slot {
-                slot.record_with_fence(
-                    header_restrictions,
-                    router.fence(),
-                    header_retry_after_invalid,
-                );
+                slot.record_with_fence(header_restrictions, router.fence(), has_header_restriction);
+                if context.endpoint == Endpoint::ExplorerTx
+                    && has_header_restriction
+                    && header_delay.is_some()
+                {
+                    slot.persist_header()?;
+                }
             } else if has_header_restriction {
                 router.fence().note_restriction_received();
                 router.fence().acknowledge_restriction_drained();
             }
 
-            let assembled = |resp, class_settlement| {
+            let assembled = |resp| {
                 let completed_at = context.monotonic_completed_at();
                 HostedResponse {
                     context: context.clone(),
@@ -1328,19 +1327,16 @@ impl Protocol {
                     header_retry_after_invalid,
                     observed_at,
                     completed_at,
-                    class_settlement,
+                    class_settlement: None,
                 }
             };
             let unavailable = |failure| {
-                assembled(
-                    Response {
-                        status,
-                        body: Value::Null,
-                        retry_after_seconds: header_delay,
-                        read_failure: Some(failure),
-                    },
-                    None,
-                )
+                assembled(Response {
+                    status,
+                    body: Value::Null,
+                    retry_after_seconds: header_delay,
+                    read_failure: Some(failure),
+                })
             };
             let bytes = match Self::read_bounded_body(&mut response, deadline_at).await {
                 Ok(bytes) => bytes,
@@ -1357,7 +1353,7 @@ impl Protocol {
                     Self::finish_unusable_transport(
                         &router,
                         &mut attempt_plan,
-                        breaker_lease.as_mut(),
+                        breaker_lease,
                         current_origin,
                         probe_primary_failure,
                         crate::decision::circuit_breaker::ObservationKind::Other,
@@ -1410,7 +1406,6 @@ impl Protocol {
                     router.record_breaker_intermediate_outage(bl, current_origin);
                 }
                 last_outage_reason = Some(OriginFailure::EdgeUnavailable);
-                visited_alternate = true;
                 current_origin = next;
                 continue;
             }
@@ -1445,7 +1440,7 @@ impl Protocol {
                     Self::finish_unusable_transport(
                         &router,
                         &mut attempt_plan,
-                        breaker_lease.as_mut(),
+                        breaker_lease,
                         current_origin,
                         probe_primary_failure,
                         obs_kind,
@@ -1457,21 +1452,26 @@ impl Protocol {
                     return Ok(unavailable(failure));
                 }
             };
-            let mut hosted = assembled(
-                body.into_response(status, max_delay(header_delay, body_delay)),
-                None,
-            );
+            let mut hosted =
+                assembled(body.into_response(status, max_delay(header_delay, body_delay)));
             let discovered_restrictions = hosted.restrictions();
-            let has_any_restriction = has_header_restriction || !discovered_restrictions.is_empty();
-            if !discovered_restrictions.is_empty() {
+            let has_body_restriction =
+                !discovered_restrictions.is_empty() || body_retry_after_invalid;
+            let has_any_restriction = has_header_restriction || has_body_restriction;
+            if has_body_restriction {
                 if let Some(activity) = &plan.activity {
-                    activity.record_restricted_once();
+                    activity.record_restricted_once(
+                        discovered_restrictions
+                            .iter()
+                            .any(|item| item.server_minimum_seconds().is_some()),
+                        header_retry_after_invalid || body_retry_after_invalid,
+                    );
                 }
                 if let Some(slot) = &header_slot {
                     slot.record_with_fence(
                         discovered_restrictions,
                         router.fence(),
-                        header_retry_after_invalid,
+                        body_retry_after_invalid,
                     );
                 } else if !has_header_restriction {
                     router.fence().note_restriction_received();
@@ -1488,46 +1488,49 @@ impl Protocol {
                 && content_type_is_json(content_type.as_deref())
                 && hosted.response.read_failure.is_none()
                 && hosted.response.body.is_object();
+            let decoded_2xx =
+                (200..=299).contains(&status) && hosted.response.read_failure.is_none();
             let obs_kind = if has_any_restriction {
                 crate::decision::circuit_breaker::ObservationKind::Other
             } else if structured_503 {
                 crate::decision::circuit_breaker::ObservationKind::Structured503
             } else if matches!(http_outcome, routing_kernel::AttemptOutcome::EdgeOutageHttp) {
                 crate::decision::circuit_breaker::ObservationKind::TransportOutage
-            } else if (200..=299).contains(&status) && hosted.response.read_failure.is_none() {
+            } else if decoded_2xx {
                 crate::decision::circuit_breaker::ObservationKind::Http2xxUnresolved
             } else {
                 crate::decision::circuit_breaker::ObservationKind::Other
             };
-            hosted.class_settlement = router
-                .settle_breaker_transport(
-                    breaker_lease.as_mut(),
-                    current_origin,
-                    obs_kind,
-                    has_any_restriction,
-                )
-                .map(Arc::new);
-            let usable_origin_response =
-                (200..=299).contains(&status) && hosted.response.read_failure.is_none();
-            if !attempt_window_recorded {
+            let class = router.settle_breaker_transport(
+                breaker_lease,
+                current_origin,
+                obs_kind,
+                has_any_restriction,
+            );
+            if decoded_2xx {
                 let elapsed_ms = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let win_outcome = if usable_origin_response {
-                    crate::net::origins::WindowOutcome::Success
-                } else {
-                    crate::net::origins::WindowOutcome::Failure(
-                        crate::net::origins::WindowFailureReason::UnusableHttp,
-                    )
-                };
-                router.record_window_outcome(current_origin, win_outcome, Some(elapsed_ms));
-            }
-            if usable_origin_response {
-                router.record_success(
-                    &mut attempt_plan,
-                    current_origin,
-                    visited_alternate,
-                    last_outage_reason,
-                );
+                hosted.class_settlement =
+                    Some(Arc::new(crate::net::origins::ClassSettlement::new(
+                        router,
+                        attempt_plan,
+                        class,
+                        current_origin,
+                        elapsed_ms,
+                        last_outage_reason,
+                        probe_primary_failure,
+                    )));
             } else {
+                if !attempt_window_recorded {
+                    let elapsed_ms =
+                        attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    router.record_window_outcome(
+                        current_origin,
+                        crate::net::origins::WindowOutcome::Failure(
+                            crate::net::origins::WindowFailureReason::UnusableHttp,
+                        ),
+                        Some(elapsed_ms),
+                    );
+                }
                 router.record_unusable_completion(&mut attempt_plan, probe_primary_failure);
             }
             return Ok(hosted);
