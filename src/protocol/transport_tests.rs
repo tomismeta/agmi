@@ -935,7 +935,7 @@ mod authority_tests {
             Outcome::Included { .. }
         ));
         assert_eq!(proto1.delivery_snapshot().usable_fallback_completions, 0);
-        ok.class_settlement.unwrap().mark_valid();
+        ok.class_settlement.unwrap().record_validation(true);
         assert_eq!(proto1.delivery_snapshot().usable_fallback_completions, 1);
 
         let blocked = intent
@@ -1400,7 +1400,11 @@ mod authority_tests {
                 .hosted_identity_body(Some(&hosted.context.address), &hosted.context.chain),
             HostedIdentityBody::Verified(_)
         ));
-        hosted.class_settlement.as_ref().unwrap().mark_valid();
+        hosted
+            .class_settlement
+            .as_ref()
+            .unwrap()
+            .record_validation(true);
     }
 
     #[tokio::test]
@@ -1552,6 +1556,11 @@ mod authority_tests {
                 .hosted_identity_body(Some(&config.network.address), &config.network.chain),
             HostedIdentityBody::Invalid
         ));
+        invalid
+            .class_settlement
+            .as_ref()
+            .unwrap()
+            .record_validation(false);
         drop(invalid);
         let snap = proto.delivery_snapshot();
         assert_eq!(snap.logical_requests_attempting_fallback, 2);
@@ -2062,7 +2071,7 @@ mod authority_tests {
         let sibling = r_edge.clone();
         for consumer in [r_edge, sibling] {
             crate::protocol::parse_challenge(&consumer.response).unwrap();
-            consumer.class_settlement.unwrap().mark_valid();
+            consumer.class_settlement.unwrap().record_validation(true);
         }
         let windows = proto.delivery_windows_snapshot();
         assert_eq!(windows.window_1h.origins[1].requests, 1);

@@ -149,10 +149,8 @@ impl HostContext {
         }
         if let Some(response) = response {
             let outcome = classify_hosted_identity(&self.config, &response);
-            if outcome == HostedIdentityOutcome::Verified
-                && let Some(settlement) = class_settlement
-            {
-                settlement.mark_valid();
+            if let Some(settlement) = class_settlement {
+                settlement.record_validation(outcome == HostedIdentityOutcome::Verified);
             }
             self.record_identity_activity(read.flight.activity_generation, outcome);
             self.store.complete_identity_read(
@@ -490,10 +488,10 @@ impl HostContext {
                     response.retry_after_seconds,
                     Some((&effect.account_gate, &effect.lane_gate)),
                 )?;
+                if let Some(settlement) = class_settlement {
+                    settlement.record_validation(semantic_usable);
+                }
                 if semantic_usable {
-                    if let Some(settlement) = class_settlement {
-                        settlement.mark_valid();
-                    }
                     self.record_activity_for_gen(
                         effect.activity_generation,
                         effect.activity_kind,

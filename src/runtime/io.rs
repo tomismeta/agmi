@@ -211,8 +211,8 @@ impl Recovery {
                     read.flight.activity_generation,
                     Some(flight_stamp),
                 )?;
-                if usable && let Some(settlement) = class_settlement {
-                    settlement.mark_valid();
+                if let Some(settlement) = class_settlement {
+                    settlement.record_validation(usable);
                 }
             } else {
                 runtime.historical_receipts.finish_non_open(
@@ -1301,7 +1301,7 @@ impl HostContext {
                 let category = crate::protocol::failure_category(response);
                 self.store
                     .read_finished(&claim.key, Some(response.status), category)?;
-                let Some(challenge) = self.observe_validated_challenge(
+                let challenge = self.observe_validated_challenge(
                     lane,
                     &claim.key,
                     LaneObservationStamp {
@@ -1314,13 +1314,13 @@ impl HostContext {
                     &claim.lane_stamp,
                     response,
                     shared_retry_phase,
-                )?
-                else {
+                )?;
+                if let Some(settlement) = &outcome.class_settlement {
+                    settlement.record_validation(challenge.is_some());
+                }
+                let Some(challenge) = challenge else {
                     return Ok(None);
                 };
-                if let Some(settlement) = &outcome.class_settlement {
-                    settlement.mark_valid();
-                }
                 let activity_kind = if ordinary {
                     crate::protocol::ActivityKind::ChallengeDiscovery
                 } else {

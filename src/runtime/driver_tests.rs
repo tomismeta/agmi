@@ -43,6 +43,29 @@ async fn repeated_inventory_pages_compare_with_the_same_offset_and_mode() {
         .totals();
     assert_eq!(totals.usable, 9);
     assert_eq!(totals.changed, 4);
+
+    for sweep in 0..2 {
+        for offset in 2..=64 {
+            runtime.ctx.record_inventory_activity(
+                generation,
+                InventoryPage,
+                false,
+                offset,
+                Some(offset < 64),
+                offset == 64,
+                &[offset.to_string()],
+                &json!([{"id": offset}]),
+            );
+        }
+        let totals = runtime
+            .ctx
+            .request_activity_snapshot()
+            .unwrap()
+            .window_15m
+            .totals();
+        assert_eq!(totals.usable, 9 + 63 * (sweep + 1));
+        assert_eq!(totals.changed, 4 + 62);
+    }
 }
 
 #[tokio::test]
@@ -861,6 +884,10 @@ async fn challenge_401_supersedes_racing_identity_and_credential_rotation_clears
     assert!(runtime.ctx.identity.is_none());
     assert!(!runtime.permit_current().unwrap());
     assert!(!runtime.lanes.answer.has_read());
+    let windows = runtime.ctx.protocol.delivery_windows_snapshot();
+    let origin = &windows.window_15m.origins[0];
+    assert_eq!(origin.requests, 1, "only the 401 was evaluated");
+    assert_eq!(origin.successes, 0);
 
     let credential_file = runtime.ctx.config.network.credential_file.clone();
     let original = std::fs::read_to_string(&credential_file).unwrap();
@@ -1675,6 +1702,8 @@ async fn active_solo_challenge_rejoins_then_keeps_shared_cadence_across_successe
         .schedule
         .observation_max_age_seconds = 150;
     config.capabilities.mine.schedule.each_epoch = true;
+    config.capabilities.answer.schedule.idle_extension_seconds = Some(15);
+    config.capabilities.mine.schedule.idle_extension_seconds = Some(15);
     let (_temp, mut runtime, _stop) = fixture_with(config);
     let db =
         rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
@@ -1757,6 +1786,31 @@ async fn active_solo_challenge_rejoins_then_keeps_shared_cadence_across_successe
             [elapsed],
         )
         .unwrap();
+    }
+    // Answer earns an extension while Mine backs off. A recovering Mine with
+    // no completed work now owns the earlier deadline, not the later one.
+    runtime.ctx.store.fail_read(&mine_key, 60, 60, 0).unwrap();
+    for lane in lanes {
+        if lane == LaneId::Mine {
+            runtime.ctx.store.reset_read(&mine_key).unwrap();
+        }
+        runtime.ctx.store.defer_until(lane, 0).unwrap();
+        runtime.ctx.stage_ordinary_challenge(lane);
+        runtime.flush_staged_ordinary_challenge().unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), accept(&listener))
+            .await
+            .unwrap();
+        reply(stream, 200, None, challenge_response(222, true).body).await;
+        wait_challenge_flight_tasks(&runtime).await;
+        runtime.collect().await.unwrap();
+        let base =
+            runtime.ctx.ordinary_base_deadline[crate::runtime::registry::lane_index(lane)].unwrap();
+        let next = runtime.ctx.store.next_at(LaneId::Answer).unwrap();
+        if lane == LaneId::Answer {
+            assert_eq!(next, base + 15);
+        } else {
+            assert_eq!(next, base, "recovery should not require another solo poll");
+        }
     }
     runtime.shutdown().await.unwrap();
 }

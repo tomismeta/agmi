@@ -309,6 +309,7 @@ fn router_stickiness_single_flight_probe_drop_guard_and_reconfigure() {
         None,
     ));
     let sibling = Arc::clone(&pending);
+    pending.record_validation(false);
     drop(pending);
     assert!(!router.begin_at(t_exp, true).is_primary_probe());
     drop(sibling);
@@ -417,7 +418,7 @@ fn router_reconfigure_revokes_authority_and_invalidates_stale_ttl_updates() {
     )
     .unwrap();
     let reloaded = router.reconfigure(plan_10, false);
-    pending.mark_valid();
+    pending.record_validation(true);
     assert!(!reloaded.delivery_windows_snapshot().has_activity());
     assert_eq!(reloaded.delivery_snapshot().preferred_index, 0);
     assert_eq!(reloaded.delivery_snapshot().preference_until, None);
@@ -1299,11 +1300,7 @@ fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
     assert!(router.reserve_read_lease_at(t_probe, 1).is_none());
 
     drop(cs);
-    let windows = router.delivery_windows_snapshot();
-    assert_eq!(
-        windows.window_1h.origins[0].failures_by_reason["unusable_http"],
-        1
-    );
+    assert!(!router.delivery_windows_snapshot().has_activity());
     let t_dropped = Instant::now();
     assert!(
         router
@@ -1319,11 +1316,12 @@ fn wave3_unvalidated_2xx_drop_does_not_credit_class_and_releases_probe() {
     bl.as_mut().unwrap().mark_sent();
     let class = router.settle_breaker_transport(bl, 0, ObservationKind::Http2xxUnresolved, false);
     let accepted = ClassSettlement::new(Arc::clone(&router), ap, class, 0, 10, None, None);
-    accepted.mark_valid();
+    accepted.record_validation(false);
+    accepted.record_validation(true);
     drop(accepted);
     assert!(router.reserve_read_lease(1).is_some());
     let windows = router.delivery_windows_snapshot();
-    assert_eq!(windows.window_1h.origins[0].requests, 2);
+    assert_eq!(windows.window_1h.origins[0].requests, 1);
     assert_eq!(windows.window_1h.origins[0].successes, 1);
 }
 

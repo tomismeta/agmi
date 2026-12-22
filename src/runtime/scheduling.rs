@@ -949,45 +949,39 @@ impl HostContext {
         Ok(())
     }
 
-    pub(in crate::runtime) fn converge_phase_locked_challenge_deadline(
-        &mut self,
-        kind: LaneId,
-    ) -> Result<()> {
-        if !self.answer_mine_phase_locked() {
-            return Ok(());
-        }
-        let peer = match kind {
-            LaneId::Answer => LaneId::Mine,
-            LaneId::Mine => LaneId::Answer,
-            LaneId::Judge => return Ok(()),
-        };
-        if self.config.mode(kind) == Mode::Off || self.config.mode(peer) == Mode::Off {
-            return Ok(());
-        }
-        let own_backoff = self.store.read_backoff(&Self::discovery_key(kind))?;
-        let peer_backoff = self.store.read_backoff(&Self::discovery_key(peer))?;
-        if own_backoff.failures > 0 || peer_backoff.failures > 0 {
-            return Ok(());
-        }
-        if self.store.discovery_last_success_at(kind)?.is_none()
-            || self.store.discovery_last_success_at(peer)?.is_none()
+    pub(in crate::runtime) fn converge_phase_locked_challenge_deadline(&mut self) -> Result<()> {
+        if !self.answer_mine_phase_locked()
+            || self.config.mode(LaneId::Answer) == Mode::Off
+            || self.config.mode(LaneId::Mine) == Mode::Off
         {
             return Ok(());
         }
-        let own_effective = self
-            .store
-            .discovery_next_at(&self.config, kind, &own_backoff)?;
-        let peer_effective = self
-            .store
-            .discovery_next_at(&self.config, peer, &peer_backoff)?;
-        let floor_now = now();
-        if peer_effective > floor_now && peer_effective < own_effective {
-            self.store.defer_until(kind, peer_effective)?;
-            let idx = crate::runtime::registry::lane_index(kind);
-            if let Some(base) = self.ordinary_base_deadline[idx].as_mut()
-                && peer_effective < *base
-            {
-                *base = peer_effective;
+        let deadline = |lane| -> Result<Option<i64>> {
+            let backoff = self.store.read_backoff(&Self::discovery_key(lane))?;
+            if backoff.failures > 0 || self.store.discovery_last_success_at(lane)?.is_none() {
+                return Ok(None);
+            }
+            self.store
+                .discovery_next_at(&self.config, lane, &backoff)
+                .map(Some)
+        };
+        let Some(answer) = deadline(LaneId::Answer)? else {
+            return Ok(());
+        };
+        let Some(mine) = deadline(LaneId::Mine)? else {
+            return Ok(());
+        };
+        let earlier = answer.min(mine);
+        if answer != mine && earlier > now() {
+            let later = if answer > mine {
+                LaneId::Answer
+            } else {
+                LaneId::Mine
+            };
+            self.store.defer_until(later, earlier)?;
+            let idx = crate::runtime::registry::lane_index(later);
+            if let Some(base) = self.ordinary_base_deadline[idx].as_mut() {
+                *base = (*base).min(earlier);
             }
         }
         Ok(())

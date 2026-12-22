@@ -311,8 +311,8 @@ pub async fn recovery_resolve(
                 None,
             )?;
             usable_evidence |= usable;
-            if usable && let Some(settlement) = class_settlement {
-                settlement.mark_valid();
+            if let Some(settlement) = class_settlement {
+                settlement.record_validation(usable);
             }
         }
     }
@@ -869,6 +869,15 @@ impl TrafficDigestTracker {
 
     fn observe_inventory(&mut self, targeted: bool, offset: u64, digest: [u8; 32]) -> bool {
         let pages = &mut self.inventory[usize::from(targeted)];
+        // Keep the head of a sweep stable. Pages outside the comparison budget
+        // are usable, but carry no evidence of a change on repeated traversals.
+        if pages.len() == Self::MAX_INVENTORY_PAGES
+            && pages
+                .last_key_value()
+                .is_some_and(|(&last, _)| offset > last)
+        {
+            return false;
+        }
         let changed = pages.insert(offset, digest) != Some(digest);
         if pages.len() > Self::MAX_INVENTORY_PAGES {
             pages.pop_last();

@@ -1808,13 +1808,14 @@ print(json.dumps({{
 #[cfg(unix)]
 async fn rotation_fixture(
     listener: &tokio::net::TcpListener,
+    mine: Mode,
 ) -> (tempfile::TempDir, HostAccess, watch::Sender<bool>) {
     let addr = listener.local_addr().unwrap();
     let mut config = Config::default();
     config.network.base_url = format!("http://{addr}");
     config.capabilities.answer.mode = Mode::Active;
     config.capabilities.judge.mode = Mode::Off;
-    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.mine.mode = mine;
     config.capabilities.answer.model.harness = Harness::Hermes;
     config.capabilities.answer.model.model = "fixture-model".into();
     config.capabilities.answer.model.core_guidance = "Answer concisely.".into();
@@ -1847,15 +1848,8 @@ async fn rotation_fixture(
     (temp, host, stop)
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn answerloop_waits_for_refresh_before_spending_on_a_rotated_prompt() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (temp, mut host, _stop) = rotation_fixture(&listener).await;
-    let counter = temp.path().join("calls.txt");
-    std::fs::write(temp.path().join("release"), b"go").unwrap();
-    let lane = LaneId::Answer;
-    let obs = crate::runtime::host::tests::observation(&host, lane);
+async fn pending_pitch(host: &mut HostAccess) -> (AnswerLoopSlot, Challenge, Observation, i64) {
+    let obs = crate::runtime::host::tests::observation(host, LaneId::Answer);
     let words = vec!["burn".to_owned()];
     let challenge = Challenge {
         epoch: 42,
@@ -1881,6 +1875,104 @@ async fn answerloop_waits_for_refresh_before_spending_on_a_rotated_prompt() {
     })
     .await
     .unwrap();
+    (slot, challenge, obs, op_id)
+}
+
+#[tokio::test]
+async fn newer_mine_epoch_vetoes_answerloop_spend_with_fresh_answer_cache() {
+    for between_slots in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (temp, mut host, _stop) = rotation_fixture(&listener, Mode::ReadOnly).await;
+        std::fs::write(temp.path().join("release"), b"go").unwrap();
+        let (mut slot, challenge, obs, op_id) = pending_pitch(&mut host).await;
+        let input = LoopInput::Cached(&challenge, &obs);
+        if between_slots {
+            slot.launch_pending(&mut host, input).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while slot.busy() {
+                    host.collect_answerloop(&mut slot).unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        host.store.defer_until(LaneId::Mine, 0).unwrap();
+        host.stage_ordinary_challenge(LaneId::Mine);
+        host.flush_staged_ordinary_challenge().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = accept_full(&listener).await;
+            reply(stream, 200, None, json!({"epoch":43,"words":["next"],"min_chars":10,"max_chars":200,"answered":false})).await;
+            while host.lanes.mine.has_read() {
+                host.collect().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        if between_slots {
+            host.advance_answerloop(&mut slot, input).unwrap();
+        } else {
+            slot.launch_pending(&mut host, input).unwrap();
+        }
+        assert_eq!(
+            host.store.operation(op_id).unwrap().unwrap().state,
+            "discarded"
+        );
+        let slots = host.store.answerloop_slots(op_id).unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].launch_at.is_some(), between_slots);
+        assert_eq!(temp.path().join("calls.txt").exists(), between_slots);
+    }
+}
+
+#[tokio::test]
+async fn stale_pitch_uses_due_ordinary_poll_without_a_second_blocking_read() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (temp, mut host, _stop) = rotation_fixture(&listener, Mode::Off).await;
+    let (slot, challenge, mut obs, op_id) = pending_pitch(&mut host).await;
+    obs.admit_before = Instant::now();
+    host.lanes.answer =
+        crate::runtime::answer::AnswerLane::with_loop_for_test(slot, challenge, obs);
+    host.store.defer_until(LaneId::Answer, 0).unwrap();
+    host.plan().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (stream, _) = accept_full(&listener).await;
+        reply(
+            stream,
+            200,
+            None,
+            json!({"epoch":42,"words":["burn"],"min_chars":10,"max_chars":200,"answered":false}),
+        )
+        .await;
+        while host.lanes.answer.has_read() {
+            host.collect().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    host.plan().unwrap();
+    assert!(
+        !host.lanes.answer.has_read(),
+        "one current poll satisfies both needs"
+    );
+    assert!(
+        host.store.answerloop_slots(op_id).unwrap()[0]
+            .launch_at
+            .is_some()
+    );
+    std::fs::write(temp.path().join("release"), b"go").unwrap();
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn answerloop_waits_for_refresh_before_spending_on_a_rotated_prompt() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (temp, mut host, _stop) = rotation_fixture(&listener, Mode::Off).await;
+    let counter = temp.path().join("calls.txt");
+    std::fs::write(temp.path().join("release"), b"go").unwrap();
+    let lane = LaneId::Answer;
+    let (mut slot, challenge, obs, op_id) = pending_pitch(&mut host).await;
     let mut stale = obs.clone();
     stale.admit_before = Instant::now();
     let read_key = HostContext::discovery_key(lane);
@@ -1960,7 +2052,7 @@ async fn answerloop_waits_for_refresh_before_spending_on_a_rotated_prompt() {
 #[tokio::test]
 async fn answerloop_opportunistically_retires_monotonically_and_ignores_stale_older_epoch() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (temp, mut host, _stop) = rotation_fixture(&listener).await;
+    let (temp, mut host, _stop) = rotation_fixture(&listener, Mode::Off).await;
     let counter = temp.path().join("calls.txt");
     let release = temp.path().join("release");
     let obs = crate::runtime::host::tests::observation(&host, LaneId::Answer);

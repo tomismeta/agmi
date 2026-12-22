@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -907,10 +907,11 @@ impl Drop for BreakerLease {
     }
 }
 
-// Shared consumers can accept the same physical response. Only the first acceptance
-// or the last unvalidated drop owns its route, window sample and optional class probe.
+// A shared flight succeeds on first acceptance. Only the final drop can decide
+// that all evaluating subscribers rejected it; abandoned reads cast no vote.
 pub(crate) struct ClassSettlement {
     router: Arc<OriginRouter>,
+    rejected: AtomicBool,
     pending: Mutex<Option<(AttemptPlan, Option<BreakerLease>)>>,
     origin: usize,
     elapsed_ms: u64,
@@ -930,6 +931,7 @@ impl ClassSettlement {
     ) -> Self {
         Self {
             router,
+            rejected: AtomicBool::new(false),
             pending: Mutex::new(Some((plan, class))),
             origin,
             elapsed_ms,
@@ -938,8 +940,12 @@ impl ClassSettlement {
         }
     }
 
-    pub(crate) fn mark_valid(&self) {
-        self.finish(true);
+    pub(crate) fn record_validation(&self, valid: bool) {
+        if valid {
+            self.finish(true);
+        } else {
+            self.rejected.store(true, Ordering::Relaxed);
+        }
     }
 
     fn finish(&self, valid: bool) {
@@ -958,6 +964,9 @@ impl ClassSettlement {
         } else {
             self.router
                 .record_unusable_completion(&mut plan, self.probe_outage);
+            if !self.rejected.load(Ordering::Relaxed) {
+                return;
+            }
             WindowOutcome::Failure(WindowFailureReason::UnusableHttp)
         };
         self.router

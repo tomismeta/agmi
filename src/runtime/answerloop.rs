@@ -343,7 +343,7 @@ impl AnswerLoopSlot {
     /// an AnswerLoop run is active. Only monotonically newer or same-epoch contradicted
     /// challenges supersede the run (stale older-epoch responses are ignored).
     fn observe_challenge(&mut self, host: &mut HostContext, challenge: &Challenge) -> Result<()> {
-        let Some(run) = self.run.as_mut() else {
+        let Some(run) = self.run.as_ref() else {
             return Ok(());
         };
         if challenge.epoch < run.request.epoch {
@@ -357,6 +357,11 @@ impl AnswerLoopSlot {
         ) {
             return Ok(());
         }
+        self.supersede(host)
+    }
+
+    fn supersede(&mut self, host: &mut HostContext) -> Result<()> {
+        let run = self.run.as_mut().expect("active loop");
         run.challenge_superseded = true;
         match run.slot.as_ref().map(|slot| &slot.flight) {
             None => {
@@ -859,11 +864,12 @@ impl AnswerLoopSlot {
     // Gate only new spend. An in-flight response may contradict the cache; an expired
     // observation needs a paced pending-work read, not a new read for every slot.
     fn spend_observation<'a>(
+        &mut self,
         host: &mut HostContext,
-        run: &ActiveRun,
         input: LoopInput<'a>,
     ) -> Result<Option<&'a Observation>> {
         let kind = LaneId::Answer;
+        let run = self.run.as_ref().expect("active loop");
         match input {
             LoopInput::Reading => return Ok(None),
             LoopInput::Cached(challenge, observation)
@@ -874,6 +880,15 @@ impl AnswerLoopSlot {
                     true,
                 ) && host.scoped_observation_current(kind, observation)? =>
             {
+                // The Answer cache can still be fresh when Mine has already seen
+                // the next epoch. Use the same contradiction proof as dispatch.
+                if host
+                    .store
+                    .challenge_contradicts_ready(&run.op, &observation.stamp)?
+                {
+                    self.supersede(host)?;
+                    return Ok(None);
+                }
                 return Ok(Some(observation));
             }
             _ => {}
@@ -881,6 +896,7 @@ impl AnswerLoopSlot {
         if !host.has_staged_challenge(kind)
             && host.can_fresh(kind, run.op.id, FreshTarget::Pending)
             && !host.discovery_backed_off(kind)?
+            && !host.discovery_allowed(kind)?
         {
             host.stage_challenge(
                 kind,
@@ -938,9 +954,10 @@ impl AnswerLoopSlot {
         if Self::pending_expired(run) {
             return Ok(false);
         }
-        let Some(observation) = Self::spend_observation(host, run, input)? else {
+        let Some(observation) = self.spend_observation(host, input)? else {
             return Ok(true);
         };
+        let run = self.run.as_ref().expect("current loop");
         let prepared = Self::build_slot_request(host, run, &plan).and_then(|(req, model_cfg)| {
             let selection = ModelSelection::new(model_cfg)?;
             let requested_route_json = serde_json::to_string(&selection)?;
@@ -1263,9 +1280,11 @@ impl AnswerLoopSlot {
                 false,
             );
         };
-        let Some(observation) = Self::spend_observation(host, run, input)? else {
+        let slot_id = slot.slot_id;
+        let Some(observation) = self.spend_observation(host, input)? else {
             return Ok(());
         };
+        let run = self.run.as_ref().expect("current loop");
         if !host.store.admit_answerloop_slot_launch_before(
             LaneAdmissionContext {
                 config: &host.config,
@@ -1274,7 +1293,7 @@ impl AnswerLoopSlot {
                 stamp: &observation.stamp,
             },
             &run.binding,
-            slot.slot_id,
+            slot_id,
             deadline.unix_seconds,
             observation.admit_before,
         )? {

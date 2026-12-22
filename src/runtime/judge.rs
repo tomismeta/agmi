@@ -392,6 +392,9 @@ impl JudgeLane {
                     && !echoed_offset.is_null()
                     && echoed_offset.as_u64() != Some(offset)
                 {
+                    if let Some(settlement) = class_settlement {
+                        settlement.record_validation(false);
+                    }
                     if active_target.is_some() {
                         self.clear_target_cursor();
                         services.set_inventory_offset(0)?;
@@ -419,6 +422,9 @@ impl JudgeLane {
                     assignment_ids(&response),
                     crate::protocol::assignment_pagination(&response),
                 ) else {
+                    if let Some(settlement) = class_settlement {
+                        settlement.record_validation(false);
+                    }
                     services.evaluate_inventory(false)?;
                     if let Some((id, kind)) = active_target {
                         services.pace_fresh(id, kind);
@@ -435,7 +441,7 @@ impl JudgeLane {
                     return Ok(());
                 };
                 if let Some(settlement) = class_settlement {
-                    settlement.mark_valid();
+                    settlement.record_validation(true);
                 }
                 let has_more = pagination.has_more;
                 let page_complete = pagination.end_of_inventory;
@@ -698,10 +704,11 @@ impl JudgeLane {
             }
             JudgeReadKind::Hydration { id } => {
                 if let Some(response) = response {
-                    if self.accept_assignment(services, &id, Some(&response))? {
-                        if let Some(settlement) = class_settlement {
-                            settlement.mark_valid();
-                        }
+                    let accepted = self.accept_assignment(services, &id, Some(&response))?;
+                    if let Some(settlement) = class_settlement {
+                        settlement.record_validation(accepted);
+                    }
+                    if accepted {
                         services.record_hydration_activity(&read.flight, &id, &response.body);
                     }
                 } else {

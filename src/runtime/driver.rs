@@ -661,19 +661,14 @@ impl HostAccess {
                         .apply_ordinary_idle_extension(LaneId::Mine, hint.extension_seconds)?;
                     self.ctx.install_scheduled_idle_single(LaneId::Mine, hint)?;
                 }
-                // A solo flight can rejoin a configured pair. Compare final deadlines,
-                // never extend a base shortened by the peer's previous success.
-                if answer.is_some_and(|hint| hint.source_epoch.is_some())
+                // Compare both final deadlines: the recovering lane may be earlier
+                // than a healthy peer that has already earned an idle extension.
+                if (answer.is_some_and(|hint| hint.source_epoch.is_some())
+                    || mine.is_some_and(|hint| hint.source_epoch.is_some()))
+                    && !self.lanes.answer.has_read()
                     && !self.lanes.mine.has_read()
                 {
-                    self.ctx
-                        .converge_phase_locked_challenge_deadline(LaneId::Answer)?;
-                }
-                if mine.is_some_and(|hint| hint.source_epoch.is_some())
-                    && !self.lanes.answer.has_read()
-                {
-                    self.ctx
-                        .converge_phase_locked_challenge_deadline(LaneId::Mine)?;
+                    self.ctx.converge_phase_locked_challenge_deadline()?;
                 }
             }
         }

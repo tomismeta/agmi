@@ -501,16 +501,15 @@ async fn verify_once(protocol: &Protocol, config: &Config) -> Result<String> {
                 ));
             }
             let expected_address = config.network.address.as_str();
-            match response.hosted_identity_body(
+            let identity = response.hosted_identity_body(
                 (!expected_address.is_empty()).then_some(expected_address),
                 &config.network.chain,
-            ) {
-                HostedIdentityBody::Verified(address) => {
-                    if let Some(settlement) = hosted.class_settlement {
-                        settlement.mark_valid();
-                    }
-                    return Ok(address.to_owned());
-                }
+            );
+            if let Some(settlement) = hosted.class_settlement {
+                settlement.record_validation(matches!(identity, HostedIdentityBody::Verified(_)));
+            }
+            match identity {
+                HostedIdentityBody::Verified(address) => return Ok(address.to_owned()),
                 HostedIdentityBody::Mismatch => (
                     "credential_identity_unverified",
                     "The key belongs to a different account or chain. No credential was saved.",
