@@ -49,29 +49,29 @@ def _verify_sums_lines(sums_path: pathlib.Path, expected_names: list[str]) -> No
         raise SystemExit(f"Unexpected SHA256SUMS inventory: {names!r} != {expected_names!r}")
 
 
-def cmd_crypto_single_provider(_args: argparse.Namespace) -> int:
-    ring_proc = subprocess.run(
-        ["cargo", "+1.96.0", "tree", "--locked", "--target", "all", "-i", "ring"],
-        capture_output=True,
-        text=True,
-    )
-    ring_versions = sorted(
-        set(re.findall(r"(?m)^ring v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", ring_proc.stdout))
-    )
-    if ring_versions:
-        print(ring_proc.stdout)
-        raise SystemExit(f"forbidden ring crate present in dependency graph: {ring_versions}")
+def _cargo_tree_packages(target: str, edges: str | None = None) -> set[tuple[str, str]]:
+    cmd = ["cargo", "+1.96.0", "tree", "--locked", "--target", target, "--prefix", "none", "--format", "{p}"]
+    if edges is not None:
+        cmd.extend(["--edges", edges])
+    out = subprocess.check_output(cmd, text=True)
+    pkgs: set[tuple[str, str]] = set()
+    for line in out.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1].startswith("v"):
+            pkgs.add((parts[0], parts[1][1:]))
+    return pkgs
 
-    aws_tree = subprocess.check_output(
-        ["cargo", "+1.96.0", "tree", "--locked", "-i", "aws-lc-rs"],
-        text=True,
-    )
-    print(aws_tree)
-    aws_versions = sorted(
-        set(re.findall(r"(?m)^aws-lc-rs v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", aws_tree))
-    )
+
+def cmd_crypto_single_provider(_args: argparse.Namespace) -> int:
+    # Single checked all-target Cargo dependency inspection (fails closed on Cargo errors, W5-03).
+    all_pkgs = _cargo_tree_packages("all")
+    ring_versions = sorted(ver for name, ver in all_pkgs if name == "ring")
+    if ring_versions:
+        raise SystemExit(f"forbidden ring crate present in active dependency graph: {ring_versions}")
+    aws_versions = sorted(ver for name, ver in all_pkgs if name == "aws-lc-rs")
     if len(aws_versions) != 1:
-        raise SystemExit(f"expected single locked aws-lc-rs version, got {aws_versions}")
+        raise SystemExit(f"expected single locked aws-lc-rs version across all targets, got {aws_versions}")
+    print(f"Verified crypto provider policy: 0 ring crates, single aws-lc-rs v{aws_versions[0]}")
     return 0
 
 
@@ -79,8 +79,33 @@ def _spdx_id_sanitize(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9.-]", "-", raw)
 
 
+def _format_purl(name: str, version: str) -> str:
+    from urllib.parse import quote
+
+    return f"pkg:cargo/{quote(name, safe='')}@{quote(version, safe='')}"
+
+
+def _resolve_sbom_created(explicit: str | None, commit: str) -> str:
+    from datetime import datetime, timezone
+
+    if explicit:
+        dt = datetime.fromisoformat(explicit.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    epoch_env = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch_env and epoch_env.isdigit():
+        return datetime.fromtimestamp(int(epoch_env), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    git_iso = subprocess.check_output(
+        ["git", "show", "-s", "--format=%cI", commit], text=True
+    ).strip()
+    dt = datetime.fromisoformat(git_iso.replace("Z", "+00:00"))
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def cmd_generate_sbom(args: argparse.Namespace) -> int:
     import tomllib
+
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        raise SystemExit(f"--commit must be a 40-char lowercase hex git SHA, got {args.commit!r}")
 
     cargo_toml = tomllib.loads(pathlib.Path(args.cargo_toml).read_text(encoding="utf-8"))
     cargo_lock = tomllib.loads(pathlib.Path(args.cargo_lock).read_text(encoding="utf-8"))
@@ -89,6 +114,12 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
     root_version = pkg_meta["version"]
     root_license = pkg_meta.get("license", "NOASSERTION")
     root_spdx_id = f"SPDXRef-Package-{_spdx_id_sanitize(root_name)}-{_spdx_id_sanitize(root_version)}"
+
+    # Distinguish selected target runtime dependencies (`DEPENDS_ON`), build tools (`BUILD_TOOL_OF`),
+    # and remaining locked source inventory (`CONTAINS`) so unused optional/other-OS crates never
+    # appear as linked runtime dependencies of the release executable (`W5-04`).
+    normal_deps = _cargo_tree_packages(args.target, edges="normal")
+    build_deps = _cargo_tree_packages(args.target, edges="build") - normal_deps
 
     packages: list[dict[str, object]] = []
     relationships: list[dict[str, str]] = [
@@ -108,11 +139,12 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
         "licenseConcluded": root_license,
         "licenseDeclared": root_license,
         "copyrightText": "NOASSERTION",
+        "comment": f"git_commit={args.commit} target={args.target}",
         "externalRefs": [
             {
                 "referenceCategory": "PACKAGE-MANAGER",
                 "referenceType": "purl",
-                "referenceLocator": f"pkg:cargo/{root_name}@{root_version}",
+                "referenceLocator": _format_purl(root_name, root_version),
             }
         ],
     }
@@ -120,17 +152,20 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
         if not HEX64_RE.fullmatch(args.binary_sha256):
             raise SystemExit(f"invalid --binary-sha256: {args.binary_sha256!r}")
         root_pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": args.binary_sha256}]
-    if args.commit:
-        root_pkg["comment"] = f"git_commit={args.commit}"
     packages.append(root_pkg)
 
     lock_pkgs = sorted(
         (p for p in cargo_lock.get("package", []) if "source" in p),
         key=lambda p: (p["name"], p["version"]),
     )
+    ns_hasher = hashlib.sha256()
+    ns_hasher.update(
+        f"{root_name}\0{root_version}\0{args.commit}\0{args.target}\0{args.binary_sha256 or ''}\n".encode()
+    )
     for dep in lock_pkgs:
         name = dep["name"]
         version = dep["version"]
+        key = (name, version)
         spdx_id = f"SPDXRef-Crate-{_spdx_id_sanitize(name)}-{_spdx_id_sanitize(version)}"
         entry: dict[str, object] = {
             "SPDXID": spdx_id,
@@ -145,26 +180,46 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
                 {
                     "referenceCategory": "PACKAGE-MANAGER",
                     "referenceType": "purl",
-                    "referenceLocator": f"pkg:cargo/{name}@{version}",
+                    "referenceLocator": _format_purl(name, version),
                 }
             ],
         }
         checksum = dep.get("checksum")
         if isinstance(checksum, str) and HEX64_RE.fullmatch(checksum):
             entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": checksum}]
+            ns_hasher.update(f"{name}@{version}:{checksum}\n".encode())
+        else:
+            ns_hasher.update(f"{name}@{version}\n".encode())
         packages.append(entry)
-        relationships.append(
-            {
-                "spdxElementId": root_spdx_id,
-                "relationshipType": "DEPENDS_ON",
-                "relatedSpdxElement": spdx_id,
-            }
-        )
+        if key in normal_deps:
+            relationships.append(
+                {
+                    "spdxElementId": root_spdx_id,
+                    "relationshipType": "DEPENDS_ON",
+                    "relatedSpdxElement": spdx_id,
+                }
+            )
+        elif key in build_deps:
+            relationships.append(
+                {
+                    "spdxElementId": spdx_id,
+                    "relationshipType": "BUILD_TOOL_OF",
+                    "relatedSpdxElement": root_spdx_id,
+                }
+            )
+        else:
+            relationships.append(
+                {
+                    "spdxElementId": "SPDXRef-DOCUMENT",
+                    "relationshipType": "OTHER",
+                    "relatedSpdxElement": spdx_id,
+                    "comment": "Locked vendored source inventory (not linked into selected release target)",
+                }
+            )
 
-    doc_namespace = (
-        f"https://github.com/tomismeta/agmi/spdx/{root_name}-{root_version}"
-        + (f"-{args.commit[:12]}" if args.commit else "")
-    )
+    doc_hash = ns_hasher.hexdigest()[:24]
+    created = _resolve_sbom_created(args.created, args.commit)
+    doc_namespace = f"https://github.com/tomismeta/agmi/spdx/{root_name}-{root_version}-{doc_hash}"
     sbom = {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
@@ -172,7 +227,7 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
         "name": f"{root_name}-{root_version}",
         "documentNamespace": doc_namespace,
         "creationInfo": {
-            "created": "1970-01-01T00:00:00Z",
+            "created": created,
             "creators": ["Tool: agmi-ci-helpers"],
             "licenseListVersion": "3.25",
         },
@@ -182,7 +237,9 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
     out_path = pathlib.Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"Generated SPDX 2.3 SBOM with {len(packages)} packages at {out_path}")
+    print(
+        f"Generated SPDX 2.3 SBOM ({len(packages)} total, {len(normal_deps)} runtime, {len(build_deps)} build) at {out_path}"
+    )
     return 0
 
 
@@ -790,11 +847,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sbom = sub.add_parser(
         "generate-sbom",
-        help="Generate deterministic SPDX 2.3 JSON SBOM from Cargo.toml and Cargo.lock",
+        help="Generate deterministic SPDX 2.3 JSON SBOM from Cargo.toml, Cargo.lock, and target graph",
     )
     p_sbom.add_argument("--cargo-toml", default="Cargo.toml")
     p_sbom.add_argument("--cargo-lock", default="Cargo.lock")
-    p_sbom.add_argument("--commit", default=None)
+    p_sbom.add_argument("--target", default="x86_64-unknown-linux-musl")
+    p_sbom.add_argument("--commit", required=True)
+    p_sbom.add_argument("--created", default=None)
     p_sbom.add_argument("--binary-sha256", default=None)
     p_sbom.add_argument("--output", required=True)
     p_sbom.set_defaults(func=cmd_generate_sbom)

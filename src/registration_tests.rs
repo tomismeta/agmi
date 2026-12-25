@@ -1247,6 +1247,7 @@ async fn registration_challenge_does_not_failover_on_destination_policy_refusal(
         }
     }
 
+    crate::net::ensure_crypto_provider();
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .http1_only()

@@ -133,6 +133,7 @@ fn fixture() -> DiscoveryFixture {
 #[tokio::test]
 async fn higher_version_still_requires_exact_ancestry() {
     let mut fx = fixture();
+    crate::net::ensure_crypto_provider();
     let client = Client::new();
     TEST_RELEASE_KEYS
         .scope(
@@ -222,6 +223,7 @@ async fn checksum_failure_is_not_a_publication() {
         .scope(
             vec![fx.pubkey],
             TEST_TRANSPORT.scope(fx.responses, async {
+                crate::net::ensure_crypto_provider();
                 let err = super::super::discover_publication(&Client::new(), true)
                     .await
                     .err()

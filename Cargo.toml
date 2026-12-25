@@ -21,6 +21,8 @@ include = [
     "/tests/epoch.rs",
     "/tests/health.rs",
     "/tests/spool_cli.rs",
+    "/tests/fixtures/historical_sums.txt",
+    "/tests/fixtures/historical_sums.sig",
     "/adapters/hermes.py",
     "/adapters/openclaw.mjs",
     "/defaults/model.toml",

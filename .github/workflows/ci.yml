@@ -231,10 +231,6 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     outputs:
       artifact_id: ${{ steps.upload-fixture.outputs.artifact-id }}
       tar_sha256: ${{ steps.build-fixture.outputs.tar_sha256 }}
@@ -718,10 +714,6 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     outputs:
       final_sums_sha256: ${{ steps.verify.outputs.final_sums_sha256 }}
     defaults:
@@ -1170,10 +1162,6 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -1408,7 +1396,9 @@ jobs:
           python3 -B tools/ci-helpers.py generate-sbom \
             --cargo-toml Cargo.toml \
             --cargo-lock Cargo.lock \
+            --target "$target" \
             --commit "$EXPECTED_COMMIT" \
+            --created "$(git show -s --format=%cI HEAD)" \
             --binary-sha256 "$BINARY_SHA256" \
             --output "$out/evidence/SBOM.spdx.json"
       - name: Generate build provenance attestations for qualified assets

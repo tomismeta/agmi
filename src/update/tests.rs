@@ -92,6 +92,7 @@ async fn staged_release_passes_protocol_one_updater_verification() -> Result<()>
     responses.insert(format!("{DOWNLOAD}/{tag}/SHA256SUMS"), sums_bytes);
     responses.insert(format!("{DOWNLOAD}/{tag}/SHA256SUMS.sig"), sig_bytes);
     responses.insert(format!("{DOWNLOAD}/{tag}/BUILD-INFO.txt"), manifest_bytes);
+    crate::net::ensure_crypto_provider();
     let client = Client::new();
     let discovered = TEST_RELEASE_KEYS
         .scope(
@@ -2204,6 +2205,7 @@ server.serve_forever()
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
 
     let ca_bytes = std::fs::read(&ca_pem).unwrap();
+    crate::net::ensure_crypto_provider();
     let test_client = Client::builder()
         .use_rustls_tls()
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -2493,7 +2495,7 @@ fn ed25519_rfc8032_vectors_and_noncanonical_signature_enforcement() {
         "update_signature_invalid"
     );
 
-    // Small-order Ed25519 identity point (0x01, 0x00*31) must be rejected under aws-lc-rs.
+    // Identity public key (0x01, 0x00*31) with all-zero signature is rejected under aws-lc-rs (W5-08).
     let mut small_order_pk = [0u8; 32];
     small_order_pk[0] = 0x01;
     let small_id = encode_lower_hex(&release_key_id(&small_order_pk));
@@ -2507,34 +2509,24 @@ fn ed25519_rfc8032_vectors_and_noncanonical_signature_enforcement() {
         "update_signature_invalid"
     );
 
-    // Real OpenSSL-signed historical release SHA256SUMS + SHA256SUMS.sig verifies cleanly under
-    // aws-lc-rs against the pinned production RELEASE_KEYS (confirming OpenSSL <-> aws-lc-rs interop).
-    let historical_sums = concat!(
-        "50a727470bd829a3f02c223811fab3d2361f8b530f6e96fb899021688c05a896  BUILD-INFO.txt\n",
-        "17c95ae865cdb87d6fbe8c836b3d712b1b66262d7d9ed2ad2a860a0631fe82b3  agmi-v0.7.1-x86_64-unknown-linux-musl.tar.gz\n",
-        "79b56e2e1a9f167baba4488adb49969ab56be1e080d371395a3825a7d7031736  agmi-0.7.1-third-party-sources.tar.gz\n",
-        "af33160b5989ac5260b8594d74815cb3395da7244928501683d5ea0f0404fce0  agmi-0.7.1.crate\n",
-    );
-    let historical_sig = concat!(
-        "agmi-ed25519-v1\n",
-        "ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 ",
-        "2f5d5d8074a11b50ffcdb680f31ee17764bf585b7727ed7b2d29d85f57af7301",
-        "eddcdb7f5ae80f7fb836e8c083164514bc1cfc591b63420300f4b5f613379e00\n",
-    );
-    verify_sums_with_keys(
-        historical_sums.as_bytes(),
-        historical_sig.as_bytes(),
-        RELEASE_KEYS,
-    )
-    .expect("published OpenSSL-signed SHA256SUMS.sig must verify under aws-lc-rs");
+    // Real OpenSSL-signed historical release SHA256SUMS + SHA256SUMS.sig loaded from
+    // tests/fixtures/ verifies cleanly under aws-lc-rs against its pinned historical signer key
+    // (decoupled from mutable runtime RELEASE_KEYS and keeping version literals out of src/, W5-07).
+    const HISTORICAL_INTEROP_KEY_A: [u8; 32] = [
+        0xd3, 0xf9, 0xa8, 0xc1, 0xbf, 0x36, 0x41, 0xcc, 0x92, 0x48, 0xa2, 0x1d, 0x14, 0x47, 0x33,
+        0x1d, 0xb9, 0x4b, 0x1e, 0x9d, 0x51, 0xcd, 0xff, 0x5e, 0xf9, 0xd5, 0x96, 0x8e, 0xf5, 0x51,
+        0xb4, 0x6e,
+    ];
+    let historical_sums: &[u8] = include_bytes!("../../tests/fixtures/historical_sums.txt");
+    let historical_sig: &[u8] = include_bytes!("../../tests/fixtures/historical_sums.sig");
+    verify_sums_with_keys(historical_sums, historical_sig, &[HISTORICAL_INTEROP_KEY_A])
+        .expect("published OpenSSL-signed SHA256SUMS.sig must verify under aws-lc-rs");
+    let mut tampered_sums = historical_sums.to_vec();
+    tampered_sums.extend_from_slice(b"extra\n");
     assert_eq!(
         lifecycle_code(
-            &verify_sums_with_keys(
-                format!("{historical_sums}extra\n").as_bytes(),
-                historical_sig.as_bytes(),
-                RELEASE_KEYS,
-            )
-            .unwrap_err()
+            &verify_sums_with_keys(&tampered_sums, historical_sig, &[HISTORICAL_INTEROP_KEY_A])
+                .unwrap_err()
         ),
         "update_signature_invalid"
     );
@@ -2638,6 +2630,7 @@ fn signature_envelope_parser_enforces_strict_grammar_and_rotation_rules() {
 #[tokio::test]
 async fn discover_publication_enforces_signature_before_manifest_and_six_assets() {
     let (kp, pk) = test_ed25519_keypair(0x44);
+    crate::net::ensure_crypto_provider();
     let client = Client::new();
     assert_eq!(
         lifecycle_code(
@@ -2861,6 +2854,7 @@ async fn discover_publication_enforces_signature_before_manifest_and_six_assets(
 #[tokio::test]
 async fn compare_throttling_maps_to_typed_update_source_throttled_without_activation() {
     let (kp, pk) = test_ed25519_keypair(0x55);
+    crate::net::ensure_crypto_provider();
     let client = Client::new();
     let version = Version::new(2, 0, 0);
     let target = "x86_64-unknown-linux-musl";

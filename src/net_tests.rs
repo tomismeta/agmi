@@ -732,14 +732,16 @@ fn aws_lc_rs_tls13_negotiates_x25519mlkem768_and_falls_back_to_x25519() {
 
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_cert_der)).unwrap();
+    // Exercise the process-wide installed default provider on the client (W5-09).
+    let installed_provider = rustls::crypto::CryptoProvider::get_default()
+        .expect("ensure_crypto_provider must install process-default CryptoProvider")
+        .clone();
     let client_cfg = Arc::new(
-        ClientConfig::builder_with_provider(
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        )
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        ClientConfig::builder_with_provider(installed_provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     );
 
     let run_handshake = |server_cfg: Arc<ServerConfig>| -> NamedGroup {
@@ -774,6 +776,14 @@ fn aws_lc_rs_tls13_negotiates_x25519mlkem768_and_falls_back_to_x25519() {
             }
         }
         assert!(!client.is_handshaking() && !server.is_handshaking());
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
         let client_kx = client.negotiated_key_exchange_group().unwrap().name();
         let server_kx = server.negotiated_key_exchange_group().unwrap().name();
         assert_eq!(client_kx, server_kx);

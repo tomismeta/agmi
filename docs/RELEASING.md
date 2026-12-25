@@ -4,19 +4,20 @@ End-to-end release, offline Ed25519 signing, verification, and key-rotation runb
 
 ## 1. Candidate Preparation & Qualification
 1. Prepare the release candidate commit in an isolated checkout based on `origin/main`, including:
-   - Final `Cargo.toml` version bump and `Cargo.lock` verification (only audited dependencies; single locked `ring` version; zero `formal/`, `tools/`, or `tests/formal_conformance*` files in `cargo package --list --locked`).
+   - Final `Cargo.toml` version bump and `Cargo.lock` verification (only audited dependencies; zero active `ring` crates and a single locked `aws-lc-rs` version; zero `formal/`, `tools/`, or `tests/formal_conformance*` files in `cargo package --list --locked`).
+   - Protected runtime/service forward contracts: keep `Environment="AGMI_MANAGED_SERVICE=1"` with canonical `--config "%h/.config/agmi/config.toml"` units compatible with N−1 rollback on `default`, exact 14-key embedded `BUILD-INFO.txt`, exact `bound_dispute_fence=1`, and SQLite journal format `5`.
    - Audited production Ed25519 release public key(s) configured across the runtime pins (`src/update.rs` `RELEASE_KEYS` and matching repository variable `AGMI_EXPECT_RELEASE_KEY_IDS`) and publisher gate (`.github/workflows/publish-crate.yml` `PINNED_RELEASE_KEYS_JSON`). In steady state and rotation stage R1 both sets match; during rotation stage R2 runtime pins advance to `[B]` while publisher pins intentionally stay `[A, B]` (see §5).
    - Final `CHANGELOG.md` and `README.md` updates **before** qualification so the CI-qualified canary binary reports `X.Y.Z` and matches the tagged release binary.
 2. Run deterministic **local developer rehearsal** (formatting, Clippy, dependency/package-list policy, unit tests, `test_qualification.py`, `test_release_signing.py`, Lean 4 + axiom/lockstep oracle, transport boundary fixture, and cases 1–22 of the bidirectional N−1 rollback drill using debug `target/debug/agmi`, skipping Case 13 without touching the operator's account home) plus RustSec audit (`cargo audit --file /absolute/path/to/agmi/Cargo.lock --deny warnings` from outside the checkout):
    ```sh
    tools/local-gates.sh --prior /path/to/verified-prior-agmi --prior-sha256 <prior-sha256> --rehearsal
    ```
-   Local rehearsal is **not** release acceptance. Full bidirectional release acceptance, including advisory, origin fallback, pacing, participation-controller, crash recovery and spool-format-1 interoperability cases, runs in Linux CI (`acceptance-n-minus-one`) or on a clean disposable Linux UID (`AGMI_ROLLBACK_ISOLATED_UID=1`, non-root, `HOME` matching passwd home, **no** `--allow-rehearsal`) against the exact pinned `v0.7.0` binary and the qualified clean release `x86_64-unknown-linux-musl` candidate binary:
+   Local rehearsal is **not** release acceptance. Full bidirectional release acceptance, including advisory, origin fallback, pacing, participation-controller, crash recovery and spool-format-1 interoperability cases, runs in Linux CI (`acceptance-n-minus-one`) or on a clean disposable Linux UID (`AGMI_ROLLBACK_ISOLATED_UID=1`, non-root, `HOME` matching passwd home, **no** `--allow-rehearsal`) against the exact pinned `v0.7.1` binary and the qualified clean release `x86_64-unknown-linux-musl` candidate binary:
    ```sh
    AGMI_ROLLBACK_ISOLATED_UID=1 \
-   AGMI_PRIOR_BIN=/path/to/verified-v0.7.0-agmi \
+   AGMI_PRIOR_BIN=/path/to/verified-v0.7.1-agmi \
    python3 -B tools/rollback-drill.py \
-     --prior v0.7.0 \
+     --prior v0.7.1 \
      --candidate /path/to/qualified-musl-release-agmi \
      --candidate-sha256 <candidate-binary-sha256> \
      --expected-candidate-commit <40-lowerhex-commit>
