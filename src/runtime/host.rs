@@ -1354,6 +1354,7 @@ fn identity_read_failure(failure: crate::protocol::ReadFailure) -> HostedIdentit
         | ReadFailure::Request
         | ReadFailure::BodyInterrupted => HostedIdentityOutcome::Unavailable,
         ReadFailure::ResponseTooLarge
+        | ReadFailure::UnsupportedContentEncoding
         | ReadFailure::InvalidJson
         | ReadFailure::CredentialEchoRedacted
         | ReadFailure::BoundJobExpiryConflict => HostedIdentityOutcome::InvalidResponse,

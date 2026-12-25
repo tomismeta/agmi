@@ -2055,16 +2055,14 @@ fn replace_link(target: &Path, destination: &Path) -> Result<()> {
     owned.armed = false;
     Ok(())
 }
-fn prerequisite(program: &Path) -> bool {
-    let executable = |path: &Path| {
-        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    if program.components().count() > 1 {
-        return executable(program);
+fn prerequisite(program: &mut PathBuf) -> bool {
+    match crate::solver::resolve_trusted_executable(program) {
+        Ok(resolved) => {
+            *program = resolved;
+            true
+        }
+        Err(_) => false,
     }
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|path| executable(&path.join(program)))
-    })
 }
 /// Hardened SSH D-Bus auto-detection for non-root Linux sessions where
 /// `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS` was stripped by SSH.
@@ -2834,7 +2832,9 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             let peek_nonce = peek.header.nonce.clone();
             installation.failure = "manager_context_mismatch";
             installation.account_context()?;
-            if !prerequisite(&installation.analyze) || !prerequisite(&installation.systemctl) {
+            if !prerequisite(&mut installation.analyze)
+                || !prerequisite(&mut installation.systemctl)
+            {
                 installation.failure = "missing_prerequisite";
                 anyhow::bail!("missing systemd prerequisite");
             }
@@ -3093,7 +3093,10 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
         }
         if request.action == "service" && request.target == "status" {
             installation.failure = "missing_prerequisite";
-            ensure!(prerequisite(&installation.systemctl), "missing systemctl");
+            ensure!(
+                prerequisite(&mut installation.systemctl),
+                "missing systemctl"
+            );
             installation.failure = "manager_context_mismatch";
             installation.manager_context()?;
             installation.phase = "status";
@@ -3102,8 +3105,8 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
         }
         // Stage never needs a user manager, only the unit verifier. Other
         // actions still require both systemd tools before taking the lock.
-        if !prerequisite(&installation.analyze)
-            || (request.action != "stage" && !prerequisite(&installation.systemctl))
+        if !prerequisite(&mut installation.analyze)
+            || (request.action != "stage" && !prerequisite(&mut installation.systemctl))
         {
             installation.failure = "missing_prerequisite";
             anyhow::bail!("missing systemd prerequisite");

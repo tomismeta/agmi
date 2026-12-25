@@ -822,7 +822,7 @@ pub(in super::super) fn with_repair_runtime(
     )
     .map_err(repair_unavailable)?;
     installation.account_context().map_err(repair_unavailable)?;
-    if !prerequisite(&installation.systemctl) {
+    if !prerequisite(&mut installation.systemctl) {
         return caller_managed_repair("unsupported_host", repair);
     }
     if !exists(&installation.root).map_err(repair_unavailable)? {

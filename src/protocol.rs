@@ -82,8 +82,9 @@ mod transport;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use transport::HostedIdentityBody;
 pub(crate) use transport::{
-    EffectDeadline, EffectDispatchCutoff, HeaderRestrictionsSlot, HostedResponse, ReadDeadline,
-    RequestContext, RequestMeta, RestrictionBasis, RestrictionEvidence, RestrictionScope,
+    EffectDeadline, EffectDispatchCutoff, HeaderIngest, HeaderRestrictionsSlot, HostedResponse,
+    ReadDeadline, RequestContext, RequestMeta, RestrictionBasis, RestrictionEvidence,
+    RestrictionScope,
 };
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -140,6 +141,37 @@ pub(crate) enum EffectIntent {
     Grade(GradeIntent),
     Mine(MineIntent),
 }
+/// An inert prepared hosted mutation request. Does not implement `Future` and
+/// can only be executed by consuming a move-only `CommittedDispatch` issued by
+/// `Store::admit_effect_dispatch` after journal commit and witness publication.
+pub(crate) struct PreparedEffect {
+    future: std::pin::Pin<Box<dyn Future<Output = Result<HostedResponse>> + Send + 'static>>,
+}
+
+impl PreparedEffect {
+    fn new(future: impl Future<Output = Result<HostedResponse>> + Send + 'static) -> Self {
+        Self {
+            future: Box::pin(future),
+        }
+    }
+
+    pub(crate) async fn dispatch(
+        self,
+        permit: crate::store::CommittedDispatch,
+    ) -> Result<HostedResponse> {
+        if permit.authorize_send(std::time::Instant::now()) {
+            self.future.await
+        } else {
+            Err(anyhow::anyhow!("dispatch send fence closed"))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn dispatch_unchecked_for_test(self) -> Result<HostedResponse> {
+        self.future.await
+    }
+}
+
 impl EffectIntent {
     pub(crate) fn lane(&self) -> LaneId {
         match self {
@@ -164,7 +196,7 @@ impl EffectIntent {
         meta: RequestMeta,
         header_slot: HeaderRestrictionsSlot,
         cutoff: Option<EffectDispatchCutoff>,
-    ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+    ) -> Result<PreparedEffect> {
         self.prepare_with_header_slot_cutoff_and_activity(
             protocol,
             payload,
@@ -186,7 +218,7 @@ impl EffectIntent {
         header_slot: HeaderRestrictionsSlot,
         cutoff: Option<EffectDispatchCutoff>,
         activity: Option<FlightActivity>,
-    ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+    ) -> Result<PreparedEffect> {
         protocol.prepare_submission_with_slot(
             self.lane(),
             payload,
@@ -209,6 +241,7 @@ pub(crate) enum ReadFailure {
     Request,
     BodyInterrupted,
     ResponseTooLarge,
+    UnsupportedContentEncoding,
     InvalidJson,
     CredentialEchoRedacted,
     BoundJobExpiryConflict,
@@ -222,6 +255,7 @@ impl ReadFailure {
             Self::Request => "request",
             Self::BodyInterrupted => "body_interrupted",
             Self::ResponseTooLarge => "response_too_large",
+            Self::UnsupportedContentEncoding => "unsupported_content_encoding",
             Self::InvalidJson => "invalid_json",
             Self::CredentialEchoRedacted => "credential_echo_redacted",
             Self::BoundJobExpiryConflict => BOUND_JOB_EXPIRY_CONFLICT,
@@ -271,6 +305,9 @@ pub(crate) async fn finish_raw_response(mut response: reqwest::Response) -> Resu
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    if !crate::net::content_encoding_is_identity(response.headers()) {
+        return Err(ReadFailure::UnsupportedContentEncoding.into());
+    }
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -317,12 +354,18 @@ pub(crate) struct Protocol {
     connect_timeout: Duration,
     credential_reference: String,
     credential_instance: u64,
+    credential_digest: Option<String>,
     origin: Url,
     router: Arc<OriginRouter>,
     api: ApiEndpoints,
     chain: String,
     address: String,
     key: Option<HeaderValue>,
+}
+
+pub(crate) struct CredentialSnapshot {
+    pub(crate) header: HeaderValue,
+    pub(crate) digest: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Response {
@@ -486,16 +529,16 @@ impl Protocol {
 
     pub(crate) fn new_with_plan(config: &Config, plan: OriginPlan) -> Result<Self> {
         config.validate()?;
-        let key = if config.network.credential_file.as_os_str().is_empty() {
+        let snapshot = if config.network.credential_file.as_os_str().is_empty() {
             None
         } else {
-            Some(read_credential(&config.network.credential_file)?)
+            Some(read_credential_snapshot(&config.network.credential_file)?)
         };
         let router = Arc::new(OriginRouter::new(
             plan,
             Arc::new(RetryAdmissionFence::new()),
         ));
-        Self::with_key_client_and_router(config, key, None, router)
+        Self::with_snapshot_client_and_router(config, snapshot, None, router)
     }
 
     #[cfg(test)]
@@ -505,7 +548,7 @@ impl Protocol {
             plan,
             Arc::new(RetryAdmissionFence::new()),
         ));
-        Self::with_key_client_and_router(config, key, None, router)
+        Self::with_key_client_and_router(config, key, None, None, router)
     }
 
     pub(crate) fn with_credential_and_plan(
@@ -518,7 +561,14 @@ impl Protocol {
             plan,
             Arc::new(RetryAdmissionFence::new()),
         ));
-        Self::with_key_client_and_router(config, Some(parse_credential(bytes)?), None, router)
+        let digest = crate::fs_util::sha256_hex(bytes);
+        Self::with_key_client_and_router(
+            config,
+            Some(parse_credential(bytes)?),
+            Some(digest),
+            None,
+            router,
+        )
     }
 
     #[cfg(test)]
@@ -534,10 +584,25 @@ impl Protocol {
         reset_preference: bool,
     ) -> Result<Self> {
         config.validate()?;
-        let key = if config.network.credential_file.as_os_str().is_empty() {
+        let snapshot = if config.network.credential_file.as_os_str().is_empty() {
             None
         } else {
-            Some(read_credential(&config.network.credential_file)?)
+            Some(read_credential_snapshot(&config.network.credential_file)?)
+        };
+        Self::reload_with_plan_and_snapshot(config, previous, plan, reset_preference, snapshot)
+    }
+
+    pub(crate) fn reload_with_plan_and_snapshot(
+        config: &Config,
+        previous: &Self,
+        plan: OriginPlan,
+        reset_preference: bool,
+        snapshot: Option<CredentialSnapshot>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let (key, digest) = match snapshot {
+            Some(snapshot) => (Some(snapshot.header), Some(snapshot.digest)),
+            None => (None, None),
         };
         let origin = config.network.origin()?;
         let credential_changed = key != previous.key;
@@ -548,7 +613,8 @@ impl Protocol {
         ));
         let existing_client = (router.plan().connect_timeout() == previous.connect_timeout)
             .then(|| previous.client.clone());
-        let mut protocol = Self::with_key_client_and_router(config, key, existing_client, router)?;
+        let mut protocol =
+            Self::with_key_client_and_router(config, key, digest, existing_client, router)?;
         if !credential_changed {
             protocol.credential_instance = previous.credential_instance;
         }
@@ -557,6 +623,10 @@ impl Protocol {
 
     pub(crate) fn credential_instance(&self) -> u64 {
         self.credential_instance
+    }
+
+    pub(crate) fn credential_digest(&self) -> Option<&str> {
+        self.credential_digest.as_deref()
     }
 
     pub(crate) fn credential_reference(&self) -> &str {
@@ -581,9 +651,23 @@ impl Protocol {
         self.router.plan()
     }
 
+    fn with_snapshot_client_and_router(
+        config: &Config,
+        snapshot: Option<CredentialSnapshot>,
+        existing_client: Option<Client>,
+        router: Arc<OriginRouter>,
+    ) -> Result<Self> {
+        let (key, digest) = match snapshot {
+            Some(snapshot) => (Some(snapshot.header), Some(snapshot.digest)),
+            None => (None, None),
+        };
+        Self::with_key_client_and_router(config, key, digest, existing_client, router)
+    }
+
     fn with_key_client_and_router(
         config: &Config,
         key: Option<HeaderValue>,
+        credential_digest: Option<String>,
         existing_client: Option<Client>,
         router: Arc<OriginRouter>,
     ) -> Result<Self> {
@@ -610,6 +694,7 @@ impl Protocol {
                 .to_string_lossy()
                 .into_owned(),
             credential_instance: NEXT_CREDENTIAL_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            credential_digest,
             origin: config.network.origin()?,
             router,
             api: config.network.api.clone(),
@@ -816,7 +901,7 @@ impl Protocol {
         payload: &Value,
         deadline: EffectDeadline,
         meta: RequestMeta,
-    ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+    ) -> Result<PreparedEffect> {
         self.prepare_submission_with_slot(kind, payload, deadline, meta, None, None, None)
     }
 
@@ -830,7 +915,7 @@ impl Protocol {
         header_slot: Option<HeaderRestrictionsSlot>,
         effect_cutoff: Option<EffectDispatchCutoff>,
         activity: Option<FlightActivity>,
-    ) -> Result<impl Future<Output = Result<HostedResponse>> + Send + 'static + use<>> {
+    ) -> Result<PreparedEffect> {
         ensure!(
             self.key.is_some() && !self.address.is_empty(),
             "submission requires configured identity"
@@ -850,7 +935,7 @@ impl Protocol {
         } else {
             Some(payload)
         };
-        self.request_query(QueryRequest {
+        let fut = self.request_query(QueryRequest {
             endpoint,
             parameter: None,
             payload: body,
@@ -862,7 +947,8 @@ impl Protocol {
             fence_token: None,
             activity,
             pre_reserved_lease: None,
-        })
+        })?;
+        Ok(PreparedEffect::new(fut))
     }
 
     fn build_candidate_urls(
@@ -1305,11 +1391,12 @@ impl Protocol {
             if has_header_restriction && let Some(activity) = &plan.activity {
                 activity.record_restricted_once(header_delay.is_some(), header_retry_after_invalid);
             }
+            let has_header_evidence = !header_restrictions.is_empty();
             if let Some(slot) = &header_slot {
                 slot.record_with_fence(header_restrictions, router.fence(), has_header_restriction);
-                if context.endpoint == Endpoint::ExplorerTx
-                    && has_header_restriction
-                    && header_delay.is_some()
+                if has_header_evidence
+                    && ((context.endpoint == Endpoint::ExplorerTx && header_delay.is_some())
+                        || context.authenticated)
                 {
                     slot.persist_header()?;
                 }
@@ -1338,6 +1425,26 @@ impl Protocol {
                     read_failure: Some(failure),
                 })
             };
+            if !crate::net::content_encoding_is_identity(response.headers()) {
+                let elapsed_ms = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                router.record_window_outcome(
+                    current_origin,
+                    crate::net::origins::WindowOutcome::Failure(
+                        crate::net::origins::WindowFailureReason::UnusableHttp,
+                    ),
+                    Some(elapsed_ms),
+                );
+                Self::finish_unusable_transport(
+                    &router,
+                    &mut attempt_plan,
+                    breaker_lease,
+                    current_origin,
+                    probe_primary_failure,
+                    crate::decision::circuit_breaker::ObservationKind::Other,
+                    has_header_restriction,
+                );
+                return Ok(unavailable(ReadFailure::UnsupportedContentEncoding));
+            }
             let bytes = match Self::read_bounded_body(&mut response, deadline_at).await {
                 Ok(bytes) => bytes,
                 Err(failure) => {
@@ -2042,7 +2149,7 @@ pub(crate) fn parse_selected_assignment(
     }
     parse_assignment(&bound)
 }
-fn read_credential(path: &Path) -> Result<HeaderValue> {
+pub(crate) fn read_credential_snapshot(path: &Path) -> Result<CredentialSnapshot> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2093,7 +2200,19 @@ fn read_credential(path: &Path) -> Result<HeaderValue> {
         bytes.0.extend_from_slice(&chunk[..take]);
         crate::fs_util::wipe_bytes(&mut chunk[..n]);
     }
-    Ok(parse_credential(&bytes.0)?)
+    ensure!(
+        bytes.0.len() <= 4096,
+        "credential must be a bounded regular file"
+    );
+    // Hash the exact raw pre-trim bytes for byte-identical compatibility with N-1 journals.
+    let digest = crate::fs_util::sha256_hex(&bytes.0);
+    let header = parse_credential(&bytes.0)?;
+    Ok(CredentialSnapshot { header, digest })
+}
+
+#[cfg(test)]
+fn read_credential(path: &Path) -> Result<HeaderValue> {
+    Ok(read_credential_snapshot(path)?.header)
 }
 
 fn parse_credential(bytes: &[u8]) -> std::result::Result<HeaderValue, CredentialFormatError> {

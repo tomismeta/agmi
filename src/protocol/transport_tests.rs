@@ -341,7 +341,7 @@ async fn independent_owner_deadlines_bound_complete_bodies_including_mine() {
             ReadDeadline::seconds(3).unwrap(),
             meta()
         ),
-        mine,
+        mine.dispatch_unchecked_for_test(),
     );
     let short = short.unwrap();
     let long = long.unwrap();
@@ -424,7 +424,7 @@ mod authority_tests {
         );
         drop(payload);
         drop(protocol);
-        let task = tokio::spawn(future);
+        let task = tokio::spawn(future.dispatch_unchecked_for_test());
         let (mut stream, _) = listener.accept().await.unwrap();
         receive_headers(&mut stream).await;
         let body = r#"{"ok":true,"attested":0}"#;
@@ -559,6 +559,7 @@ mod authority_tests {
                 mine_meta,
             )
             .unwrap()
+            .dispatch_unchecked_for_test()
             .await;
         assert!(
             mine_res.is_err(),
@@ -926,6 +927,7 @@ mod authority_tests {
                 }),
             )
             .unwrap()
+            .dispatch_unchecked_for_test()
             .await
             .unwrap();
         assert_eq!(ok.response.status, 200);
@@ -952,6 +954,7 @@ mod authority_tests {
                 }),
             )
             .unwrap()
+            .dispatch_unchecked_for_test()
             .await;
         assert!(blocked.is_err());
         mirror1_task.await.unwrap();
@@ -1022,6 +1025,7 @@ mod authority_tests {
                 },
             )
             .unwrap()
+            .dispatch_unchecked_for_test()
             .await;
         assert!(ans_err.is_err());
 
@@ -1047,6 +1051,7 @@ mod authority_tests {
                 },
             )
             .unwrap()
+            .dispatch_unchecked_for_test()
             .await
             .unwrap();
         assert_eq!(grade_resp.response.status, 502);
@@ -1068,6 +1073,7 @@ mod authority_tests {
                 },
             )
             .unwrap()
+            .dispatch_unchecked_for_test()
             .await;
         assert!(mine_err.is_err());
 
@@ -1888,6 +1894,7 @@ mod authority_tests {
                     },
                 )
                 .unwrap()
+                .dispatch_unchecked_for_test()
                 .await
                 .unwrap();
             assert_eq!(resp.response.status, expected_status);
@@ -2530,6 +2537,103 @@ mod authority_tests {
             proto_dead.blocked_classes_mask(),
             0,
             "F-08: two genuine pre-connect outages MUST open the breaker"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_identity_content_encoding_fails_closed_preserving_retry_after_and_no_effect_retry()
+    {
+        use crate::protocol::{OriginPlan, ReadFailure};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for (status_line, extra_hdr) in [
+                ("429 Too Many Requests", "Retry-After: 45\r\n"),
+                ("200 OK", ""),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                receive_headers(&mut stream).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\n{extra_hdr}Content-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nxxxx"
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.network.base_url = format!("http://{addr}");
+        cfg.network.trusted_origins = vec![cfg.network.base_url.clone()];
+        cfg.network.address = format!("poa1{}", "1".repeat(32));
+        let proto = Protocol::with_credential_and_plan(
+            &cfg,
+            b"pk_test_encoding_key",
+            OriginPlan::primary_only(cfg.network.origin().unwrap()),
+        )
+        .unwrap();
+        let meta = RequestMeta {
+            request_id: "enc-1".into(),
+            database_id: "journal".into(),
+            authority_epoch: 1,
+            owner: Some(LaneId::Answer),
+            operation_id: Some("op-enc".into()),
+            read_key: None,
+            binding_revision: Some(1),
+            dispatch_sequence: Some(1),
+        };
+        let get_resp = proto
+            .get_with_slot(
+                Endpoint::Challenge,
+                None,
+                ReadDeadline::seconds(3).unwrap(),
+                meta.clone(),
+                Some(HeaderRestrictionsSlot::new()),
+                Some(proto.capture_fence_token()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.response.status, 429);
+        assert_eq!(get_resp.header_retry_after_seconds, Some(45));
+        assert_eq!(
+            get_resp.response.read_failure,
+            Some(ReadFailure::UnsupportedContentEncoding)
+        );
+        assert_eq!(get_resp.response.body, serde_json::Value::Null);
+
+        let payload = serde_json::json!({"answer": "Clock bridge answer text."});
+        let post_resp = proto
+            .prepare_submission(
+                LaneId::Answer,
+                &payload,
+                EffectDeadline::seconds(3).unwrap(),
+                meta,
+            )
+            .unwrap()
+            .dispatch_unchecked_for_test()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.response.status, 200);
+        assert_eq!(
+            post_resp.response.read_failure,
+            Some(ReadFailure::UnsupportedContentEncoding)
+        );
+        assert!(matches!(
+            classify_source(LaneId::Answer, &post_resp.response, ResponseSource::Submit),
+            Outcome::Unknown { .. }
+        ));
+        server.await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "compressed response must never trigger effect retry"
         );
     }
 }

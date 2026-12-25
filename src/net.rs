@@ -3,7 +3,10 @@ pub mod origins;
 pub mod traffic;
 
 use anyhow::Result;
-use reqwest::{Client, ClientBuilder, Url};
+use reqwest::{
+    Client, ClientBuilder, Url,
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, HeaderMap, HeaderValue},
+};
 use std::time::Duration;
 
 pub const MINEPOA_PRIMARY_ORIGIN: &str = "https://minepoa.com";
@@ -23,7 +26,10 @@ pub(crate) enum ClientKind {
 }
 
 fn base_builder() -> ClientBuilder {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     Client::builder()
+        .default_headers(default_headers)
         .use_rustls_tls()
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .http1_only()
@@ -31,6 +37,29 @@ fn base_builder() -> ClientBuilder {
         .pool_max_idle_per_host(2)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+}
+
+/// Fail-closed check ensuring an HTTP response carries no non-identity `Content-Encoding`.
+/// Absent headers or comma-separated `identity` tokens (case-insensitive) are accepted;
+/// non-UTF-8, empty, or compressed/unknown encodings are rejected before reading body bytes.
+pub(crate) fn content_encoding_is_identity(headers: &HeaderMap) -> bool {
+    for raw in headers.get_all(CONTENT_ENCODING) {
+        let Ok(text) = raw.to_str() else {
+            return false;
+        };
+        let mut saw_token = false;
+        for token in text.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() || !trimmed.eq_ignore_ascii_case("identity") {
+                return false;
+            }
+            saw_token = true;
+        }
+        if !saw_token {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn client(kind: ClientKind) -> Result<Client> {

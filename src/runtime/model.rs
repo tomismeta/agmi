@@ -385,6 +385,15 @@ impl ModelSlot {
         {
             return Ok(());
         }
+        if kind == LaneId::Answer
+            && host
+                .store
+                .challenge_contradicts_ready(&work.op, &observation.stamp)?
+        {
+            drop(lane);
+            drop(account);
+            return self.retire(host, &key, "challenge_input_changed", Some("epoch_changed"));
+        }
         let stamp = host.admission_stamp(kind)?;
         let pending = work.pending.as_ref().expect("pending model launch");
         if !pending.session_healthy() {
@@ -487,6 +496,13 @@ impl ModelSlot {
             return Ok(false);
         }
         host.store.continuity()?;
+        if kind == LaneId::Answer
+            && host
+                .store
+                .challenge_contradicts_ready(&work.op, &observation.stamp)?
+        {
+            return Ok(false);
+        }
         Ok(host.permit_current()? && host.scoped_observation_current(kind, observation)?)
     }
     fn retire(

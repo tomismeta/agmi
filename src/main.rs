@@ -3021,6 +3021,7 @@ fn status_watch_transition_key_with_context(value: &Value, provenance_source: &V
                             | "sampled_at"
                             | "heartbeat_age_seconds"
                             | "observation_age_seconds"
+                            | "credential_age_seconds"
                             | "age_seconds"
                             | "binding_age_seconds"
                             | "blocked_seconds"
@@ -3273,7 +3274,24 @@ fn simulate_answer_cli_ok(data: &Value) -> bool {
     }
 }
 
+fn install_redacted_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut stderr = std::io::stderr().lock();
+        if let Some(loc) = info.location() {
+            let _ = writeln!(
+                stderr,
+                "agmi internal panic at {}:{} (payload redacted)",
+                loc.file(),
+                loc.line()
+            );
+        } else {
+            let _ = writeln!(stderr, "agmi internal panic (payload redacted)");
+        }
+    }));
+}
+
 fn main() {
+    install_redacted_panic_hook();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(512 * 1024)

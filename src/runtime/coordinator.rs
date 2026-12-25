@@ -10,6 +10,17 @@ pub(in crate::runtime) struct IdentityPermit {
     completed_at: Instant,
     pub(super) observed_at: i64,
 }
+#[cfg(test)]
+impl IdentityPermit {
+    pub(in crate::runtime) fn for_test(authority_epoch: u64, control: Control) -> Self {
+        Self {
+            authority_epoch,
+            control,
+            completed_at: Instant::now(),
+            observed_at: now(),
+        }
+    }
+}
 pub(in crate::runtime) struct ReadyEffect {
     pub(super) op: Operation,
     pub(super) binding: OperationBinding,
@@ -351,7 +362,7 @@ impl HostContext {
             crate::net::traffic::Counter::Logical,
             1,
         );
-        let dispatch_sequence = committed.sequence;
+        let dispatch_sequence = committed.sequence();
         anyhow::ensure!(
             dispatch_sequence == next_sequence,
             "dispatch sequence changed during guarded handoff"
@@ -375,15 +386,7 @@ impl HostContext {
         let (sender, completion) = oneshot::channel();
         let wake = Arc::clone(&self.wake);
         let task = tokio::spawn(async move {
-            let mut dispatch = committed.fences;
-            let at = Instant::now();
-            dispatch.deadline = at < committed.observation_admit_before;
-            dispatch.permit = at < committed.identity_permit_admit_before;
-            let result = if crate::decision::reconciliation::send(&dispatch) {
-                prepared.await
-            } else {
-                Err(anyhow::anyhow!("dispatch send fence closed"))
-            };
+            let result = prepared.dispatch(committed).await;
             let _ = sender.send(result);
             wake.notify_one();
         });

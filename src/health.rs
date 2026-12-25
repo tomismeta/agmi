@@ -336,15 +336,22 @@ pub(crate) fn extract_origin_delivery_windows(status: &Value) -> Option<Value> {
     Some(sanitized)
 }
 
+const INTERNAL_RUNTIME_POLICY_FIELDS: &[&str] =
+    &["request_activity", "restriction_counts", "read_schedule"];
+
+pub(crate) fn strip_internal_runtime_policy_object(policy: &mut serde_json::Map<String, Value>) {
+    for field in INTERNAL_RUNTIME_POLICY_FIELDS {
+        policy.remove(*field);
+    }
+}
+
 pub(crate) fn strip_internal_runtime_policy_fields(value: &mut Value) {
     if let Some(policy) = value
         .get_mut("effective_runtime")
         .and_then(|er| er.get_mut("policy"))
         .and_then(Value::as_object_mut)
     {
-        policy.remove("request_activity");
-        policy.remove("restriction_counts");
-        policy.remove("read_schedule");
+        strip_internal_runtime_policy_object(policy);
     }
 }
 

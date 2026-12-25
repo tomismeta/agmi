@@ -914,6 +914,34 @@ mode = "off"
         "unchanged real journal with queued work must deduplicate verbose watch ticks"
     );
 
+    // Derived `credential_age_seconds` clock ticks must not produce spurious watch emissions,
+    // whereas a genuine credential status/validity change MUST emit a fresh transition.
+    let cred_tick_1 = json!({
+        "checked_at": 1000,
+        "components": { "api": { "identity": { "status": "verified", "credential_age_seconds": 10 } } },
+        "hosted_identity": { "status": "verified", "credential_age_seconds": 10 }
+    });
+    let cred_tick_2 = json!({
+        "checked_at": 1005,
+        "components": { "api": { "identity": { "status": "verified", "credential_age_seconds": 15 } } },
+        "hosted_identity": { "status": "verified", "credential_age_seconds": 15 }
+    });
+    let cred_changed = json!({
+        "checked_at": 1006,
+        "components": { "api": { "identity": { "status": "authentication_failed", "credential_age_seconds": 16 } } },
+        "hosted_identity": { "status": "authentication_failed", "credential_age_seconds": 16 }
+    });
+    assert_eq!(
+        status_watch_transition_key(&cred_tick_1),
+        status_watch_transition_key(&cred_tick_2),
+        "clock-only credential_age_seconds advance must not emit a watch transition"
+    );
+    assert_ne!(
+        status_watch_transition_key(&cred_tick_2),
+        status_watch_transition_key(&cred_changed),
+        "genuine credential status change must emit a watch transition"
+    );
+
     // A genuine lane control transition MUST produce a distinct transition key immediately.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     agmi::store::set_lane_paused(&cfg, LaneId::Answer, false, &paused_token, deadline).unwrap();

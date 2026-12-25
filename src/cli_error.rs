@@ -19,6 +19,25 @@ fn instr(message: &str, authorization: bool) -> Value {
     json!({"kind": "instruction", "authorization_required": authorization, "message": message})
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionDisposition {
+    Inspect,
+    Repair,
+    Wait,
+    ChangeIntent,
+}
+
+impl ActionDisposition {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Repair => "repair",
+            Self::Wait => "wait",
+            Self::ChangeIntent => "change_intent",
+        }
+    }
+}
+
 pub(crate) fn action(config: Option<&Path>, command: &[&str], authorization: bool) -> Value {
     let mut argv = vec!["agmi".to_owned()];
     if let Some(path) = config {
@@ -33,13 +52,18 @@ pub(crate) fn action(config: Option<&Path>, command: &[&str], authorization: boo
     }
     argv.extend(command.iter().map(|part| (*part).to_owned()));
     let disposition = if command.starts_with(&["doctor", "--repair"]) {
-        "repair"
+        ActionDisposition::Repair
     } else if authorization {
-        "change_intent"
+        ActionDisposition::ChangeIntent
     } else {
-        "inspect"
+        ActionDisposition::Inspect
     };
-    json!({"kind": "command", "argv": argv, "authorization_required": authorization, "disposition": disposition})
+    json!({
+        "kind": "command",
+        "argv": argv,
+        "authorization_required": authorization,
+        "disposition": disposition.as_str()
+    })
 }
 
 fn shell_quote(argument: &str) -> Cow<'_, str> {
@@ -1151,11 +1175,12 @@ pub(crate) fn diagnostics_for(data: &mut Value, config: Option<&Path>, ctx: Invo
 
 pub(super) fn set_action_disposition(action: &mut Value) {
     if action.get("disposition").is_none() {
-        action["disposition"] = json!(match action["kind"].as_str() {
-            Some("wait") => "wait",
-            _ if action["authorization_required"] == true => "change_intent",
-            _ => "inspect",
-        });
+        let disposition = match action["kind"].as_str() {
+            Some("wait") => ActionDisposition::Wait,
+            _ if action["authorization_required"] == true => ActionDisposition::ChangeIntent,
+            _ => ActionDisposition::Inspect,
+        };
+        action["disposition"] = json!(disposition.as_str());
     }
 }
 

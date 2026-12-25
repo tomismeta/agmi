@@ -49,7 +49,7 @@ mod lane_control;
 mod model_attempt;
 mod model_retry;
 pub(crate) use admission::{
-    AdmissionStampSnapshot, EffectCandidate, OperationBinding, PreparationInputs,
+    AdmissionStampSnapshot, CommittedDispatch, EffectCandidate, OperationBinding, PreparationInputs,
 };
 pub(crate) use lane_control::{AdmissionObservation, LaneAdmissionGuard};
 pub use lane_control::{

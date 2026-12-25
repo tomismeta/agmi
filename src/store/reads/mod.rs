@@ -664,8 +664,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn header_restriction_ingest(&self) -> Option<crate::protocol::HeaderIngest> {
+        self.database_file
+            .is_some()
+            .then(|| Box::new(self.public_header_ingest()) as _)
+    }
+
     // A transport task cannot borrow the controller's connection. Lazily open the
-    // same journal only on a public minimum, carrying all original continuity guards.
+    // same journal only on a header minimum, carrying all original continuity guards.
     pub(crate) fn public_header_ingest(
         &self,
     ) -> impl FnOnce(&[RestrictionEvidence]) -> Result<()> + Send + 'static + use<> {

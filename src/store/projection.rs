@@ -2701,9 +2701,7 @@ impl Store {
         policy.map(|raw| {
             let mut sanitized = raw.clone();
             if let Some(obj) = sanitized.as_object_mut() {
-                obj.remove("request_activity");
-                obj.remove("restriction_counts");
-                obj.remove("read_schedule");
+                crate::health::strip_internal_runtime_policy_object(obj);
             }
             sanitized
         })

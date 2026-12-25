@@ -1731,8 +1731,12 @@ fn resolve_executable_in_path(
     bail!("native harness executable unavailable")
 }
 
-fn resolve_executable(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_trusted_executable(path: &Path) -> Result<PathBuf> {
     resolve_executable_in_path(path, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_executable(path: &Path) -> Result<PathBuf> {
+    resolve_trusted_executable(path)
 }
 
 /// Filter a raw `PATH` value down to clean-absolute, `join_paths`-encodable

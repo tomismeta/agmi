@@ -409,7 +409,10 @@ impl HostAccess {
             let protocol = Arc::clone(&self.ctx.protocol);
             let wake = Arc::clone(&self.ctx.wake);
             let fence_token = protocol.capture_fence_token();
-            let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
+            let header_restrictions = match self.ctx.store.header_restriction_ingest() {
+                Some(ingest) => crate::protocol::HeaderRestrictionsSlot::with_header_ingest(ingest),
+                None => crate::protocol::HeaderRestrictionsSlot::new(),
+            };
             let header_slot = header_restrictions.clone();
             let (sender, completion) = oneshot::channel();
             let deadline = group.first().deadline;

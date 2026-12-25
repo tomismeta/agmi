@@ -528,29 +528,81 @@ pub(super) fn managed_controller_ready(report: &Value) -> bool {
         && controller["owner"] == "managed"
 }
 
-fn decision(action: &str, scope: &str, reason: &str, next_at: Option<i64>) -> Value {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperatorAction {
+    Act,
+    Review,
+    Wait,
+    Monitor,
+    None,
+}
+
+impl OperatorAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Act => "act",
+            Self::Review => "review",
+            Self::Wait => "wait",
+            Self::Monitor => "monitor",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperatorScope {
+    Controller,
+    Account,
+    Answer,
+    Judge,
+    Mine,
+    Unknown,
+}
+
+impl OperatorScope {
+    fn from_owner(raw: Option<&str>) -> Self {
+        match raw {
+            Some("controller") => Self::Controller,
+            Some("account") => Self::Account,
+            Some("answer") => Self::Answer,
+            Some("judge") => Self::Judge,
+            Some("mine") => Self::Mine,
+            _ => Self::Unknown,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Account => "account",
+            Self::Answer => "answer",
+            Self::Judge => "judge",
+            Self::Mine => "mine",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn decision(
+    action: OperatorAction,
+    scope: OperatorScope,
+    reason: &str,
+    next_at: Option<i64>,
+) -> Value {
     let reason = if super::vocabulary::DIAGNOSTIC_REASONS.contains(&reason) {
         reason
     } else {
         "evidence_unavailable"
     };
-    json!({"action":action,"scope":scope,"reason":reason,"next_at":next_at})
+    json!({"action":action.as_str(),"scope":scope.as_str(),"reason":reason,"next_at":next_at})
 }
 
 pub(super) fn operator_decision(report: &Value) -> Value {
     let root = &report["intervention"];
     let reason = root["reason"].as_str().unwrap_or("evidence_unavailable");
-    let owner = root["owner"]
-        .as_str()
-        .filter(|owner| {
-            matches!(
-                *owner,
-                "controller" | "account" | "answer" | "judge" | "mine"
-            )
-        })
-        .unwrap_or("unknown");
+    let owner = OperatorScope::from_owner(root["owner"].as_str());
     let scope = if reason.starts_with("hosted_identity_") {
-        "account"
+        OperatorScope::Account
     } else {
         owner
     };
@@ -564,9 +616,9 @@ pub(super) fn operator_decision(report: &Value) -> Value {
             | "lane_control_continuity"
             | "origin_policy_invalid"
             | "doctor_repair_unavailable"
-    ) || (owner == "controller" && root["status"] == "operator_required")
+    ) || (owner == OperatorScope::Controller && root["status"] == "operator_required")
     {
-        return decision("act", scope, reason, None);
+        return decision(OperatorAction::Act, scope, reason, None);
     }
     if let Some(
         state @ ("authority_incomplete"
@@ -577,11 +629,16 @@ pub(super) fn operator_decision(report: &Value) -> Value {
         | "unbound"),
     ) = report["writer_authority"]["state"].as_str()
     {
-        return decision("act", "account", state, None);
+        return decision(OperatorAction::Act, OperatorScope::Account, state, None);
     }
     let identity = super::hosted_identity(report);
     if identity.rejected() {
-        return decision("act", "account", identity.reason(), None);
+        return decision(
+            OperatorAction::Act,
+            OperatorScope::Account,
+            identity.reason(),
+            None,
+        );
     }
     let continuous = controller_continuous(report);
     let mut review = false;
@@ -589,6 +646,7 @@ pub(super) fn operator_decision(report: &Value) -> Value {
     let mut monitor = None;
     let at = report["checked_at"].as_i64().unwrap_or(i64::MAX);
     for lane in LANES {
+        let lane_scope = OperatorScope::from_owner(Some(lane));
         let work = &report["work"][lane];
         let iv = &work["intervention"];
         let code = iv["reason"].as_str().unwrap_or("work_evidence_unavailable");
@@ -621,11 +679,11 @@ pub(super) fn operator_decision(report: &Value) -> Value {
             && !bound
         {
             return decision(
-                "act",
+                OperatorAction::Act,
                 if blocker == "lane_unresolved_capacity" {
-                    lane
+                    lane_scope
                 } else {
-                    "account"
+                    OperatorScope::Account
                 },
                 blocker,
                 None,
@@ -638,11 +696,11 @@ pub(super) fn operator_decision(report: &Value) -> Value {
             );
         if iv["status"] == "operator_required" && !assignment {
             return decision(
-                "act",
+                OperatorAction::Act,
                 if code.starts_with("hosted_identity_") {
-                    "account"
+                    OperatorScope::Account
                 } else {
-                    lane
+                    lane_scope
                 },
                 code,
                 None,
@@ -655,7 +713,7 @@ pub(super) fn operator_decision(report: &Value) -> Value {
         {
             review = true;
         } else if assignment {
-            monitor = Some((lane, "work_evidence_unavailable"));
+            monitor = Some((lane_scope, "work_evidence_unavailable"));
         }
         let timed = continuous
             && step["state"] == "waiting_automatically"
@@ -673,25 +731,35 @@ pub(super) fn operator_decision(report: &Value) -> Value {
                     | "retained_retry_minimum"
                     | "retained_legacy_floor"
             );
-        if (bound || timed) && iv["status"] == "automatic_recovery" && owner == lane {
-            automatic = Some((lane, code, next));
+        if (bound || timed) && iv["status"] == "automatic_recovery" && owner == lane_scope {
+            automatic = Some((lane_scope, code, next));
         }
         if step["state"] == "unknown" || (active && iv["status"] == "undetermined") {
-            monitor.get_or_insert((lane, step["reason"].as_str().unwrap_or(code)));
+            monitor.get_or_insert((lane_scope, step["reason"].as_str().unwrap_or(code)));
         }
     }
     if review {
-        return decision("review", "judge", "current_work_outcome_unresolved", None);
+        return decision(
+            OperatorAction::Review,
+            OperatorScope::Judge,
+            "current_work_outcome_unresolved",
+            None,
+        );
     }
-    if root["status"] == "operator_required" && owner != "judge" {
-        return decision("act", scope, reason, None);
+    if root["status"] == "operator_required" && owner != OperatorScope::Judge {
+        return decision(OperatorAction::Act, scope, reason, None);
     }
     if super::classify_wait(report, false) != super::WaitClass::None {
         if identity.status == "unavailable" {
             let deadline = report["components"]["api"]["identity"]["retry_at"]
                 .as_i64()
                 .filter(|ts| *ts > at);
-            return decision("wait", "account", identity.reason(), deadline);
+            return decision(
+                OperatorAction::Wait,
+                OperatorScope::Account,
+                identity.reason(),
+                deadline,
+            );
         }
         for lane in LANES {
             let iv = &report["work"][lane]["intervention"];
@@ -701,8 +769,8 @@ pub(super) fn operator_decision(report: &Value) -> Value {
             ) || report["participation"]["lanes"][lane]["allowed"] == false
             {
                 return decision(
-                    "wait",
-                    lane,
+                    OperatorAction::Wait,
+                    OperatorScope::from_owner(Some(lane)),
                     iv["reason"].as_str().unwrap_or(reason),
                     iv["next_at"].as_i64().filter(|ts| *ts > at),
                 );
@@ -713,9 +781,9 @@ pub(super) fn operator_decision(report: &Value) -> Value {
         && identity.verified() == Some(true)
         && root["status"] == "automatic_recovery"
         && monitor.is_none()
-        && let Some((lane, code, next)) = automatic
+        && let Some((lane_scope, code, next)) = automatic
     {
-        return decision("wait", lane, code, next);
+        return decision(OperatorAction::Wait, lane_scope, code, next);
     }
     if identity.status != "verified"
         && LANES
@@ -723,24 +791,34 @@ pub(super) fn operator_decision(report: &Value) -> Value {
             .any(|&lane| report["components"][lane]["mode"] == "active")
         && report["paused"] != true
     {
-        return decision("monitor", "account", identity.reason(), None);
+        return decision(
+            OperatorAction::Monitor,
+            OperatorScope::Account,
+            identity.reason(),
+            None,
+        );
     }
-    if root["status"] == "undetermined" && owner == "controller" {
-        return decision("monitor", scope, reason, None);
+    if root["status"] == "undetermined" && owner == OperatorScope::Controller {
+        return decision(OperatorAction::Monitor, scope, reason, None);
     }
     if !continuous && root["unattended"] != false {
-        return decision("monitor", "controller", "continuing_owner_unverified", None);
+        return decision(
+            OperatorAction::Monitor,
+            OperatorScope::Controller,
+            "continuing_owner_unverified",
+            None,
+        );
     }
-    if let Some((lane, code)) = monitor {
-        return decision("monitor", lane, code, None);
+    if let Some((lane_scope, code)) = monitor {
+        return decision(OperatorAction::Monitor, lane_scope, code, None);
     }
     if root["status"] != "none_required"
         || root["unattended"].is_null()
         || report["healthy"] != true
     {
-        return decision("monitor", scope, reason, None);
+        return decision(OperatorAction::Monitor, scope, reason, None);
     }
-    decision("none", scope, reason, None)
+    decision(OperatorAction::None, scope, reason, None)
 }
 
 pub(super) fn unattended_unknown_reason(report: &Value) -> Option<&'static str> {

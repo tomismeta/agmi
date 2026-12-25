@@ -248,10 +248,11 @@ fn open_private(path: &Path, create: bool) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     let opened = file.metadata()?;
+    ensure!(opened.file_type().is_file(), "unsafe_report_cache");
     let current = private_metadata(path, false)?;
     #[cfg(unix)]
     {

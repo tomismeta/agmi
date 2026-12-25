@@ -865,6 +865,14 @@ async fn response(client: &Client, initial: &str, asset: bool) -> Result<reqwest
             response.status() == reqwest::StatusCode::OK,
             failure("update_network_unavailable")
         );
+        // Reject compressed HTTP Content-Encoding on JSON API / text metadata responses.
+        // Release archive bytes (.tar.gz / .crate) are verified end-to-end by SHA-256 + Ed25519.
+        let is_archive_asset =
+            asset && (url.path().ends_with(".tar.gz") || url.path().ends_with(".crate"));
+        ensure!(
+            is_archive_asset || crate::net::content_encoding_is_identity(response.headers()),
+            failure("update_metadata_invalid")
+        );
         return Ok(response);
     }
     Err(failure("update_redirect_refused"))

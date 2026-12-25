@@ -137,7 +137,7 @@ failure_reasons! {
     LengthMismatch=>"length_mismatch", TemporaryFile=>"temporary_file", TemporaryWrite=>"temporary_write",
     HashOrLengthMismatch=>"hash_or_length_mismatch", TemporaryRead=>"temporary_read", InvalidRawReport=>"invalid_raw_report",
     TrailingRawData=>"trailing_raw_data", RawBindingOrSchema=>"raw_binding_or_schema", RetryAfter=>"retry_after",
-    UnsupportedSource=>"unsupported_report_source"
+    UnsupportedSource=>"unsupported_report_source", UnsupportedContentEncoding=>"unsupported_content_encoding"
 }
 impl std::fmt::Display for FailureReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -216,7 +216,8 @@ async fn response_from_origin(
             .map(str::to_owned);
         let header_eligible = crate::net::is_mirror_failover_status(status)
             && delay.is_none()
-            && !retry_after_invalid;
+            && !retry_after_invalid
+            && crate::net::content_encoding_is_identity(response.headers());
         if header_eligible {
             let mut preview = Vec::new();
             let mut resp = response;
@@ -238,6 +239,9 @@ async fn response_from_origin(
             return Err((failure, body_eligible));
         }
         return Err((failure, false));
+    }
+    if !crate::net::content_encoding_is_identity(response.headers()) {
+        return Err((Failure::new("unsupported_content_encoding"), false));
     }
     Ok(response)
 }

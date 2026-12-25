@@ -141,7 +141,7 @@ pub(crate) struct HostedResponse {
     pub(crate) class_settlement: Option<Arc<crate::net::origins::ClassSettlement>>,
 }
 
-type HeaderIngest = Box<dyn FnOnce(&[RestrictionEvidence]) -> Result<()> + Send>;
+pub(crate) type HeaderIngest = Box<dyn FnOnce(&[RestrictionEvidence]) -> Result<()> + Send>;
 
 #[derive(Default)]
 struct HeaderRestrictionsInner {

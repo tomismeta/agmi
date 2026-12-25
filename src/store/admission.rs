@@ -37,10 +37,22 @@ pub(crate) struct EffectCandidate<'a> {
 }
 
 pub(crate) struct CommittedDispatch {
-    pub sequence: i64,
-    pub fences: crate::decision::reconciliation::Dispatch,
-    pub observation_admit_before: Instant,
-    pub identity_permit_admit_before: Instant,
+    sequence: i64,
+    fences: crate::decision::reconciliation::Dispatch,
+    observation_admit_before: Instant,
+    identity_permit_admit_before: Instant,
+}
+
+impl CommittedDispatch {
+    pub(crate) fn sequence(&self) -> i64 {
+        self.sequence
+    }
+
+    pub(crate) fn authorize_send(mut self, at: Instant) -> bool {
+        self.fences.deadline = at < self.observation_admit_before;
+        self.fences.permit = at < self.identity_permit_admit_before;
+        crate::decision::reconciliation::send(&self.fences)
+    }
 }
 
 const _: [LaneId; 3] = LaneId::ALL;

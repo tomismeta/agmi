@@ -2039,9 +2039,13 @@ fn sync_journal_files(db_path: &Path) -> Result<()> {
 
     let db_fd = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(db_path)
         .context("cannot open journal file for durability sync")?;
+    ensure!(
+        db_fd.metadata()?.file_type().is_file(),
+        "journal file is not a regular file"
+    );
     db_fd.sync_all()?;
 
     let mut wal_os = db_path.as_os_str().to_os_string();
@@ -2049,10 +2053,16 @@ fn sync_journal_files(db_path: &Path) -> Result<()> {
     let wal_path = PathBuf::from(wal_os);
     match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(&wal_path)
     {
-        Ok(wal_fd) => wal_fd.sync_all()?,
+        Ok(wal_fd) => {
+            ensure!(
+                wal_fd.metadata()?.file_type().is_file(),
+                "journal WAL sidecar is not a regular file"
+            );
+            wal_fd.sync_all()?;
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context("cannot open journal WAL sidecar for durability sync"),
     }
@@ -4023,5 +4033,18 @@ mod tests {
         assert_eq!(done["postconditions"]["binding_format"], "anchored_v1");
 
         cleanup_account_locks(&cfg, &db_id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_journal_files_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("state.sqlite3");
+        crate::os::files::mkfifo(&fifo, 0o600).unwrap();
+        let err = sync_journal_files(&fifo).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected non-regular file refusal without blocking on FIFO, got: {err}"
+        );
     }
 }

@@ -1,15 +1,5 @@
 use super::*;
 
-fn read_credential_digest(config: &Config) -> Result<Option<String>> {
-    if config.network.credential_file.as_os_str().is_empty() {
-        return Ok(None);
-    }
-    let bytes =
-        crate::fs_util::read_bounded_regular_scrubbed(&config.network.credential_file, 4096, true)
-            .map_err(|_| anyhow::anyhow!("cannot read credential file"))?;
-    Ok(Some(crate::fs_util::sha256_hex(&bytes)))
-}
-
 impl HostAccess {
     pub(super) fn new(
         config_path: PathBuf,
@@ -23,7 +13,7 @@ impl HostAccess {
         let origin_policy_revision = protocol.origin_plan().effective_revision().to_owned();
         let origin_membership_fingerprint =
             protocol.origin_plan().membership_fingerprint().to_owned();
-        let credential_digest = read_credential_digest(&config)?;
+        let credential_digest = protocol.credential_digest().map(str::to_owned);
         let authority_epoch = u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -187,17 +177,25 @@ impl HostContext {
                 bail!("immutable runtime identity changed");
             }
             let origin_policy = config.load_origin_policy(&self.config_path)?;
-            let credential_digest = read_credential_digest(&config)?;
+            let credential_snapshot = if config.network.credential_file.as_os_str().is_empty() {
+                None
+            } else {
+                Some(crate::protocol::read_credential_snapshot(
+                    &config.network.credential_file,
+                )?)
+            };
+            let credential_digest = credential_snapshot.as_ref().map(|s| s.digest.clone());
             let origin_changed = origin_policy.effective_revision != self.origin_policy_revision;
             let membership_changed =
                 origin_policy.plan.membership_fingerprint() != self.origin_membership_fingerprint;
             let credential_changed = credential_digest != self.credential_digest;
             let protocol = if origin_changed || credential_changed {
-                Some(Protocol::reload_with_plan(
+                Some(Protocol::reload_with_plan_and_snapshot(
                     &config,
                     &self.protocol,
                     origin_policy.plan.clone(),
                     membership_changed,
+                    credential_snapshot,
                 )?)
             } else {
                 None

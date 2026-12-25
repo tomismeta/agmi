@@ -1397,3 +1397,298 @@ async fn wave1_runtime_traffic_accounting_shared_challenge_changed_and_restricti
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn authenticated_retry_after_commits_before_stalled_body_and_survives_abort() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::ReadOnly;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let config = runtime.ctx.config.clone();
+    let before = now();
+    let mut flight = runtime.begin_challenge(LaneId::Answer).unwrap().unwrap();
+    let (mut stream, path) = accept(&listener).await;
+    assert!(path.contains("challenge"));
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 120\r\n\r\n{",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), flight.wait_header_restrictions())
+        .await
+        .unwrap();
+    assert!(
+        flight.take().is_none(),
+        "body must still be stalled when header floor becomes durable"
+    );
+    let committed = Store::read_only(&config).unwrap().unwrap();
+    let deadline = committed
+        .request_not_before(&config, Endpoint::Challenge, None)
+        .unwrap();
+    assert!(
+        deadline >= before + 600,
+        "authenticated Retry-After floor must commit before body finishes: deadline={deadline} before={before}"
+    );
+    drop(committed);
+
+    // Simulate abrupt kill/drop while the response body is still stalled.
+    flight
+        .abort(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
+    drop(stream);
+    drop(runtime);
+    let reopened = Store::read_only(&config).unwrap().unwrap();
+    assert_eq!(
+        reopened
+            .request_not_before(&config, Endpoint::Challenge, None)
+            .unwrap(),
+        deadline
+    );
+}
+
+#[tokio::test]
+async fn single_shot_answer_vetoes_launch_when_mine_observes_newer_epoch() {
+    use crate::store::{LaneObservation, LaneObservationStamp};
+
+    let mut config = Config::default();
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Active;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let account = runtime.ctx.gate().unwrap().unwrap();
+    runtime.ctx.store.set_paused(false, &account).unwrap();
+    drop(account);
+    runtime.ctx.permit = Some(crate::runtime::host::IdentityPermit::for_test(
+        runtime.ctx.authority_epoch,
+        runtime.ctx.store.control().unwrap(),
+    ));
+
+    let old_challenge = Challenge {
+        epoch: 100,
+        words: vec!["clock".into(), "bridge".into()],
+        answered: false,
+        min_chars: 20,
+        max_chars: 400,
+        fingerprint: "fp-100".into(),
+    };
+    let old_stamp = runtime.ctx.admission_stamp(LaneId::Answer).unwrap();
+    let ts = now();
+    runtime
+        .ctx
+        .store
+        .seed_lane_observation_for_test(
+            LaneId::Answer,
+            LaneObservationStamp {
+                authority_epoch: old_stamp.authority_epoch,
+                generation: old_stamp.account_generation,
+                request_sequence: 1,
+                started_at: ts,
+                completed_at: ts,
+            },
+            LaneObservation {
+                epoch: old_challenge.epoch,
+                answered: false,
+                fingerprint: &old_challenge.fingerprint,
+                challenge: &json!({}),
+            },
+        )
+        .unwrap();
+    let old_obs =
+        runtime
+            .ctx
+            .build_observation(LaneId::Answer, old_stamp.clone(), Instant::now(), ts);
+
+    // Sibling Mine lane observes epoch 101 under the same authority & generation.
+    let mine_stamp = runtime.ctx.admission_stamp(LaneId::Mine).unwrap();
+    runtime
+        .ctx
+        .store
+        .seed_lane_observation_for_test(
+            LaneId::Mine,
+            LaneObservationStamp {
+                authority_epoch: mine_stamp.authority_epoch,
+                generation: mine_stamp.account_generation,
+                request_sequence: 2,
+                started_at: ts,
+                completed_at: ts,
+            },
+            LaneObservation {
+                epoch: 101,
+                answered: false,
+                fingerprint: "fp-101",
+                challenge: &json!({}),
+            },
+        )
+        .unwrap();
+
+    // Prepare a single-shot Answer operation for epoch 100; final launch check must veto it
+    // cleanly before spawning any native model process.
+    let mut slot = crate::runtime::AnswerModelSlot::default();
+    let task = runtime.ctx.answer_task(&old_challenge).unwrap();
+    let begun = runtime
+        .ctx
+        .begin_answer_model(
+            &mut slot,
+            task,
+            old_challenge.fingerprint.clone(),
+            "100:fp-100",
+            None,
+            &old_obs,
+        )
+        .unwrap();
+    assert!(begun);
+    assert!(
+        !slot.occupied(),
+        "single-shot Answer must veto preflight/launch after sibling Mine observed newer epoch 101"
+    );
+    let status = runtime.ctx.store.status(&runtime.ctx.config).unwrap();
+    let ops = status["operations"].as_array().unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| op["kind"] == "answer" && op["state"] == "discarded" && op["count"] == 1),
+        "vetoed single-shot Answer must retire cleanly as discarded without model spend: {ops:?}"
+    );
+}
+
+#[tokio::test]
+async fn seeded_stateful_crash_and_dispatch_permit_corpus() {
+    use crate::store::{LaneObservation, LaneObservationStamp, PreparationInputs};
+
+    // Fast deterministic seeded stateful crash corpus verifying dispatch witness monotonicity,
+    // move-only CommittedDispatch send gating, and crash-reopen unknown conservation across 32 seeds.
+    for seed in 0_u64..32 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut config = Config::default();
+        config.capabilities.mine.mode = Mode::Active;
+        let (_temp, mut runtime, _stop) = fixture_with(config);
+        let cfg = runtime.ctx.config.clone();
+        let account = runtime.ctx.gate().unwrap().unwrap();
+        runtime.ctx.store.set_paused(false, &account).unwrap();
+        drop(account);
+        let mut expected_seq = runtime.ctx.store.database_identity().unwrap().1;
+        let mut committed_ids = Vec::new();
+
+        for step in 0_u64..4 {
+            let epoch = 500 + seed * 10 + step;
+            let key = format!("mine:{epoch}");
+            let fp = format!("fp-{epoch}");
+            let stamp = runtime.ctx.admission_stamp(LaneId::Mine).unwrap();
+            let ts = now();
+            runtime
+                .ctx
+                .store
+                .seed_lane_observation_for_test(
+                    LaneId::Mine,
+                    LaneObservationStamp {
+                        authority_epoch: stamp.authority_epoch,
+                        generation: stamp.account_generation,
+                        request_sequence: step + 1,
+                        started_at: ts,
+                        completed_at: ts,
+                    },
+                    LaneObservation {
+                        epoch,
+                        answered: false,
+                        fingerprint: &fp,
+                        challenge: &json!({}),
+                    },
+                )
+                .unwrap();
+            let account = runtime.ctx.gate().unwrap().unwrap();
+            let lane_gate =
+                crate::store::LaneAdmissionGuard::try_acquire(&cfg, LaneId::Mine).unwrap();
+            let req = json!({"epoch": epoch, "challenge_fingerprint": fp});
+            let pol = json!({"lane_revision": stamp.lane_config_revision});
+            let op = runtime
+                .ctx
+                .store
+                .begin_preparation(
+                    &cfg,
+                    &account,
+                    &lane_gate,
+                    &stamp,
+                    PreparationInputs {
+                        lane: LaneId::Mine,
+                        key: &key,
+                        request: &req,
+                        retry: None,
+                        policy: &pol,
+                    },
+                )
+                .unwrap()
+                .expect("prepared mine operation");
+            let future = Instant::now() + Duration::from_secs(30);
+            let expired_permit = (next_u64() & 1) == 0;
+            let candidate = crate::store::EffectCandidate {
+                operation: &op,
+                stamp: &stamp,
+                observation_admit_before: future,
+                observation_admit_before_unix: ts + 30,
+                identity_permit_admit_before: if expired_permit {
+                    Instant::now() - Duration::from_millis(1)
+                } else {
+                    future
+                },
+                due_at: ts,
+                coordinator_exclusion: None,
+            };
+            let gates = [lane_gate];
+            let admitted = runtime
+                .ctx
+                .store
+                .admit_effect_dispatch(&cfg, &account, &gates, &[candidate], 0)
+                .unwrap();
+            if expired_permit {
+                assert!(
+                    admitted.is_none(),
+                    "expired identity permit must refuse admission"
+                );
+                assert_eq!(
+                    runtime.ctx.store.database_identity().unwrap().1,
+                    expected_seq
+                );
+                let binding = runtime.ctx.store.operation_binding(&op).unwrap();
+                runtime
+                    .ctx
+                    .store
+                    .retire_unsent(&binding, "expired_identity_permit")
+                    .unwrap();
+                continue;
+            }
+            let permit = admitted.expect("valid dispatch must issue CommittedDispatch");
+            expected_seq += 1;
+            assert_eq!(permit.sequence(), expected_seq);
+            assert!(permit.authorize_send(Instant::now()));
+            committed_ids.push(op.id);
+
+            // Simulate abrupt crash immediately after dispatch_intent + witness commit:
+            // reopening Store must recover every dispatching op conservatively to `unknown`,
+            // never erasing or re-enabling replay.
+            drop(gates);
+            drop(account);
+            drop(runtime);
+            let mut reopened = Store::open(&cfg).unwrap();
+            reopened.recover().unwrap();
+            assert_eq!(reopened.database_identity().unwrap().1, expected_seq);
+            for op_id in &committed_ids {
+                let row = reopened
+                    .operation(*op_id)
+                    .unwrap()
+                    .expect("committed operation must survive crash");
+                assert_eq!(
+                    row.state, "unknown",
+                    "seed {seed} step {step}: interrupted dispatching op must recover to unknown"
+                );
+            }
+            break;
+        }
+    }
+}

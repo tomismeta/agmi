@@ -357,3 +357,68 @@ async fn tls_client_accepts_tls12_and_tls13_with_test_ca_and_rejects_untrusted()
     assert_eq!(resp.status().as_u16(), 302);
     server.await.unwrap();
 }
+
+#[test]
+fn content_encoding_policy_accepts_only_absent_or_identity() {
+    use reqwest::header::{CONTENT_ENCODING, HeaderMap, HeaderValue};
+
+    let empty = HeaderMap::new();
+    assert!(content_encoding_is_identity(&empty));
+
+    for ok in ["identity", "IDENTITY", "identity, Identity"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_str(ok).unwrap());
+        assert!(content_encoding_is_identity(&headers), "expected ok: {ok}");
+    }
+
+    for bad in ["gzip", "br", "deflate", "zstd", "identity, gzip", "", " , "] {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_str(bad).unwrap());
+        assert!(
+            !content_encoding_is_identity(&headers),
+            "expected rejection: {bad:?}"
+        );
+    }
+
+    let mut non_utf8 = HeaderMap::new();
+    non_utf8.insert(
+        CONTENT_ENCODING,
+        HeaderValue::from_bytes(b"identity\xff").unwrap(),
+    );
+    assert!(!content_encoding_is_identity(&non_utf8));
+
+    let mut multi = HeaderMap::new();
+    multi.append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+    multi.append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    assert!(!content_encoding_is_identity(&multi));
+}
+
+#[tokio::test]
+async fn outbound_clients_send_accept_encoding_identity_by_default() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await;
+        raw
+    });
+    let client = client(ClientKind::Hosted).unwrap();
+    let resp = client
+        .get(format!("http://{addr}/probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let request_raw = server.await.unwrap();
+    assert!(
+        request_raw.contains("accept-encoding: identity\r\n"),
+        "expected Accept-Encoding: identity on wire, got:\n{request_raw}"
+    );
+}

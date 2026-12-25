@@ -1688,3 +1688,45 @@ fn contradictory_duplicate_flight_and_terminal_rejections_stay_unknown() {
         assert!(matches!(outcome, Outcome::Unknown { .. }));
     }
 }
+
+#[test]
+fn credential_snapshot_hashes_exact_raw_bytes_across_line_endings_and_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, raw, expected_token) in [
+        (
+            "lf.key",
+            b"pk_test_alpha_1234\n".as_slice(),
+            "pk_test_alpha_1234",
+        ),
+        (
+            "crlf.key",
+            b"pk_test_alpha_1234\r\n".as_slice(),
+            "pk_test_alpha_1234",
+        ),
+        (
+            "json.key",
+            br#"{"api_key":"pk_test_alpha_1234"}"#.as_slice(),
+            "pk_test_alpha_1234",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, raw).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let snap = read_credential_snapshot(&path).unwrap();
+        assert_eq!(snap.header.to_str().unwrap(), expected_token);
+        assert!(snap.header.is_sensitive());
+        assert_eq!(
+            snap.digest,
+            crate::fs_util::sha256_hex(raw),
+            "single-snapshot digest for {name} must stay byte-identical with N-1 raw byte SHA-256"
+        );
+    }
+    let lf = read_credential_snapshot(&dir.path().join("lf.key")).unwrap();
+    let crlf = read_credential_snapshot(&dir.path().join("crlf.key")).unwrap();
+    assert_ne!(
+        lf.digest, crlf.digest,
+        "raw pre-trim digest distinguishes LF vs CRLF identically to N-1"
+    );
+}

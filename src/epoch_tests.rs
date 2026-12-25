@@ -1168,4 +1168,17 @@ mod summary_tests {
         assert_eq!(out3["close_discovery"]["status"], "matched");
         assert_eq!(out3["summary"]["passed"], 1);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("cache.json");
+        crate::os::files::mkfifo(&fifo, 0o600).unwrap();
+        let err = open_private(&fifo, false).unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe_report_cache"),
+            "expected unsafe_report_cache refusal without blocking on FIFO, got: {err}"
+        );
+    }
 }
