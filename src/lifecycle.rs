@@ -695,11 +695,22 @@ fn inspect_existing_companion(
     Ok(true)
 }
 
-async fn init_inner(
-    path: &Path,
-    options: InitOptions<'_>,
-    mut guard: Option<&mut ManagedMutationGuard>,
-) -> Result<Value> {
+pub struct PreparedInit {
+    pub path: PathBuf,
+    pub parent: PathBuf,
+    pub companion_path: PathBuf,
+    pub config: Config,
+    guidance: [(PathBuf, &'static str); 4],
+    bytes: crate::fs_util::ScrubBytes,
+    companion_policy: Option<crate::config::OriginFallbackPolicy>,
+    companion_bytes: Option<Vec<u8>>,
+    origin_policy: crate::config::LoadedOriginPolicy,
+    credential_referenced: bool,
+    portable_root: bool,
+    dry_run: bool,
+}
+
+pub async fn prepare_init(path: &Path, options: InitOptions<'_>) -> Result<PreparedInit> {
     let path = absolute(path)?;
     if path.to_str().is_none() {
         return Err(LifecycleError {
@@ -724,7 +735,10 @@ async fn init_inner(
             message: "Configuration exists or cannot be inspected; initialization never overwrites it.",
         }.into());
     }
-    let parent = path.parent().context("configuration parent missing")?;
+    let parent = path
+        .parent()
+        .context("configuration parent missing")?
+        .to_path_buf();
     let mut config = Config {
         network: options.network,
         ..Config::for_onboarding_with_mirror(!options.no_mirror)
@@ -879,13 +893,10 @@ async fn init_inner(
             origins.join(" and ")
         );
     }
-    let verified_address = verify(
-        &config,
-        &bytes.0,
-        origin_policy.plan.clone(),
-        allow_discovery,
-    )
-    .await?;
+    // Keep discovery authorization strictly separate from terminal interactivity (W4-09):
+    // headless `--api-key-file` discovery must never open `/dev/tty` or prompt.
+    let verified_address =
+        verify(&config, &bytes.0, origin_policy.plan.clone(), interactive).await?;
     config.network.address = verified_address;
     // Check the discovered account's writer marker before offering to save.
     if options.account.is_none() {
@@ -910,7 +921,43 @@ async fn init_inner(
             .into());
         }
     }
-    if !options.dry_run {
+    Ok(PreparedInit {
+        path,
+        parent,
+        companion_path,
+        config,
+        guidance,
+        bytes,
+        companion_policy,
+        companion_bytes,
+        origin_policy,
+        credential_referenced: options.credential_file.is_some(),
+        portable_root: options.portable_root,
+        dry_run: options.dry_run,
+    })
+}
+
+pub fn commit_prepared_init(
+    prepared: PreparedInit,
+    override_guidance: Option<&[(PathBuf, Vec<u8>)]>,
+    mut guard: Option<&mut ManagedMutationGuard>,
+) -> Result<Value> {
+    let PreparedInit {
+        path,
+        parent,
+        companion_path,
+        config,
+        guidance,
+        bytes,
+        companion_policy,
+        companion_bytes,
+        origin_policy,
+        credential_referenced,
+        portable_root,
+        dry_run,
+    } = prepared;
+    let parent = parent.as_path();
+    if !dry_run {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -929,19 +976,28 @@ async fn init_inner(
         );
         // Lock all guidance directories before publishing any file. Existing matching
         // templates can be reused after an interrupted init, but never overwritten.
-        for directory in [
-            parent.to_path_buf(),
-            parent.join("answer"),
-            parent.join("judge"),
-        ] {
-            if let Ok(meta) = fs::symlink_metadata(&directory) {
+        let mut required_dirs = vec![parent.to_path_buf()];
+        if let Some(custom) = override_guidance {
+            for (target, _) in custom {
+                if let Some(p) = target.parent()
+                    && !required_dirs.iter().any(|existing| existing == p)
+                {
+                    required_dirs.push(p.to_path_buf());
+                }
+            }
+        } else {
+            required_dirs.push(parent.join("answer"));
+            required_dirs.push(parent.join("judge"));
+        }
+        for directory in &required_dirs {
+            if let Ok(meta) = fs::symlink_metadata(directory) {
                 ensure!(
                     meta.is_dir() && !meta.file_type().is_symlink(),
                     "configuration and guidance directories must be real directories"
                 );
             } else {
                 builder
-                    .create(&directory)
+                    .create(directory)
                     .context("cannot create private guidance directory")?;
             }
         }
@@ -952,12 +1008,19 @@ async fn init_inner(
                 .parent()
                 .context("credential parent missing")?,
         )?;
-        let mut guidance_guards = [None, None];
-        for (guard, (target, _)) in guidance_guards.iter_mut().zip([&guidance[0], &guidance[2]]) {
-            if fs::canonicalize(target.parent().context("guidance parent missing")?)?
-                != credential_parent
-            {
-                *guard = _directory.additional(target)?;
+        let mut guidance_guards = Vec::new();
+        let mut guarded_parents = vec![credential_parent];
+        let guidance_targets: Vec<&Path> = match override_guidance {
+            Some(custom) => custom.iter().map(|(p, _)| p.as_path()).collect(),
+            None => guidance.iter().map(|(p, _)| p.as_path()).collect(),
+        };
+        for target in &guidance_targets {
+            let gp = fs::canonicalize(target.parent().context("guidance parent missing")?)?;
+            if !guarded_parents.contains(&gp) {
+                guarded_parents.push(gp);
+                if let Some(g) = _directory.additional(target)? {
+                    guidance_guards.push(g);
+                }
             }
         }
         let _admission = AccountAdmissionGuard::for_provisioning(&config)?;
@@ -965,17 +1028,19 @@ async fn init_inner(
             !admin_identity_initialized(&config)?,
             "account became initialized; keep its existing configuration"
         );
-        for (target, contents) in &guidance {
-            if let Some(existing) = admin::read_optional(target, true)? {
-                ensure!(
-                    existing == contents.as_bytes(),
-                    "onboarding guidance changed; existing files are never overwritten"
-                );
+        if override_guidance.is_none() {
+            for (target, contents) in &guidance {
+                if let Some(existing) = admin::read_optional(target, true)? {
+                    ensure!(
+                        existing == contents.as_bytes(),
+                        "onboarding guidance changed; existing files are never overwritten"
+                    );
+                }
             }
         }
         let existing_credential =
             read_existing_credential_scrubbed(&config.network.credential_file)?;
-        if options.credential_file.is_none() {
+        if !credential_referenced {
             ensure!(
                 existing_credential
                     .as_ref()
@@ -994,7 +1059,7 @@ async fn init_inner(
         let persist_locked = |target: &Path, content: &[u8]| -> Result<()> {
             for guard in std::iter::once(&_directory)
                 .chain(_credential_directory.iter())
-                .chain(guidance_guards.iter().flatten())
+                .chain(guidance_guards.iter())
             {
                 if guard.matches_parent(target) {
                     return guard.persist_file(target, content);
@@ -1008,7 +1073,7 @@ async fn init_inner(
             companion_policy.as_ref(),
             companion_bytes.as_deref(),
         )?;
-        let config_toml = if options.portable_root {
+        let config_toml = if portable_root {
             let mut portable = config.clone();
             portable.state_dir = relativize_under(parent, &portable.state_dir);
             portable.network.credential_file =
@@ -1024,6 +1089,23 @@ async fn init_inner(
                     *p = relativize_under(parent, p);
                 }
             }
+            if let Some(loop_cfg) = portable
+                .capabilities
+                .answer
+                .preparation
+                .answer_loop
+                .as_mut()
+            {
+                if let Some(p) = &mut loop_cfg.rubric_file {
+                    *p = relativize_under(parent, p);
+                }
+                if let Some(p) = &mut loop_cfg.sharpen_guidance_file {
+                    *p = relativize_under(parent, p);
+                }
+                if let Some(p) = &mut loop_cfg.select_guidance_file {
+                    *p = relativize_under(parent, p);
+                }
+            }
             toml::to_string_pretty(&portable)?
         } else {
             toml::to_string_pretty(&config)?
@@ -1036,7 +1118,7 @@ async fn init_inner(
         if companion_bytes.is_some() && !existing_companion {
             _directory.check_not_reserved(&companion_path)?;
         }
-        if options.credential_file.is_none() && existing_credential.is_none() {
+        if !credential_referenced && existing_credential.is_none() {
             _credential_directory
                 .as_ref()
                 .unwrap_or(&_directory)
@@ -1045,12 +1127,18 @@ async fn init_inner(
         if let Some(g) = guard.as_mut() {
             g.cancel_before_effect()?;
         }
-        for (target, contents) in &guidance {
-            if admin::read_optional(target, true)?.is_none() {
-                persist_locked(target, contents.as_bytes())?;
+        if let Some(custom) = override_guidance {
+            for (target, contents) in custom {
+                persist_locked(target, contents)?;
+            }
+        } else {
+            for (target, contents) in &guidance {
+                if admin::read_optional(target, true)?.is_none() {
+                    persist_locked(target, contents.as_bytes())?;
+                }
             }
         }
-        if options.credential_file.is_none() && existing_credential.is_none() {
+        if !credential_referenced && existing_credential.is_none() {
             persist_locked(&config.network.credential_file, &bytes.0)?;
         }
         if let Some(companion) = companion_bytes.as_deref()
@@ -1061,14 +1149,23 @@ async fn init_inner(
         _directory.persist_file(&path, config_toml.as_bytes())?;
     }
     Ok(
-        json!({"path":path,"dry_run":options.dry_run,"identity_verified":true,"account":config.network.address,"paused":true,
-        "journal_initialized":false,"credential_referenced":options.credential_file.is_some(),
+        json!({"path":path,"dry_run":dry_run,"identity_verified":true,"account":config.network.address,"paused":true,
+        "journal_initialized":false,"credential_referenced":credential_referenced,
         "ready_for_participation":false,"capabilities":config.capabilities,
         "trusted_origins":config.network.trusted_origins,
         "origin_policy":origin_policy.read_summary_json(true),
         "service_state":"not_inspected",
         "note":"No account was registered. Configuration alone does not initialize the journal, configure native model authentication, start a controller or authorize participation."}),
     )
+}
+
+async fn init_inner(
+    path: &Path,
+    options: InitOptions<'_>,
+    guard: Option<&mut ManagedMutationGuard>,
+) -> Result<Value> {
+    let prepared = prepare_init(path, options).await?;
+    commit_prepared_init(prepared, None, guard)
 }
 
 pub async fn rotate(path: &Path, bytes: &[u8], dry_run: bool) -> Result<Value> {
@@ -1410,6 +1507,19 @@ pub(crate) fn guard_managed_run(config_path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     let _ = config_path;
+    Ok(())
+}
+
+/// Authorized-restoration check for a canonical managed target snapshot (`W4-02` / `W4-14`).
+/// Returns `Ok(())` only when either no update is active or `decision::lifecycle::startup`
+/// affirmatively authorizes restoration of the pinned target's database/revision/inputs.
+pub(crate) fn guard_managed_run_for_target(target: &crate::profile::ManagedTarget) -> Result<()> {
+    #[cfg(unix)]
+    {
+        crate::installer::guard_managed_run_for_target(target)?;
+    }
+    #[cfg(not(unix))]
+    let _ = target;
     Ok(())
 }
 

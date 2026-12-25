@@ -417,7 +417,6 @@ pub(crate) fn atomic_write_in_dir(
     bytes: &[u8],
     prefix: &str,
 ) -> io::Result<()> {
-    use std::ffi::OsStr;
     use std::os::fd::AsFd;
 
     if dir_fd_is_reserved_system_namespace(dir_file.as_fd(), file_name) {
@@ -426,6 +425,19 @@ pub(crate) fn atomic_write_in_dir(
             "reserved system namespace",
         ));
     }
+    atomic_write_authorized_system_in_dir(dir_file, file_name, bytes, prefix)
+}
+
+/// Authorized atomic writer for reserved control records owned by internal subsystems
+/// (such as `~/.local/share/agmi-profiles/.active-target.json` and `.switch-state.json`).
+#[cfg(unix)]
+pub(crate) fn atomic_write_authorized_system_in_dir(
+    dir_file: &File,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+    prefix: &str,
+) -> io::Result<()> {
+    use std::ffi::OsStr;
     let (tmp_name, mut file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{prefix}-{}-{serial}.tmp", std::process::id());
@@ -750,6 +762,17 @@ fn is_installer_temp_name(name: &std::ffi::OsStr) -> bool {
         || lower.starts_with(".stage.")
 }
 
+fn is_profile_control_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower.starts_with('.')
+        && (lower.starts_with(".active-target.json")
+            || lower.starts_with(".switch-state.json")
+            || lower.starts_with(".profile-switch.json")
+            || lower.starts_with(".switch.lock")
+            || lower.starts_with(".namespace.lock")
+            || lower.starts_with(".staging-"))
+}
+
 fn reserved_system_roots() -> Option<Vec<PathBuf>> {
     #[cfg(unix)]
     let home = crate::store::account_home().ok()?;
@@ -761,15 +784,30 @@ fn reserved_system_roots() -> Option<Vec<PathBuf>> {
     ])
 }
 
-fn reserved_installer_sibling_parents() -> Option<Vec<PathBuf>> {
+type SiblingNamePredicate = fn(&std::ffi::OsStr) -> bool;
+
+fn reserved_sibling_rules() -> Option<Vec<(PathBuf, SiblingNamePredicate)>> {
     #[cfg(unix)]
     let home = crate::store::account_home().ok()?;
     #[cfg(not(unix))]
     let home = dirs::home_dir()?;
-    Some(vec![
-        home.join(".local/bin"),
-        home.join(".config/systemd/user"),
-    ])
+    let mut rules: Vec<(PathBuf, SiblingNamePredicate)> = vec![
+        (home.join(".local/bin"), is_installer_temp_name),
+        (home.join(".config/systemd/user"), is_installer_temp_name),
+        (
+            home.join(".local/share/agmi-profiles"),
+            is_profile_control_name,
+        ),
+    ];
+    if let Some(env_home) = dirs::home_dir()
+        && env_home != home
+    {
+        rules.push((
+            env_home.join(".local/share/agmi-profiles"),
+            is_profile_control_name,
+        ));
+    }
+    Some(rules)
 }
 
 #[cfg(unix)]
@@ -816,7 +854,7 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
     let Some(roots) = reserved_system_roots() else {
         return true;
     };
-    let Some(sibling_parents) = reserved_installer_sibling_parents() else {
+    let Some(sibling_rules) = reserved_sibling_rules() else {
         return true;
     };
     let mut root_ids = Vec::with_capacity(roots.len());
@@ -840,16 +878,16 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
             return true;
         }
     }
-    let mut sib_ids = Vec::with_capacity(sibling_parents.len());
-    for parent_dir in &sibling_parents {
+    let mut sib_ids = Vec::with_capacity(sibling_rules.len());
+    for (parent_dir, predicate) in &sibling_rules {
         let Some(resolved_dir) = canonicalize_existing_prefix(parent_dir) else {
             return true;
         };
         if let Some(sib_id) = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir)) {
-            if dir_id == sib_id && is_installer_temp_name(file_name) {
+            if dir_id == sib_id && predicate(file_name) {
                 return true;
             }
-            sib_ids.push((resolved_dir, sib_id));
+            sib_ids.push((resolved_dir, sib_id, *predicate));
         }
     }
     if root_ids.is_empty() && sib_ids.is_empty() {
@@ -869,9 +907,9 @@ pub(crate) fn dir_fd_is_reserved_system_namespace(
         if root_ids.contains(&next_id) {
             return true;
         }
-        for (resolved_dir, sib_id) in &sib_ids {
+        for (resolved_dir, sib_id, predicate) in &sib_ids {
             if next_id == *sib_id
-                && directory_contains_matching_id(resolved_dir, cur_id, is_installer_temp_name)
+                && directory_contains_matching_id(resolved_dir, cur_id, *predicate)
             {
                 return true;
             }
@@ -912,16 +950,16 @@ pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) ->
     if !hardlinked {
         return false;
     }
-    let Some(sibling_parents) = reserved_installer_sibling_parents() else {
+    let Some(sibling_rules) = reserved_sibling_rules() else {
         return true;
     };
-    for parent_dir in &sibling_parents {
+    for (parent_dir, predicate) in &sibling_rules {
         let Some(resolved_dir) = canonicalize_existing_prefix(parent_dir) else {
             return true;
         };
         let dir_id = file_identity(parent_dir).or_else(|| file_identity(&resolved_dir));
         if dir_id.is_some_and(|(dev, _)| dev == metadata.dev())
-            && directory_contains_matching_id(&resolved_dir, opened_id, is_installer_temp_name)
+            && directory_contains_matching_id(&resolved_dir, opened_id, *predicate)
         {
             return true;
         }
@@ -929,13 +967,18 @@ pub(crate) fn opened_fd_is_reserved_system_namespace(metadata: &fs::Metadata) ->
     false
 }
 
-fn path_targets_reserved_sibling(target: &Path, resolved_target: &Path, parent_dir: &Path) -> bool {
+fn path_targets_reserved_sibling(
+    target: &Path,
+    resolved_target: &Path,
+    parent_dir: &Path,
+    predicate: SiblingNamePredicate,
+) -> bool {
     let Some(resolved_dir) = canonicalize_existing_prefix(parent_dir) else {
         return true;
     };
     if let Ok(rel) = resolved_target.strip_prefix(&resolved_dir)
         && let Some(Component::Normal(first)) = rel.components().next()
-        && is_installer_temp_name(first)
+        && predicate(first)
     {
         return true;
     }
@@ -945,7 +988,7 @@ fn path_targets_reserved_sibling(target: &Path, resolved_target: &Path, parent_d
             for base in [target, resolved_target] {
                 for ancestor in base.ancestors() {
                     if let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name())
-                        && is_installer_temp_name(name)
+                        && predicate(name)
                         && file_identity(parent) == Some(dir_id)
                     {
                         return true;
@@ -963,7 +1006,7 @@ pub fn is_reserved_system_namespace(target: &Path) -> bool {
     let Some(roots) = reserved_system_roots() else {
         return true;
     };
-    let Some(sibling_parents) = reserved_installer_sibling_parents() else {
+    let Some(sibling_rules) = reserved_sibling_rules() else {
         return true;
     };
     let Some(resolved_target) = canonicalize_existing_prefix(target) else {
@@ -989,8 +1032,8 @@ pub fn is_reserved_system_namespace(target: &Path) -> bool {
             }
         }
     }
-    for parent_dir in &sibling_parents {
-        if path_targets_reserved_sibling(target, &resolved_target, parent_dir) {
+    for (parent_dir, predicate) in &sibling_rules {
+        if path_targets_reserved_sibling(target, &resolved_target, parent_dir, *predicate) {
             return true;
         }
     }

@@ -22,7 +22,7 @@ LEAN_THEOREM_RE = re.compile(
 LEAN_THEOREM_WORD_RE = re.compile(r"\b(?:theorem|lemma)\b")
 LEAN_SCOPE_START_RE = re.compile(r"^\s*(?:namespace|section|mutual|end)\b")
 
-# Authoritative CI-enforced Lean 4 theorem inventory across all 13 pure decision kernels.
+# Authoritative CI-enforced Lean 4 theorem inventory across all 14 pure decision kernels.
 EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     # AnswerLoop (16)
     "Agmi.AnswerLoop.reservation_unique",

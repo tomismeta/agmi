@@ -208,6 +208,11 @@ pub(crate) fn guard_managed_run(config_path: &Path) -> Result<()> {
     native::guard_managed_run(config_path)
 }
 
+#[cfg(unix)]
+pub(crate) fn guard_managed_run_for_target(target: &crate::profile::ManagedTarget) -> Result<()> {
+    native::guard_managed_run_for_target(target)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ManagedStopEvidence {
     pub(crate) managed_installation: bool,

@@ -14,7 +14,10 @@ use crate::config::{Config, Harness, Mode};
 use crate::decision::profile_switch::{
     self as kernel, Phase, SelectedProfile, SwitchAction, SwitchEvidence, SwitchState,
 };
-use crate::fs_util::{canonicalize_existing_prefix, now_unix_seconds, read_bounded_regular};
+use crate::fs_util::{
+    ReservedContext, canonicalize_existing_prefix, now_unix_seconds, read_bounded_regular,
+    read_bounded_regular_checked,
+};
 use crate::lifecycle::{InitOptions, LifecycleError};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,18 @@ pub struct ActiveTarget {
     pub config_path: PathBuf,
 }
 
+/// Canonical managed-target snapshot carried into runtime admission and health checks
+/// so startup verification and writer-authority checks always validate the same identity
+/// (`W4-02`, `W4-03`, `W4-14`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedTarget {
+    pub home: PathBuf,
+    pub profile: String,
+    pub config_path: PathBuf,
+    pub selection_generation: u64,
+    pub record_present: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchTransaction {
@@ -56,13 +71,31 @@ pub struct SwitchTransaction {
     pub source_revision: Option<String>,
     pub target_revision: String,
     pub source_database_id: Option<String>,
+    #[serde(default)]
+    pub source_control_generation: Option<i64>,
+    #[serde(default)]
+    pub source_post_pause_generation: Option<i64>,
     pub target_database_id: Option<String>,
+    #[serde(default)]
+    pub target_control_generation: Option<i64>,
     pub source_paused_before: Option<bool>,
     pub target_paused_before: Option<bool>,
     pub source_pause_owned: bool,
+    #[serde(default)]
+    pub controller_was_active: bool,
+    #[serde(default)]
+    pub timer_was_active: bool,
+    #[serde(default)]
+    pub prior_invocation_id: Option<String>,
+    #[serde(default)]
+    pub service_intent_captured: bool,
     pub explicit_resume: bool,
+    #[serde(default)]
+    pub target_resume_superseded: bool,
     pub cancelled: bool,
     pub selection_generation_before: u64,
+    #[serde(default)]
+    pub planned_generation: u64,
     pub updated_at: i64,
 }
 
@@ -76,6 +109,14 @@ impl SwitchTransaction {
             "restoring" => Ok(Phase::Restoring),
             "complete" => Ok(Phase::Complete),
             other => bail!("unsupported switch transaction phase '{other}'"),
+        }
+    }
+
+    fn effective_planned_generation(&self) -> u64 {
+        if self.planned_generation > 0 {
+            self.planned_generation
+        } else {
+            self.selection_generation_before.saturating_add(1)
         }
     }
 }
@@ -137,6 +178,10 @@ fn switch_lock_path_in_home(home: &Path) -> PathBuf {
     profiles_root_in_home(home).join(".switch.lock")
 }
 
+fn namespace_lock_path_in_home(home: &Path) -> PathBuf {
+    profiles_root_in_home(home).join(".namespace.lock")
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
@@ -154,7 +199,9 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
+/// Authorized atomic publisher for profile control records (`.active-target.json`,
+/// `.switch-state.json`) inside the reserved profile control namespace (`W4-11`).
+fn write_control_record_file(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -164,7 +211,7 @@ fn write_private_file(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     {
         let name = path.file_name().context("invalid target filename")?;
         let dir_fd = File::open(parent)?;
-        crate::fs_util::atomic_write_in_dir(&dir_fd, name, bytes, prefix)?;
+        crate::fs_util::atomic_write_authorized_system_in_dir(&dir_fd, name, bytes, prefix)?;
     }
     #[cfg(not(unix))]
     {
@@ -233,12 +280,67 @@ pub fn active_target_in_home(home: &Path) -> Result<ActiveTarget> {
     }
 }
 
+pub fn resolve_managed_target_in_home(home: &Path) -> Result<ManagedTarget> {
+    let active = active_target_in_home(home)?;
+    Ok(ManagedTarget {
+        home: home.to_path_buf(),
+        profile: active.profile,
+        config_path: active.config_path,
+        selection_generation: active.selection_generation,
+        record_present: active.record_present,
+    })
+}
+
+pub fn resolve_managed_target() -> Result<ManagedTarget> {
+    let home = account_home()?;
+    resolve_managed_target_in_home(&home)
+}
+
+pub fn verify_managed_target_unchanged(target: &ManagedTarget) -> Result<()> {
+    let live = active_target_in_home(&target.home)?;
+    ensure!(
+        live.profile == target.profile
+            && live.selection_generation == target.selection_generation
+            && live.config_path == target.config_path,
+        LifecycleError {
+            code: "profile_selection_changed",
+            message: "Active profile selection changed before writer authority stabilized; refusing stale runtime startup.",
+        }
+    );
+    Ok(())
+}
+
 pub fn active_config_path_in_home(home: &Path) -> Result<PathBuf> {
     Ok(active_target_in_home(home)?.config_path)
 }
 
 pub fn account_home() -> Result<PathBuf> {
     crate::store::account_home()
+}
+
+/// Resolve the OS passwd account home for profile commands, refusing a mismatched `HOME`
+/// environment variable so SSH/sudo sessions never diverge from systemd (`W4-14`).
+pub fn profile_account_home() -> Result<PathBuf> {
+    let home = account_home()?;
+    #[cfg(unix)]
+    if let Some(env_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let env_path = PathBuf::from(env_home);
+        let matches = match (
+            canonicalize_existing_prefix(&env_path),
+            canonicalize_existing_prefix(&home),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => env_path == home,
+        };
+        ensure!(
+            matches,
+            LifecycleError {
+                code: "profile_home_mismatch",
+                message: "HOME differs from the operating-system account home; profile commands operate strictly on the OS account home.",
+            }
+        );
+    }
+    Ok(home)
 }
 
 pub fn active_target() -> Result<ActiveTarget> {
@@ -307,12 +409,12 @@ pub fn read_switch_transaction_in_home(home: &Path) -> Result<Option<SwitchTrans
 
 fn write_active_target_in_home(home: &Path, rec: &ActiveTargetRecord) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(rec)?;
-    write_private_file(&active_target_path_in_home(home), &bytes, "active-target")
+    write_control_record_file(&active_target_path_in_home(home), &bytes, "active-target")
 }
 
 fn write_switch_transaction_in_home(home: &Path, tx: &SwitchTransaction) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(tx)?;
-    write_private_file(&switch_state_path_in_home(home), &bytes, "switch-state")
+    write_control_record_file(&switch_state_path_in_home(home), &bytes, "switch-state")
 }
 
 fn remove_switch_transaction_in_home(home: &Path) -> Result<()> {
@@ -329,31 +431,54 @@ fn remove_switch_transaction_in_home(home: &Path) -> Result<()> {
     }
 }
 
+/// Returns true whenever any `.update-state.json` exists in `~/.local/share/agmi/releases`.
+/// Used strictly by `profile switch` so selection never changes while an update exists.
 fn update_state_pending_in_home(home: &Path) -> Result<bool> {
     let root = home.join(".local/share/agmi/releases");
     match fs::symlink_metadata(&root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err.into()),
-        Ok(_) => Ok(crate::lifecycle::update_state::read(&root)?.is_some()),
+        Ok(_) => {
+            let state = root.join(".update-state.json");
+            match fs::symlink_metadata(&state) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Ok(true),
+                Ok(_) => match crate::lifecycle::update_state::read(&root) {
+                    Ok(Some(_)) | Err(_) => Ok(true),
+                    Ok(None) => Ok(false),
+                },
+            }
+        }
     }
 }
 
-/// Startup fence for `--managed-active run` invoking the formally verified
-/// `decision::profile_switch::startup_allowed` kernel.
-pub fn guard_managed_active_startup_in_home(home: &Path, expected_profile: &str) -> Result<()> {
+/// Startup fence for managed runtime startup invoking the formally verified
+/// `decision::profile_switch::startup_allowed` kernel (`W4-02`, `W4-14`).
+///
+/// Callers MUST evaluate `guard_managed_run_for_target(target)` first so authorized
+/// updater restoration passes `update_pending = false` while any conflicting or unreadable
+/// update refuses before reaching this guard.
+pub fn guard_managed_active_startup_in_home(
+    home: &Path,
+    target: &ManagedTarget,
+    update_pending: bool,
+) -> Result<()> {
     let active = active_target_in_home(home)?;
     let switch_tx = read_switch_transaction_in_home(home)?;
     let switch_phase = match &switch_tx {
         None => Phase::None,
         Some(tx) => tx.kernel_phase()?,
     };
-    let update_pending = update_state_pending_in_home(home)?;
-    let selected_matches = active.profile == expected_profile;
+    let selected_matches = active.profile == target.profile
+        && active.selection_generation == target.selection_generation
+        && active.config_path == target.config_path;
     let authority_matches = switch_tx.as_ref().is_none_or(|tx| {
         if matches!(switch_phase, Phase::Restoring | Phase::Complete) {
-            tx.target == expected_profile
+            tx.target == target.profile
+                && tx.effective_planned_generation() == target.selection_generation
         } else {
-            tx.source == expected_profile
+            tx.source == target.profile
+                && tx.selection_generation_before == target.selection_generation
         }
     });
     ensure!(
@@ -375,7 +500,12 @@ pub fn guard_managed_active_startup_in_home(home: &Path, expected_profile: &str)
 /// Probe whether a target `agmi` binary supports multi-profile management without
 /// hardcoding release version literals or modifying `BUILD-INFO.txt` / `--installer-capabilities`.
 pub fn target_binary_profile_aware(binary: &Path) -> bool {
-    let Ok(output) = Command::new(binary).args(["--json", "commands"]).output() else {
+    let Ok(output) = Command::new(binary)
+        .env_remove("AGMI_MANAGED_SERVICE")
+        .env_remove("AGMI_PROFILE")
+        .args(["--json", "commands"])
+        .output()
+    else {
         return false;
     };
     if !output.status.success() {
@@ -391,8 +521,8 @@ pub fn target_binary_profile_aware(binary: &Path) -> bool {
 }
 
 /// Honest N−1 downgrade fence driven by `decision::profile_switch::downgrade_allowed`:
-/// refuses managed downgrade to a profile-unaware binary (e.g. v0.7.1) while a named
-/// profile is active or a profile switch is pending.
+/// refuses managed downgrade to a profile-unaware N−1 binary while a named profile is
+/// active or a profile switch is pending.
 pub fn check_downgrade_allowed_in_home(home: &Path, target_binary: &Path) -> Result<()> {
     let active = active_target_in_home(home)?;
     let switch_pending = read_switch_transaction_in_home(home)?.is_some();
@@ -452,8 +582,9 @@ pub fn registered_profiles_in_home(home: &Path) -> Result<Vec<(String, PathBuf)>
     Ok(out)
 }
 
-/// Validate that a candidate profile's config, state_dir, spool dirs, and `(chain, address)`
-/// are strictly disjoint from every other registered profile in `home`.
+/// Symmetric cross-profile disjointness check (`W4-12`): validates that a candidate
+/// profile's config, state_dir, spool dirs, and `(chain, address)` are strictly disjoint
+/// from every other registered profile in `home` in both directions.
 pub fn verify_disjoint_in_home(
     home: &Path,
     candidate_name: &str,
@@ -498,10 +629,10 @@ pub fn verify_disjoint_in_home(
         let other_spools = other.configured_spool_dirs();
         for cs in &cand_spools {
             ensure!(
-                !paths_overlap(cs, &other.state_dir),
+                !paths_overlap(cs, &other.state_dir) && !paths_overlap(cs, &other_cfg_path),
                 LifecycleError {
                     code: "profile_overlap_refused",
-                    message: "Profile spool directory overlaps another profile's state_dir.",
+                    message: "Profile spool directory overlaps another profile's state_dir or config.",
                 }
             );
             for os in &other_spools {
@@ -513,6 +644,17 @@ pub fn verify_disjoint_in_home(
                     }
                 );
             }
+        }
+        // Symmetric reverse check: candidate state_dir/config against other profiles' spools (W4-12).
+        for os in &other_spools {
+            ensure!(
+                !paths_overlap(&candidate.state_dir, os)
+                    && !paths_overlap(candidate_config_path, os),
+                LifecycleError {
+                    code: "profile_overlap_refused",
+                    message: "Profile state_dir or config overlaps another registered profile's spool directory.",
+                }
+            );
         }
         if !candidate.network.address.is_empty()
             && !other.network.address.is_empty()
@@ -529,7 +671,8 @@ pub fn verify_disjoint_in_home(
     Ok(())
 }
 
-/// Detect whether an explicit `--config` or `--root` path aliases any registered profile.
+/// Detect whether an explicit `--config` or `--root` path aliases any registered profile
+/// (including not-yet-created `~/.local/share/agmi-profiles/<name>/config.toml` targets).
 pub fn registered_profile_for_config_in_home(
     home: &Path,
     config_path: &Path,
@@ -542,46 +685,172 @@ pub fn registered_profile_for_config_in_home(
             return Ok(Some(name));
         }
     }
+    if let Some(root) = canonicalize_existing_prefix(&profiles_root_in_home(home))
+        && let Ok(rel) = target.strip_prefix(&root)
+    {
+        let mut comps = rel.components();
+        if let (
+            Some(std::path::Component::Normal(name)),
+            Some(std::path::Component::Normal(file)),
+            None,
+        ) = (comps.next(), comps.next(), comps.next())
+            && file == std::ffi::OsStr::new("config.toml")
+            && let Some(name_str) = name.to_str()
+            && is_valid_named_profile(name_str)
+        {
+            return Ok(Some(name_str.to_owned()));
+        }
+    }
     Ok(None)
 }
 
-fn inspect_profile_entry(home: &Path, name: &str, cfg_path: &Path, active: &ActiveTarget) -> Value {
-    let exists = cfg_path.exists();
-    let loaded = exists
-        .then(|| Config::load_metadata(cfg_path).ok())
-        .flatten();
-    let (account, chain, state_dir, initialized, paused) = match &loaded {
-        Some(cfg) => {
-            let (init, paused) = match crate::store::Store::read_only(cfg) {
-                Ok(Some(store)) => {
-                    let p = store.control().ok().map(|c| c.paused);
-                    (true, p)
-                }
-                _ => (false, None),
+/// Enforce cross-profile disjointness whenever `config_path` is a registered profile
+/// (called from `config init`, `init`, `config apply`, `lane set`, etc. — `W4-12`).
+pub fn verify_registered_config_disjoint_in_home(
+    home: &Path,
+    config_path: &Path,
+    candidate: &Config,
+) -> Result<()> {
+    if let Some(name) = registered_profile_for_config_in_home(home, config_path)? {
+        verify_disjoint_in_home(home, &name, config_path, candidate)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JournalState {
+    Absent,
+    Initialized,
+    Unavailable(String),
+    Invalid(String),
+}
+
+#[derive(Clone, Debug)]
+struct JournalSnapshot {
+    state: JournalState,
+    database_id: Option<String>,
+    paused: Option<bool>,
+    control_generation: Option<i64>,
+}
+
+fn load_journal_snapshot_detailed(cfg: &Config) -> JournalSnapshot {
+    match crate::store::Store::read_only(cfg) {
+        Ok(None) => JournalSnapshot {
+            state: JournalState::Absent,
+            database_id: None,
+            paused: None,
+            control_generation: None,
+        },
+        Ok(Some(store)) => match (store.database_identity(), store.control()) {
+            (Ok((db_id, _)), Ok(ctl)) => JournalSnapshot {
+                state: JournalState::Initialized,
+                database_id: Some(db_id),
+                paused: Some(ctl.paused),
+                control_generation: Some(ctl.generation),
+            },
+            (Err(err), _) | (_, Err(err)) => JournalSnapshot {
+                state: JournalState::Invalid(bounded_reason(&err.to_string())),
+                database_id: None,
+                paused: None,
+                control_generation: None,
+            },
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            let state = if lower.contains("corrupt")
+                || lower.contains("schema")
+                || lower.contains("continuity")
+                || lower.contains("binding")
+                || lower.contains("malformed")
+            {
+                JournalState::Invalid(bounded_reason(&msg))
+            } else {
+                JournalState::Unavailable(bounded_reason(&msg))
             };
-            (
-                Some(cfg.network.address.clone()),
-                Some(cfg.network.chain.clone()),
-                Some(cfg.state_dir.display().to_string()),
-                init,
-                paused,
-            )
+            JournalSnapshot {
+                state,
+                database_id: None,
+                paused: None,
+                control_generation: None,
+            }
         }
-        None => (None, None, None, false, None),
-    };
-    let _ = home;
-    json!({
-        "name": name,
-        "active": active.profile == name,
-        "config_path": cfg_path.display().to_string(),
-        "config_exists": exists,
-        "config_valid": loaded.is_some(),
-        "account": account,
-        "chain": chain,
-        "state_dir": state_dir,
-        "journal_initialized": initialized,
-        "paused": paused,
-    })
+    }
+}
+
+fn bounded_reason(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    clean.trim().to_owned()
+}
+
+fn inspect_profile_entry(
+    _home: &Path,
+    name: &str,
+    cfg_path: &Path,
+    active: &ActiveTarget,
+) -> Value {
+    let exists = cfg_path.exists();
+    let load_res = exists.then(|| Config::load_metadata(cfg_path));
+    match load_res {
+        Some(Ok(cfg)) => {
+            let snap = load_journal_snapshot_detailed(&cfg);
+            let (journal_state, journal_error, initialized) = match &snap.state {
+                JournalState::Absent => ("absent", None, false),
+                JournalState::Initialized => ("initialized", None, true),
+                JournalState::Unavailable(reason) => ("unavailable", Some(reason.as_str()), false),
+                JournalState::Invalid(reason) => ("invalid", Some(reason.as_str()), false),
+            };
+            json!({
+                "name": name,
+                "active": active.profile == name,
+                "config_path": cfg_path.display().to_string(),
+                "config_exists": true,
+                "config_valid": true,
+                "account": cfg.network.address,
+                "chain": cfg.network.chain,
+                "state_dir": cfg.state_dir.display().to_string(),
+                "journal_initialized": initialized,
+                "journal_state": journal_state,
+                "journal_error": journal_error,
+                "paused": snap.paused,
+                "control_generation": snap.control_generation,
+            })
+        }
+        Some(Err(err)) => json!({
+            "name": name,
+            "active": active.profile == name,
+            "config_path": cfg_path.display().to_string(),
+            "config_exists": true,
+            "config_valid": false,
+            "account": Value::Null,
+            "chain": Value::Null,
+            "state_dir": Value::Null,
+            "journal_initialized": false,
+            "journal_state": "invalid",
+            "journal_error": bounded_reason(&err.to_string()),
+            "paused": Value::Null,
+            "control_generation": Value::Null,
+        }),
+        None => json!({
+            "name": name,
+            "active": active.profile == name,
+            "config_path": cfg_path.display().to_string(),
+            "config_exists": false,
+            "config_valid": false,
+            "account": Value::Null,
+            "chain": Value::Null,
+            "state_dir": Value::Null,
+            "journal_initialized": false,
+            "journal_state": "absent",
+            "journal_error": Value::Null,
+            "paused": Value::Null,
+            "control_generation": Value::Null,
+        }),
+    }
 }
 
 pub fn list_in_home(home: &Path) -> Result<Value> {
@@ -656,14 +925,19 @@ fn isolate_spool_config(
     spool.webhook_secret_file = None;
 }
 
-/// Role-aware capability cloning: copies ONLY capability config and configured guidance
-/// roles (`O_NOFOLLOW` regular files), allocates independent spool directories, and strips
-/// webhook secrets. Never copies credentials, state, `.binding`, locks, or custom origins.
-pub(crate) fn clone_capabilities_from(
+pub(crate) type ClonedCapabilities = (Vec<String>, Vec<(PathBuf, Vec<u8>)>);
+
+/// Read-only role-aware capability cloning preparation (`W4-07`, `W4-19`):
+/// enforces the source profile's `ReservedContext` (rejecting credentials, config,
+/// companion, durable state, and reserved system namespaces on EVERY configured role,
+/// including inactive AnswerLoop roles) BEFORE reading a single byte, and returns
+/// in-memory `(target_path, bytes)` entries without writing to disk.
+pub(crate) fn prepare_cloned_capabilities(
+    source_cfg_path: &Path,
     source: &Config,
     profile_dir: &Path,
     target: &mut Config,
-) -> Result<Vec<String>> {
+) -> Result<ClonedCapabilities> {
     target.capabilities = source.capabilities.clone();
     // Clear inherited guidance paths before re-binding each cloned role into `profile_dir`.
     target.capabilities.answer.model.core_guidance_file = None;
@@ -676,48 +950,55 @@ pub(crate) fn clone_capabilities_from(
         loop_cfg.select_guidance_file = None;
     }
 
+    let source_reserved = ReservedContext {
+        config_path: source_cfg_path,
+        credential_file: &source.network.credential_file,
+        state_dir: &source.state_dir,
+    };
+
     let mut copied_roles = Vec::new();
+    let mut guidance_files = Vec::new();
     for (spec, src_path) in source.configured_guidance_roles(true) {
         let Some(rel) = guidance_relative_target(spec.kind, spec.layer) else {
             continue;
         };
-        let bytes = read_bounded_regular(src_path, spec.max_bytes, true).map_err(|_| {
-            anyhow::anyhow!(
-                "cannot read source guidance role {}:{} from {}",
-                spec.kind.as_str(),
-                spec.layer,
-                src_path.display()
-            )
-        })?;
+        let bytes = read_bounded_regular_checked(src_path, spec.max_bytes, true, &source_reserved)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "cannot clone source guidance role {}:{} from {}: {err:?}",
+                    spec.kind.as_str(),
+                    spec.layer,
+                    src_path.display()
+                )
+            })?;
         let dest = profile_dir.join(rel);
-        write_private_file(&dest, &bytes, "clone-guidance")?;
-        let rel_path = PathBuf::from(rel);
+        guidance_files.push((dest.clone(), bytes));
         match (spec.kind, spec.layer) {
             (LaneId::Answer, "core") => {
-                target.capabilities.answer.model.core_guidance_file = Some(rel_path);
+                target.capabilities.answer.model.core_guidance_file = Some(dest);
             }
             (LaneId::Answer, "user") => {
-                target.capabilities.answer.model.guidance_file = Some(rel_path);
+                target.capabilities.answer.model.guidance_file = Some(dest);
             }
             (LaneId::Judge, "core") => {
-                target.capabilities.judge.model.core_guidance_file = Some(rel_path);
+                target.capabilities.judge.model.core_guidance_file = Some(dest);
             }
             (LaneId::Judge, "user") => {
-                target.capabilities.judge.model.guidance_file = Some(rel_path);
+                target.capabilities.judge.model.guidance_file = Some(dest);
             }
             (LaneId::Answer, "rubric") => {
                 if let Some(l) = target.capabilities.answer.preparation.answer_loop.as_mut() {
-                    l.rubric_file = Some(rel_path);
+                    l.rubric_file = Some(dest);
                 }
             }
             (LaneId::Answer, "sharpen") => {
                 if let Some(l) = target.capabilities.answer.preparation.answer_loop.as_mut() {
-                    l.sharpen_guidance_file = Some(rel_path);
+                    l.sharpen_guidance_file = Some(dest);
                 }
             }
             (LaneId::Answer, "select") => {
                 if let Some(l) = target.capabilities.answer.preparation.answer_loop.as_mut() {
-                    l.select_guidance_file = Some(rel_path);
+                    l.select_guidance_file = Some(dest);
                 }
             }
             _ => {}
@@ -751,7 +1032,35 @@ pub(crate) fn clone_capabilities_from(
         }
     }
 
-    Ok(copied_roles)
+    Ok((copied_roles, guidance_files))
+}
+
+/// Exclusive lock on the profile namespace shared between `profile create` and
+/// named `--profile <name> config init` / `init` (`W4-06`).
+pub struct ProfileNamespaceLock {
+    _file: File,
+}
+
+impl ProfileNamespaceLock {
+    pub fn acquire(home: &Path) -> Result<Self> {
+        let root = profiles_root_in_home(home);
+        ensure_private_dir(&root)?;
+        let lock_path = namespace_lock_path_in_home(home);
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = opts.open(&lock_path)?;
+        file.try_lock().map_err(|_| LifecycleError {
+            code: "profile_namespace_busy",
+            message: "Another profile creation or initialization holds the profile namespace lock.",
+        })?;
+        Ok(Self { _file: file })
+    }
 }
 
 pub struct CreateOptions<'a> {
@@ -769,7 +1078,7 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
             message: "A profile with this name already exists.",
         }
     );
-    let source_cfg = if let Some(from_name) = opts.from {
+    let source_pair = if let Some(from_name) = opts.from {
         ensure!(
             is_valid_profile_selector(from_name),
             LifecycleError {
@@ -785,60 +1094,117 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
                 message: "The --from source profile does not exist.",
             }
         );
-        Some(Config::load(&src_path).context("cannot load --from source profile")?)
+        let src_cfg = Config::load(&src_path).context("cannot load --from source profile")?;
+        Some((src_path, src_cfg))
     } else {
         None
     };
+
+    // Validate cloned guidance roles (including reserved-target checks — W4-07) in memory
+    // BEFORE reading stdin, making network requests, or touching disk.
+    let mut precheck_cloned = None;
+    if let Some((src_path, src_cfg)) = source_pair.as_ref() {
+        let mut probe_cfg = Config::default();
+        let (roles, files) =
+            prepare_cloned_capabilities(src_path, src_cfg, &profile_dir, &mut probe_cfg)?;
+        precheck_cloned = Some((roles, files, probe_cfg.capabilities));
+    }
 
     let config_path = profile_dir.join("config.toml");
     opts.init.portable_root = true;
     let dry_run = opts.init.dry_run;
     let external_cred = opts.init.credential_file.is_some();
 
-    if !dry_run {
-        ensure_private_dir(&profiles_root_in_home(home))?;
-        fs::create_dir(&profile_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    let init_result = crate::lifecycle::init_with_guard(&config_path, opts.init, None).await;
-    let mut report = match init_result {
-        Ok(report) => report,
-        Err(err) => {
-            if !dry_run {
-                let _ = fs::remove_dir_all(&profile_dir);
-            }
-            return Err(err);
-        }
-    };
+    // Read credentials and verify hosted identity BEFORE creating `profile_dir` or acquiring
+    // any lock so a waiting/failing `profile create` can never collide with or delete another
+    // cooperating CLI writer's directory (`W4-06`, `W4-19`).
+    let mut prepared = crate::lifecycle::prepare_init(&config_path, opts.init).await?;
 
     let mut cloned_roles = Vec::new();
-    if !dry_run {
-        let result: Result<()> = (|| {
-            let mut created_cfg = Config::load(&config_path)?;
-            if let Some(src) = source_cfg.as_ref() {
-                cloned_roles = clone_capabilities_from(src, &profile_dir, &mut created_cfg)?;
-                let mut toml_out = toml::to_string_pretty(&created_cfg)?;
-                if !toml_out.ends_with('\n') {
-                    toml_out.push('\n');
-                }
-                write_private_file(&config_path, toml_out.as_bytes(), "profile-config")?;
-                // Re-load via Config::load to normalize and verify cloned guidance paths.
-                created_cfg = Config::load(&config_path)?;
-                created_cfg.validate()?;
-            }
-            verify_disjoint_in_home(home, opts.name, &config_path, &created_cfg)?;
-            Ok(())
-        })();
-        if let Err(err) = result {
-            let _ = fs::remove_dir_all(&profile_dir);
-            return Err(err);
-        }
+    let mut cloned_guidance: Option<Vec<(PathBuf, Vec<u8>)>> = None;
+    if let Some((roles, files, cloned_caps)) = precheck_cloned {
+        prepared.config.capabilities = cloned_caps;
+        prepared.config.validate()?;
+        cloned_roles = roles;
+        cloned_guidance = Some(files);
     }
+
+    // Evaluate cross-profile disjointness on the prospective configuration in BOTH dry-run
+    // and live modes (`W4-12`, `W4-19`).
+    verify_disjoint_in_home(home, opts.name, &config_path, &prepared.config)?;
+
+    if dry_run {
+        let mut report = crate::lifecycle::commit_prepared_init(prepared, None, None)?;
+        report["profile"] = json!(opts.name);
+        report["profile_dir"] = json!(profile_dir.display().to_string());
+        report["cloned_from"] = json!(opts.from);
+        report["cloned_guidance_roles"] = json!(cloned_roles);
+        report["external_credential_reference"] = json!(external_cred);
+        report["dry_run"] = json!(true);
+        return Ok(report);
+    }
+
+    // Publish under the shared profile namespace lock with strict no-replace semantics (`W4-06`).
+    let _ns_lock = ProfileNamespaceLock::acquire(home)?;
+    ensure!(
+        !profile_dir.exists(),
+        LifecycleError {
+            code: "profile_already_exists",
+            message: "A profile with this name was created concurrently; existing profile files were preserved.",
+        }
+    );
+    verify_disjoint_in_home(home, opts.name, &config_path, &prepared.config)?;
+
+    fs::create_dir(&profile_dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::Error::new(LifecycleError {
+                code: "profile_already_exists",
+                message: "A profile with this name already exists.",
+            })
+        } else {
+            err.into()
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let mut report =
+        match crate::lifecycle::commit_prepared_init(prepared, cloned_guidance.as_deref(), None) {
+            Ok(report) => report,
+            Err(err) => {
+                // Remove only known paths that this exclusively created directory could contain;
+                // never call blanket `remove_dir_all` on a directory another writer could populate.
+                let mut candidates = vec![
+                    config_path.clone(),
+                    crate::fs_util::origins_companion_path(&config_path),
+                    profile_dir.join("credential"),
+                    profile_dir.join("answer/core-guidance.md"),
+                    profile_dir.join("answer/user-guidance.md"),
+                    profile_dir.join("judge/core-guidance.md"),
+                    profile_dir.join("judge/user-guidance.md"),
+                    profile_dir.join("answerloop/rubric.md"),
+                    profile_dir.join("answerloop/sharpen.md"),
+                    profile_dir.join("answerloop/select.md"),
+                    profile_dir.join(".config.lock"),
+                ];
+                if let Some(files) = &cloned_guidance {
+                    for (path, _) in files {
+                        candidates.push(path.clone());
+                    }
+                }
+                for file in candidates {
+                    let _ = fs::remove_file(file);
+                }
+                for sub in ["answer", "judge", "answerloop"] {
+                    let _ = fs::remove_dir(profile_dir.join(sub));
+                }
+                let _ = fs::remove_dir(&profile_dir);
+                return Err(err);
+            }
+        };
 
     report["profile"] = json!(opts.name);
     report["profile_dir"] = json!(profile_dir.display().to_string());
@@ -869,7 +1235,8 @@ impl SwitchLockGuard {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         let file = opts.open(&lock_path)?;
         file.try_lock().map_err(|_| LifecycleError {
@@ -880,19 +1247,320 @@ impl SwitchLockGuard {
     }
 }
 
-fn load_journal_snapshot(cfg: &Config) -> Result<(Option<String>, Option<bool>)> {
-    match crate::store::Store::read_only(cfg)? {
-        Some(store) => {
-            let (db_id, _) = store.database_identity()?;
-            let paused = store.control()?.paused;
-            Ok((Some(db_id), Some(paused)))
-        }
-        None => Ok((None, None)),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManagedServiceStatus {
+    managed_installed: bool,
+    controller_active: bool,
+    controller_stopped: bool,
+    controller_pid: Option<u64>,
+    controller_invocation_id: Option<String>,
+    timer_active: bool,
+    timer_stopped: bool,
+}
+
+trait SwitchServiceOps {
+    fn probe_installed_profile_aware(&self, home: &Path, target: &str) -> bool;
+    fn observe_status(&self, home: &Path) -> Result<ManagedServiceStatus>;
+    fn stop_units(&self, home: &Path) -> Result<()>;
+    fn verify_source_writer_free(&self, source_cfg: Option<&Config>) -> Result<bool>;
+    fn start_units(&self, home: &Path, controller: bool, timer: bool) -> Result<()>;
+    fn verify_target_running(
+        &self,
+        home: &Path,
+        target_cfg: &Config,
+        controller_expected: bool,
+        timer_expected: bool,
+        prior_invocation_id: Option<&str>,
+    ) -> Result<()>;
+}
+
+struct RealSwitchServiceOps;
+
+impl RealSwitchServiceOps {
+    #[cfg(target_os = "linux")]
+    fn systemd_unit_invocation_id(unit: &str) -> Result<Option<String>> {
+        let systemctl = crate::solver::resolve_trusted_executable(Path::new("systemctl"))?;
+        let out = Command::new(systemctl)
+            .env_remove("AGMI_MANAGED_SERVICE")
+            .env_remove("AGMI_PROFILE")
+            .args(["--user", "show", "--property=InvocationID", "--value", unit])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "cannot query systemd InvocationID for {unit}"
+        );
+        let id = String::from_utf8(out.stdout)?.trim().to_owned();
+        Ok((!id.is_empty()).then_some(id))
     }
+
+    #[cfg(target_os = "linux")]
+    fn start_single_unit(unit: &str) -> Result<()> {
+        let systemctl = crate::solver::resolve_trusted_executable(Path::new("systemctl"))?;
+        let out = Command::new(systemctl)
+            .env_remove("AGMI_MANAGED_SERVICE")
+            .env_remove("AGMI_PROFILE")
+            .args(["--user", "start", unit])
+            .output()?;
+        ensure!(out.status.success(), "cannot start managed unit {unit}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_manager_status(
+        status_out: &Value,
+        invocation_id: Option<String>,
+    ) -> Result<ManagedServiceStatus> {
+        let ctrl = &status_out["manager"]["controller"];
+        let timer = &status_out["manager"]["health_timer"];
+        ensure!(
+            ctrl.is_object() && timer.is_object(),
+            "managed service status missing controller or health_timer snapshot"
+        );
+        ensure!(
+            ctrl["error"].is_null() && timer["error"].is_null(),
+            "managed service status reported a unit inspection error"
+        );
+        let ctrl_active_str = ctrl["active"]
+            .as_str()
+            .context("managed service status missing manager.controller.active")?;
+        let timer_active_str = timer["active"]
+            .as_str()
+            .context("managed service status missing manager.health_timer.active")?;
+        let controller_stopped = matches!(ctrl_active_str, "inactive" | "failed");
+        let timer_stopped = matches!(timer_active_str, "inactive" | "failed");
+        let controller_active = matches!(ctrl_active_str, "active" | "activating" | "reloading");
+        let timer_active = matches!(timer_active_str, "active" | "activating" | "reloading");
+        let controller_pid = ctrl["pid"].as_u64().filter(|p| *p > 0);
+        Ok(ManagedServiceStatus {
+            managed_installed: true,
+            controller_active,
+            controller_stopped,
+            controller_pid,
+            controller_invocation_id: invocation_id,
+            timer_active,
+            timer_stopped,
+        })
+    }
+}
+
+impl SwitchServiceOps for RealSwitchServiceOps {
+    fn probe_installed_profile_aware(&self, home: &Path, target: &str) -> bool {
+        if target == DEFAULT_PROFILE {
+            return true;
+        }
+        let current_bin = home.join(".local/share/agmi/releases/current/agmi");
+        if !current_bin.exists() {
+            return true;
+        }
+        target_binary_profile_aware(&current_bin)
+    }
+
+    fn observe_status(&self, home: &Path) -> Result<ManagedServiceStatus> {
+        #[cfg(target_os = "linux")]
+        {
+            if !home.join(".local/share/agmi/releases/current").exists() {
+                return Ok(ManagedServiceStatus {
+                    managed_installed: false,
+                    controller_active: false,
+                    controller_stopped: true,
+                    controller_pid: None,
+                    controller_invocation_id: None,
+                    timer_active: false,
+                    timer_stopped: true,
+                });
+            }
+            let status_out = crate::installer::run(&["service".into(), "status".into()], false)?;
+            let inv = Self::systemd_unit_invocation_id("agmi.service")?;
+            Self::parse_manager_status(&status_out, inv)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = home;
+            Ok(ManagedServiceStatus {
+                managed_installed: false,
+                controller_active: false,
+                controller_stopped: true,
+                controller_pid: None,
+                controller_invocation_id: None,
+                timer_active: false,
+                timer_stopped: true,
+            })
+        }
+    }
+
+    fn stop_units(&self, home: &Path) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if home.join(".local/share/agmi/releases/current").exists() {
+                let _ = crate::installer::run(&["service".into(), "stop".into()], false)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = home;
+            Ok(())
+        }
+    }
+
+    fn verify_source_writer_free(&self, source_cfg: Option<&Config>) -> Result<bool> {
+        let Some(cfg) = source_cfg else {
+            return Ok(true);
+        };
+        if crate::store::Store::read_only(cfg)?.is_none() {
+            return Ok(true);
+        }
+        // Probe the exclusive OS writer lock without leaving it held (`W4-01`).
+        match crate::store::AccountLock::stopped(cfg) {
+            Ok(_guard) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn start_units(&self, home: &Path, controller: bool, timer: bool) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if !home.join(".local/share/agmi/releases/current").exists() {
+                return Ok(());
+            }
+            match (controller, timer) {
+                (true, true) => {
+                    let _ = crate::installer::run(&["service".into(), "start".into()], false)?;
+                }
+                (true, false) => {
+                    Self::start_single_unit("agmi.service")?;
+                }
+                (false, true) => {
+                    Self::start_single_unit("agmi-health.timer")?;
+                }
+                (false, false) => {}
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (home, controller, timer);
+            Ok(())
+        }
+    }
+
+    fn verify_target_running(
+        &self,
+        home: &Path,
+        target_cfg: &Config,
+        controller_expected: bool,
+        timer_expected: bool,
+        prior_invocation_id: Option<&str>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if !home.join(".local/share/agmi/releases/current").exists() {
+                return Ok(());
+            }
+            let attempts = if controller_expected { 50 } else { 1 };
+            let mut last_err = None;
+            for attempt in 0..attempts {
+                let st = self.observe_status(home)?;
+                if !controller_expected {
+                    ensure!(
+                        st.controller_stopped && st.controller_pid.is_none(),
+                        "controller is unexpectedly active after stopped profile switch"
+                    );
+                    if timer_expected {
+                        ensure!(st.timer_active, "health timer failed to restore");
+                    } else {
+                        ensure!(st.timer_stopped, "health timer is unexpectedly active");
+                    }
+                    return Ok(());
+                }
+                let check: Result<()> = (|| {
+                    ensure!(st.controller_active, "target controller is not active");
+                    if timer_expected {
+                        ensure!(st.timer_active, "health timer is not active");
+                    } else {
+                        ensure!(st.timer_stopped, "health timer should remain stopped");
+                    }
+                    let pid = st
+                        .controller_pid
+                        .filter(|p| *p > 0)
+                        .context("target controller has no MainPID")?;
+                    let inv = st
+                        .controller_invocation_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .context("target controller has no InvocationID")?;
+                    if let Some(prior) = prior_invocation_id {
+                        ensure!(
+                            inv != prior,
+                            "controller InvocationID did not change across profile switch"
+                        );
+                    }
+                    // Prove the new controller attached writer authority to the TARGET profile's journal (`W4-01`, `W4-03`).
+                    let evidence = crate::runtime::status_evidence(target_cfg)?;
+                    let proc_info = &evidence["effective_runtime"]["policy"]["process"];
+                    ensure!(
+                        proc_info["pid"].as_u64() == Some(pid)
+                            && proc_info["invocation_id"].as_str() == Some(inv),
+                        "target journal writer identity does not match restored controller MainPID/InvocationID"
+                    );
+                    Ok(())
+                })();
+                match check {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt + 1 < attempts {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("target runtime verification failed")))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                home,
+                target_cfg,
+                controller_expected,
+                timer_expected,
+                prior_invocation_id,
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Fault-injection hook used strictly by unit tests to verify crash recovery at every
+/// durable transaction phase (`W4-04`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestSwitchFault {
+    Prepared,
+    DrainingWrite,
+    QuiescedWrite,
+    ActiveTargetPublish,
+    SelectedWrite,
+    RestoringWrite,
+}
+
+fn is_control_conflict_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("update restoration control conflict")
+        || msg.contains("database identity conflict")
 }
 
 /// Execute the formally gated 7-phase single-active profile switch transaction.
 pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Value> {
+    switch_in_home_with_ops(home, opts, &RealSwitchServiceOps, None).await
+}
+
+async fn switch_in_home_with_ops(
+    home: &Path,
+    opts: SwitchOptions<'_>,
+    ops: &dyn SwitchServiceOps,
+    #[cfg_attr(not(test), allow(unused_variables))] fault: Option<usize>,
+) -> Result<Value> {
     ensure!(
         is_valid_profile_selector(opts.target),
         LifecycleError {
@@ -900,11 +1568,31 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
             message: "Invalid target profile name.",
         }
     );
-    let _lock = SwitchLockGuard::acquire(home)?;
+
+    // Dry-run is strictly read-only: NEVER create directories or lock files (`W4-19`).
+    let (_switch_lock, _install_lease) = if opts.dry_run {
+        (None, None)
+    } else {
+        let sw = SwitchLockGuard::acquire(home)?;
+        #[cfg(unix)]
+        let lease = {
+            let releases = home.join(".local/share/agmi/releases");
+            if releases.is_dir() {
+                Some(crate::lifecycle::update_state::Lease::acquire_or_reuse(
+                    &releases,
+                )?)
+            } else {
+                None
+            }
+        };
+        #[cfg(not(unix))]
+        let lease: Option<()> = None;
+        (Some(sw), lease)
+    };
 
     let update_pending = update_state_pending_in_home(home)?;
     let active_res = active_target_in_home(home);
-    let existing_tx = read_switch_transaction_in_home(home)?;
+    let mut existing_tx = read_switch_transaction_in_home(home)?;
 
     let target_cfg_path = profile_config_in_home(home, opts.target)?;
     ensure!(
@@ -921,19 +1609,66 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
     verify_disjoint_in_home(home, opts.target, &target_cfg_path, &target_cfg)?;
 
     let target_revision = target_cfg.revision()?;
-    let (target_db_id, target_paused_before) = load_journal_snapshot(&target_cfg)?;
-    let target_originally_paused = target_paused_before.unwrap_or(true);
+    let mut target_snap = load_journal_snapshot_detailed(&target_cfg);
+    if matches!(
+        target_snap.state,
+        JournalState::Unavailable(_) | JournalState::Invalid(_)
+    ) {
+        return Err(LifecycleError {
+            code: "profile_journal_unavailable",
+            message: "Target profile journal is unreadable or invalid; refusing profile switch.",
+        }
+        .into());
+    }
+    let target_originally_paused = target_snap.paused.unwrap_or(true);
 
+    // Already-active fast path (`W4-10`): honor explicit `--resume` consistently via
+    // guarded initialization + conditional CAS resume rather than silently skipping it.
     if let Ok(active) = &active_res
         && active.profile == opts.target
         && existing_tx.is_none()
     {
+        let mut target_resumed = false;
+        let mut target_resume_superseded = false;
+        if opts.explicit_resume && !opts.dry_run {
+            let (db_id, expected_gen, expected_paused) = match (
+                target_snap.database_id.clone(),
+                target_snap.control_generation,
+                target_snap.paused,
+            ) {
+                (Some(id), Some(generation), Some(p)) => (id, generation, p),
+                _ => crate::runtime::init_control_store(&target_cfg)?,
+            };
+            if expected_paused {
+                match crate::runtime::restore_update_pause(
+                    &target_cfg,
+                    &db_id,
+                    expected_gen,
+                    true,
+                    false,
+                ) {
+                    Ok(ev_res) => {
+                        target_resumed = ev_res["paused"] == false;
+                    }
+                    Err(err) if is_control_conflict_error(&err) => {
+                        target_resume_superseded = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            target_snap = load_journal_snapshot_detailed(&target_cfg);
+        }
         return Ok(json!({
             "status": "already_active",
             "profile": active.profile,
+            "active_profile": active.profile,
+            "current": active.profile,
+            "proposed": opts.target,
             "selection_generation": active.selection_generation,
             "dry_run": opts.dry_run,
-            "target_paused": target_originally_paused,
+            "target_resumed": target_resumed,
+            "target_resume_superseded": target_resume_superseded,
+            "target_paused": target_snap.paused.unwrap_or(true),
         }));
     }
 
@@ -948,25 +1683,51 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
         .then(|| Config::load(&source_cfg_path))
         .transpose()?;
     let source_revision = source_cfg.as_ref().map(Config::revision).transpose()?;
-    let (source_db_id, source_paused_before) = match source_cfg.as_ref() {
-        Some(cfg) => load_journal_snapshot(cfg)?,
-        None => (None, None),
+    let source_snap = match source_cfg.as_ref() {
+        Some(cfg) => {
+            let snap = load_journal_snapshot_detailed(cfg);
+            if matches!(
+                snap.state,
+                JournalState::Unavailable(_) | JournalState::Invalid(_)
+            ) {
+                return Err(LifecycleError {
+                    code: "profile_journal_unavailable",
+                    message: "Source profile journal is unreadable or invalid; refusing profile switch.",
+                }
+                .into());
+            }
+            snap
+        }
+        None => JournalSnapshot {
+            state: JournalState::Absent,
+            database_id: None,
+            paused: None,
+            control_generation: None,
+        },
     };
 
-    // Determine initial phase & selected relation for the pure decision kernel.
-    let initial_phase = match &existing_tx {
-        None => Phase::None,
-        Some(tx) => {
-            ensure!(
-                tx.target == opts.target,
-                LifecycleError {
-                    code: "profile_switch_conflict",
-                    message: "An interrupted switch transaction targets a different profile; finish or recover that switch first.",
-                }
-            );
-            tx.kernel_phase()?
+    // Reconcile the `(Quiesced, Target)` crash window (`W4-15`): active-target publication
+    // with `planned_generation` is the monotonic commit point, so roll forward to `selected`.
+    if let (Some(tx), Ok(active)) = (existing_tx.as_mut(), &active_res) {
+        ensure!(
+            tx.target == opts.target,
+            LifecycleError {
+                code: "profile_switch_conflict",
+                message: "An interrupted switch transaction targets a different profile; finish or recover that switch first.",
+            }
+        );
+        if tx.phase == "quiesced"
+            && active.profile == opts.target
+            && active.selection_generation == tx.effective_planned_generation()
+        {
+            tx.phase = "selected".into();
+            tx.updated_at = now_unix_seconds();
+            if !opts.dry_run {
+                write_switch_transaction_in_home(home, tx)?;
+            }
         }
-    };
+    }
+
     let initial_selected = match &active_res {
         Err(_) => SelectedProfile::Corrupt,
         Ok(active) if active.profile == source_name => SelectedProfile::Source,
@@ -974,50 +1735,138 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
         Ok(_) => SelectedProfile::Foreign,
     };
 
-    let mut ev = SwitchEvidence {
-        lease_held: true,
-        source_authority_matches: true,
-        target_authority_matches: true,
-        target_valid: true,
-        drain_verified: false,
-        stopped_verified: false,
-        source_pause_matches: true,
-        target_intent_matches: true,
-        target_running_verified: false,
-        target_profile_aware: true,
-    };
+    // Probe actual installed release capability under the installer lease (`W4-08`).
+    let target_profile_aware = ops.probe_installed_profile_aware(home, opts.target);
 
-    let initial_state = SwitchState {
-        phase: initial_phase,
-        selected: initial_selected,
-        cancelled: existing_tx.as_ref().is_some_and(|tx| tx.cancelled),
-        target_originally_paused,
-        explicit_resume: opts.explicit_resume,
-        update_pending,
-    };
-
-    let first_action = kernel::next_action(initial_state, &ev);
-    ensure!(
-        first_action != SwitchAction::Hold,
-        LifecycleError {
-            code: "profile_switch_fenced",
-            message: "Profile switch refused by decision kernel (pending update, foreign/corrupt selection, or authority mismatch).",
+    // Derive real authority, pause, and intent evidence from live observations (`W4-05`).
+    let compute_evidence = |tx_opt: Option<&SwitchTransaction>,
+                            src_snap: &JournalSnapshot,
+                            tgt_snap: &JournalSnapshot,
+                            drain_verified: bool,
+                            stopped_verified: bool,
+                            target_running_verified: bool|
+     -> SwitchEvidence {
+        let source_authority_matches = tx_opt.is_none_or(|tx| {
+            tx.source_database_id == src_snap.database_id && tx.source_revision == source_revision
+        });
+        let target_authority_matches = tx_opt.is_none_or(|tx| {
+            let db_ok =
+                tx.target_database_id.is_none() || tx.target_database_id == tgt_snap.database_id;
+            db_ok && tx.target_revision == target_revision
+        });
+        let source_pause_matches = tx_opt.is_none_or(|tx| {
+            match (
+                tx.source_control_generation,
+                tx.source_post_pause_generation,
+                src_snap.control_generation,
+            ) {
+                (None, _, None) => true,
+                (_, Some(post_gen), Some(live_gen)) => live_gen == post_gen,
+                (Some(pre_gen), None, Some(live_gen)) => live_gen == pre_gen,
+                _ => false,
+            }
+        });
+        let target_intent_matches = tx_opt.is_none_or(|tx| {
+            if tx.target_database_id.is_none() {
+                return true;
+            }
+            let same_before = tx.target_control_generation == tgt_snap.control_generation
+                && tx.target_paused_before == tgt_snap.paused;
+            let already_resumed = tx.explicit_resume
+                && tgt_snap.paused == Some(false)
+                && tx.target_control_generation.is_some_and(|g| {
+                    tgt_snap.control_generation == Some(g)
+                        || tgt_snap.control_generation == Some(g + 1)
+                });
+            same_before || already_resumed
+        });
+        SwitchEvidence {
+            lease_held: true,
+            source_authority_matches,
+            target_authority_matches,
+            target_valid: true,
+            drain_verified,
+            stopped_verified,
+            source_pause_matches,
+            target_intent_matches,
+            target_running_verified,
+            target_profile_aware,
         }
-    );
-    let active = active_res?;
+    };
 
+    // Dry-run preview (`W4-19`): read-only kernel check and explicit `dry_run`/`current`/`proposed`.
     if opts.dry_run {
+        let initial_phase = match &existing_tx {
+            None => Phase::None,
+            Some(tx) => tx.kernel_phase()?,
+        };
+        let ev = compute_evidence(
+            existing_tx.as_ref(),
+            &source_snap,
+            &target_snap,
+            matches!(initial_phase, Phase::Draining | Phase::Quiesced),
+            matches!(initial_phase, Phase::Quiesced),
+            matches!(initial_phase, Phase::Restoring),
+        );
+        let st = SwitchState {
+            phase: initial_phase,
+            selected: initial_selected,
+            cancelled: existing_tx.as_ref().is_some_and(|tx| tx.cancelled),
+            target_originally_paused,
+            explicit_resume: opts.explicit_resume,
+            update_pending,
+        };
+        let first_action = kernel::next_action(st, &ev);
+        ensure!(
+            first_action != SwitchAction::Hold,
+            LifecycleError {
+                code: "profile_switch_fenced",
+                message: "Profile switch refused by decision kernel (pending update, profile-unaware release, foreign/corrupt selection, or authority mismatch).",
+            }
+        );
+        let active = active_res?;
         return Ok(json!({
             "status": "dry_run",
+            "dry_run": true,
+            "current": active.profile,
+            "proposed": opts.target,
+            "active_profile": active.profile,
             "source": source_name,
             "target": opts.target,
             "selection_generation": active.selection_generation,
             "explicit_resume": opts.explicit_resume,
-            "source_paused_before": source_paused_before,
-            "target_paused_before": target_paused_before,
+            "source_paused_before": source_snap.paused,
+            "target_paused_before": target_snap.paused,
             "planned_first_action": format!("{first_action:?}"),
             "default_left_paused_for_n_minus_1_safety": source_name == DEFAULT_PROFILE,
         }));
+    }
+
+    let active = active_res?;
+    let planned_generation = active
+        .selection_generation
+        .checked_add(1)
+        .context("profile selection generation overflow")?;
+
+    // Check fresh-start authorization before persisting a brand-new transaction.
+    if existing_tx.is_none() {
+        let ev = compute_evidence(None, &source_snap, &target_snap, false, false, false);
+        let st = SwitchState {
+            phase: Phase::None,
+            selected: initial_selected,
+            cancelled: false,
+            target_originally_paused,
+            explicit_resume: opts.explicit_resume,
+            update_pending,
+        };
+        let first = kernel::next_action(st, &ev);
+        ensure!(
+            first == SwitchAction::Prepare,
+            LifecycleError {
+                code: "profile_switch_fenced",
+                message: "Profile switch refused by decision kernel (pending update, profile-unaware installed release, foreign/corrupt selection, or authority mismatch).",
+            }
+        );
     }
 
     let mut tx = existing_tx.unwrap_or(SwitchTransaction {
@@ -1025,47 +1874,149 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
         phase: "prepared".into(),
         source: source_name.clone(),
         target: opts.target.to_owned(),
-        source_revision,
+        source_revision: source_revision.clone(),
         target_revision: target_revision.clone(),
-        source_database_id: source_db_id.clone(),
-        target_database_id: target_db_id.clone(),
-        source_paused_before,
-        target_paused_before,
+        source_database_id: source_snap.database_id.clone(),
+        source_control_generation: source_snap.control_generation,
+        source_post_pause_generation: None,
+        target_database_id: target_snap.database_id.clone(),
+        target_control_generation: target_snap.control_generation,
+        source_paused_before: source_snap.paused,
+        target_paused_before: target_snap.paused,
         source_pause_owned: false,
+        controller_was_active: false,
+        timer_was_active: false,
+        prior_invocation_id: None,
+        service_intent_captured: false,
         explicit_resume: opts.explicit_resume,
+        target_resume_superseded: false,
         cancelled: false,
         selection_generation_before: active.selection_generation,
+        planned_generation,
         updated_at: now_unix_seconds(),
     });
 
-    // Phase 1: Prepared
-    if first_action == SwitchAction::Prepare {
-        tx.phase = "prepared".into();
-        tx.updated_at = now_unix_seconds();
+    // If a fresh transaction was just initialized, persist `prepared`.
+    if tx.phase == "prepared" && read_switch_transaction_in_home(home)?.is_none() {
         write_switch_transaction_in_home(home, &tx)?;
+        #[cfg(test)]
+        if fault == Some(TestSwitchFault::Prepared as usize) {
+            bail!("injected fault: after prepared");
+        }
     }
 
-    // Track whether a managed Linux systemd controller was active so we restore supervision.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut managed_was_active = false;
     let mut selected_now = initial_selected;
+    let mut source_snap_now = source_snap;
+    let mut target_snap_now = target_snap;
 
-    // Phases 2-4 only run when selection has not yet crossed to Target (monotonic recovery!).
-    if selected_now == SelectedProfile::Source {
-        // Phase 2: Draining
-        let st_drain = SwitchState {
+    // Cancelled pre-commit recovery path (`W4-15`): uses `may_restore_source_pause` with the
+    // real `tx.source_pause_owned` flag and conditional generation-checked restoration.
+    if tx.cancelled {
+        let ev = compute_evidence(
+            Some(&tx),
+            &source_snap_now,
+            &target_snap_now,
+            false,
+            false,
+            false,
+        );
+        let st = SwitchState {
             phase: tx.kernel_phase()?,
             selected: selected_now,
-            cancelled: tx.cancelled,
+            cancelled: true,
             target_originally_paused,
             explicit_resume: tx.explicit_resume,
             update_pending: update_state_pending_in_home(home)?,
         };
-        if kernel::next_action(st_drain, &ev) == SwitchAction::DrainSource {
-            tx.phase = "draining".into();
-            tx.updated_at = now_unix_seconds();
-            write_switch_transaction_in_home(home, &tx)?;
+        ensure!(
+            kernel::next_action(st, &ev) == SwitchAction::RecoverSource,
+            LifecycleError {
+                code: "profile_switch_fenced",
+                message: "Cancelled profile switch cannot be safely rolled back automatically.",
+            }
+        );
+        let mut source_restored = false;
+        if kernel::may_restore_source_pause(st, &ev, tx.source_pause_owned)
+            && source_name != DEFAULT_PROFILE
+            && let (Some(src_cfg), Some(db_id), Some(post_gen)) = (
+                source_cfg.as_ref(),
+                tx.source_database_id.as_deref(),
+                tx.source_post_pause_generation,
+            )
+        {
+            match crate::runtime::restore_update_pause(src_cfg, db_id, post_gen, true, false) {
+                Ok(res) => source_restored = res["paused"] == false,
+                Err(err) if is_control_conflict_error(&err) => source_restored = false,
+                Err(err) => return Err(err),
+            }
+        }
+        remove_switch_transaction_in_home(home)?;
+        return Ok(json!({
+            "status": "cancelled_recovered",
+            "active_profile": source_name,
+            "source_pause_restored": source_restored,
+            "selection_generation": active.selection_generation,
+        }));
+    }
 
+    // Helper: detect if a newer operator control change on target superseded `--resume` (`W4-05`).
+    let check_target_supersede = |tx: &mut SwitchTransaction, live: &JournalSnapshot| -> bool {
+        if tx.explicit_resume
+            && tx.target_database_id.is_some()
+            && (live.control_generation != tx.target_control_generation
+                || live.paused != tx.target_paused_before)
+        {
+            tx.target_resume_superseded = true;
+            tx.explicit_resume = false;
+            tx.target_control_generation = live.control_generation;
+            tx.target_paused_before = live.paused;
+            true
+        } else {
+            false
+        }
+    };
+
+    // Phases 2-4 run strictly before selection crosses to Target (monotonic forward recovery!).
+    let mut drain_verified = false;
+    let mut stopped_verified = false;
+    if selected_now == SelectedProfile::Source {
+        // Phase 2: Prepared -> Draining, OR replay unfinished Draining on retry (`W4-04`).
+        let phase_now = tx.kernel_phase()?;
+        if matches!(phase_now, Phase::Prepared | Phase::Draining) {
+            if phase_now == Phase::Prepared {
+                let ev = compute_evidence(
+                    Some(&tx),
+                    &source_snap_now,
+                    &target_snap_now,
+                    false,
+                    false,
+                    false,
+                );
+                let st = SwitchState {
+                    phase: Phase::Prepared,
+                    selected: selected_now,
+                    cancelled: tx.cancelled,
+                    target_originally_paused,
+                    explicit_resume: tx.explicit_resume,
+                    update_pending: update_state_pending_in_home(home)?,
+                };
+                ensure!(
+                    kernel::next_action(st, &ev) == SwitchAction::DrainSource,
+                    LifecycleError {
+                        code: "profile_switch_fenced",
+                        message: "Decision kernel refused draining source profile.",
+                    }
+                );
+                tx.phase = "draining".into();
+                tx.updated_at = now_unix_seconds();
+                write_switch_transaction_in_home(home, &tx)?;
+                #[cfg(test)]
+                if fault == Some(TestSwitchFault::DrainingWrite as usize) {
+                    bail!("injected fault: after draining write");
+                }
+            }
+
+            // Execute/replay idempotent drain on source.
             if let Some(src_cfg) = source_cfg.as_ref()
                 && crate::store::Store::read_only(src_cfg)?.is_some()
             {
@@ -1079,44 +2030,123 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
                         message: "Source profile did not drain cleanly within the drain budget; active selection was NOT changed.",
                     }
                 );
-                if source_paused_before == Some(false) {
+                source_snap_now = load_journal_snapshot_detailed(src_cfg);
+                if tx.source_paused_before == Some(false) {
                     tx.source_pause_owned = true;
                 }
+                tx.source_post_pause_generation = source_snap_now.control_generation;
+                tx.updated_at = now_unix_seconds();
+                write_switch_transaction_in_home(home, &tx)?;
             }
-            ev.drain_verified = true;
-        } else if tx.kernel_phase()? == Phase::Quiesced {
-            ev.drain_verified = true;
+            drain_verified = true;
+        } else if phase_now == Phase::Quiesced {
+            // Re-observe source pause state on retry of pre-commit `Quiesced` (`W4-04`).
+            if let Some(src_cfg) = source_cfg.as_ref() {
+                source_snap_now = load_journal_snapshot_detailed(src_cfg);
+                ensure!(
+                    source_snap_now.paused != Some(false),
+                    LifecycleError {
+                        code: "profile_switch_fenced",
+                        message: "Source profile was resumed concurrently during quiesce; refusing commit.",
+                    }
+                );
+            }
+            drain_verified = true;
         }
 
-        // Phase 3: Quiesced (stop managed systemd service if installed and active)
-        let st_quiesce = SwitchState {
-            phase: tx.kernel_phase()?,
-            selected: selected_now,
-            cancelled: tx.cancelled,
-            target_originally_paused,
-            explicit_resume: tx.explicit_resume,
-            update_pending: update_state_pending_in_home(home)?,
-        };
-        if kernel::next_action(st_quiesce, &ev) == SwitchAction::QuiesceSource {
+        // Phase 3: Draining -> Quiesced, OR replay unfinished Quiesced on retry (`W4-01`, `W4-04`).
+        let phase_now = tx.kernel_phase()?;
+        if phase_now == Phase::Draining {
+            let ev = compute_evidence(
+                Some(&tx),
+                &source_snap_now,
+                &target_snap_now,
+                drain_verified,
+                false,
+                false,
+            );
+            let st = SwitchState {
+                phase: Phase::Draining,
+                selected: selected_now,
+                cancelled: tx.cancelled,
+                target_originally_paused,
+                explicit_resume: tx.explicit_resume,
+                update_pending: update_state_pending_in_home(home)?,
+            };
+            ensure!(
+                kernel::next_action(st, &ev) == SwitchAction::QuiesceSource,
+                LifecycleError {
+                    code: "profile_switch_fenced",
+                    message: "Decision kernel refused quiescing source profile.",
+                }
+            );
+            // Capture independent controller & timer intent BEFORE stopping (`W4-01`).
+            if !tx.service_intent_captured {
+                let st_svc = ops.observe_status(home)?;
+                tx.controller_was_active = st_svc.controller_active;
+                tx.timer_was_active = st_svc.timer_active;
+                tx.prior_invocation_id = st_svc.controller_invocation_id;
+                tx.service_intent_captured = true;
+            }
             tx.phase = "quiesced".into();
+            tx.updated_at = now_unix_seconds();
+            write_switch_transaction_in_home(home, &tx)?;
+            #[cfg(test)]
+            if fault == Some(TestSwitchFault::QuiescedWrite as usize) {
+                bail!("injected fault: after quiesced write");
+            }
+        }
+
+        // Observe/replay managed stop and REQUIRE affirmative quiescence evidence (`W4-01`).
+        let mut svc_status = ops.observe_status(home)?;
+        if !tx.service_intent_captured {
+            tx.controller_was_active = svc_status.controller_active;
+            tx.timer_was_active = svc_status.timer_active;
+            tx.prior_invocation_id = svc_status.controller_invocation_id.clone();
+            tx.service_intent_captured = true;
+            tx.updated_at = now_unix_seconds();
+            write_switch_transaction_in_home(home, &tx)?;
+        }
+        if svc_status.managed_installed
+            && (!svc_status.controller_stopped || !svc_status.timer_stopped)
+        {
+            ops.stop_units(home)?;
+            svc_status = ops.observe_status(home)?;
+        }
+        ensure!(
+            svc_status.controller_stopped
+                && svc_status.controller_pid.is_none()
+                && svc_status.timer_stopped,
+            LifecycleError {
+                code: "profile_switch_quiesce_failed",
+                message: "Managed controller or health timer remained active after stop; active selection was NOT changed.",
+            }
+        );
+        ensure!(
+            ops.verify_source_writer_free(source_cfg.as_ref())?,
+            LifecycleError {
+                code: "profile_switch_quiesce_failed",
+                message: "Source profile writer authority is still held; active selection was NOT changed.",
+            }
+        );
+        stopped_verified = true;
+
+        // Re-read target snapshot before commit so concurrent pauses are detected cleanly (`W4-05`).
+        target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+        if check_target_supersede(&mut tx, &target_snap_now) {
             tx.updated_at = now_unix_seconds();
             write_switch_transaction_in_home(home, &tx)?;
         }
 
-        // Stop managed service on Linux if canonical release root exists and service is active.
-        #[cfg(target_os = "linux")]
-        if home.join(".local/share/agmi/releases/current").exists() {
-            if let Ok(status_out) =
-                crate::installer::run(&["service".into(), "status".into()], false)
-                && status_out["manager"]["controller"]["active_state"] == "active"
-            {
-                managed_was_active = true;
-                let _ = crate::installer::run(&["service".into(), "stop".into()], false)?;
-            }
-        }
-        ev.stopped_verified = true;
-
-        // Phase 4: CommitSelection (atomic active-target publication)
+        // Phase 4: CommitSelection (atomic active-target publication).
+        let ev_commit = compute_evidence(
+            Some(&tx),
+            &source_snap_now,
+            &target_snap_now,
+            drain_verified,
+            stopped_verified,
+            false,
+        );
         let st_commit = SwitchState {
             phase: tx.kernel_phase()?,
             selected: selected_now,
@@ -1126,16 +2156,13 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
             update_pending: update_state_pending_in_home(home)?,
         };
         ensure!(
-            kernel::next_action(st_commit, &ev) == SwitchAction::CommitSelection,
+            kernel::next_action(st_commit, &ev_commit) == SwitchAction::CommitSelection,
             LifecycleError {
                 code: "profile_switch_commit_refused",
                 message: "Decision kernel refused selection commit.",
             }
         );
-        let next_gen = tx
-            .selection_generation_before
-            .checked_add(1)
-            .context("profile selection generation overflow")?;
+        let next_gen = tx.effective_planned_generation();
         write_active_target_in_home(
             home,
             &ActiveTargetRecord {
@@ -1145,56 +2172,132 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
                 updated_at: now_unix_seconds(),
             },
         )?;
+        #[cfg(test)]
+        if fault == Some(TestSwitchFault::ActiveTargetPublish as usize) {
+            bail!("injected fault: after active target publish");
+        }
         selected_now = SelectedProfile::Target;
         tx.phase = "selected".into();
         tx.updated_at = now_unix_seconds();
         write_switch_transaction_in_home(home, &tx)?;
-    }
-
-    // Phase 5: Restoring (monotonic forward on Target; default stays paused when switching away)
-    let st_restore = SwitchState {
-        phase: tx.kernel_phase()?,
-        selected: selected_now,
-        cancelled: tx.cancelled,
-        target_originally_paused,
-        explicit_resume: tx.explicit_resume,
-        update_pending: update_state_pending_in_home(home)?,
-    };
-    ensure!(
-        kernel::next_action(st_restore, &ev) == SwitchAction::RestoreSourceAndTarget,
-        LifecycleError {
-            code: "profile_switch_restore_refused",
-            message: "Decision kernel refused post-selection restoration.",
+        #[cfg(test)]
+        if fault == Some(TestSwitchFault::SelectedWrite as usize) {
+            bail!("injected fault: after selected write");
         }
-    );
+    }
 
-    // Note: when switching away from `default`, we intentionally keep `default` paused in
-    // format 5 (N-1 rollback safety fence). Only restore source pause when explicitly owned
-    // AND not leaving `default` unpaused behind a named profile.
-    let _source_restore_permitted =
-        source_name != DEFAULT_PROFILE && kernel::may_restore_source_pause(st_restore, &ev, false);
-
-    // Target resume is strictly opt-in via `--resume` AND gated by `may_resume_target`.
+    // Phase 5: Selected -> Restoring (post-commit monotonic forward).
+    // Note: ALL switched-away sources intentionally remain paused after commit (`W4-15`).
+    // Participation is restored only via explicit `--resume` on a subsequent switch or `agmi resume`.
     let mut target_resumed = false;
-    if kernel::may_resume_target(st_restore, &ev)
-        && crate::store::Store::read_only(&target_cfg)?.is_some()
-    {
-        crate::runtime::resume(&target_cfg)?;
-        target_resumed = true;
+    if tx.kernel_phase()? == Phase::Selected {
+        target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+        if check_target_supersede(&mut tx, &target_snap_now) {
+            tx.updated_at = now_unix_seconds();
+            write_switch_transaction_in_home(home, &tx)?;
+        }
+        let ev_restore = compute_evidence(
+            Some(&tx),
+            &source_snap_now,
+            &target_snap_now,
+            drain_verified,
+            stopped_verified,
+            false,
+        );
+        let st_restore = SwitchState {
+            phase: Phase::Selected,
+            selected: selected_now,
+            cancelled: tx.cancelled,
+            target_originally_paused,
+            explicit_resume: tx.explicit_resume,
+            update_pending: update_state_pending_in_home(home)?,
+        };
+        ensure!(
+            kernel::next_action(st_restore, &ev_restore) == SwitchAction::RestoreSourceAndTarget,
+            LifecycleError {
+                code: "profile_switch_restore_refused",
+                message: "Decision kernel refused post-selection restoration.",
+            }
+        );
+
+        // Target resume is strictly opt-in via `--resume`, gated by `may_resume_target`,
+        // initializes fresh journals if absent (`W4-10`), and uses conditional CAS (`W4-05`).
+        if kernel::may_resume_target(st_restore, &ev_restore) {
+            let (db_id, expected_gen, expected_paused) = match (
+                tx.target_database_id.clone(),
+                tx.target_control_generation,
+                tx.target_paused_before,
+            ) {
+                (Some(id), Some(generation), Some(p)) => (id, generation, p),
+                _ => {
+                    let (id, generation, p) = crate::runtime::init_control_store(&target_cfg)?;
+                    tx.target_database_id = Some(id.clone());
+                    tx.target_control_generation = Some(generation);
+                    tx.target_paused_before = Some(p);
+                    tx.updated_at = now_unix_seconds();
+                    write_switch_transaction_in_home(home, &tx)?;
+                    (id, generation, p)
+                }
+            };
+            if expected_paused {
+                match crate::runtime::restore_update_pause(
+                    &target_cfg,
+                    &db_id,
+                    expected_gen,
+                    true,
+                    false,
+                ) {
+                    Ok(ev_res) => {
+                        target_resumed = ev_res["paused"] == false;
+                    }
+                    Err(err) if is_control_conflict_error(&err) => {
+                        // Newer concurrent operator control mutation wins (`W4-05`).
+                        tx.target_resume_superseded = true;
+                        tx.explicit_resume = false;
+                        target_resumed = false;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        tx.phase = "restoring".into();
+        tx.updated_at = now_unix_seconds();
+        write_switch_transaction_in_home(home, &tx)?;
+        #[cfg(test)]
+        if fault == Some(TestSwitchFault::RestoringWrite as usize) {
+            bail!("injected fault: after restoring write");
+        }
     }
 
-    tx.phase = "restoring".into();
-    tx.updated_at = now_unix_seconds();
-    write_switch_transaction_in_home(home, &tx)?;
-
-    #[cfg(target_os = "linux")]
-    if managed_was_active {
-        let _ = crate::installer::run(&["service".into(), "start".into()], false)?;
+    // Phase 6-7: Restoring -> VerifyAndFinish (replays managed service start & verifies
+    // new InvocationID + target journal writer PID on both initial run and retry — `W4-01`, `W4-04`).
+    if tx.controller_was_active || tx.timer_was_active {
+        let cur = ops.observe_status(home)?;
+        let need_ctrl = tx.controller_was_active && !cur.controller_active;
+        let need_timer = tx.timer_was_active && !cur.timer_active;
+        if need_ctrl || need_timer {
+            ops.start_units(home, need_ctrl, need_timer)?;
+        }
     }
-    let _ = managed_was_active;
-    ev.target_running_verified = true;
+    ops.verify_target_running(
+        home,
+        &target_cfg,
+        tx.controller_was_active,
+        tx.timer_was_active,
+        tx.prior_invocation_id.as_deref(),
+    )?;
+    let target_running_verified = true;
 
-    // Phase 6-7: VerifyAndFinish
+    target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+    let ev_finish = compute_evidence(
+        Some(&tx),
+        &source_snap_now,
+        &target_snap_now,
+        drain_verified,
+        stopped_verified,
+        target_running_verified,
+    );
     let st_finish = SwitchState {
         phase: tx.kernel_phase()?,
         selected: selected_now,
@@ -1204,7 +2307,7 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
         update_pending: update_state_pending_in_home(home)?,
     };
     ensure!(
-        kernel::next_action(st_finish, &ev) == SwitchAction::VerifyAndFinish,
+        kernel::next_action(st_finish, &ev_finish) == SwitchAction::VerifyAndFinish,
         LifecycleError {
             code: "profile_switch_verify_failed",
             message: "Decision kernel refused final verification of profile switch.",
@@ -1212,7 +2315,8 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
     );
     let final_active = active_target_in_home(home)?;
     ensure!(
-        final_active.profile == opts.target,
+        final_active.profile == opts.target
+            && final_active.selection_generation == tx.effective_planned_generation(),
         LifecycleError {
             code: "profile_switch_verify_failed",
             message: "Active target verification failed after switch.",
@@ -1220,27 +2324,35 @@ pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Valu
     );
     remove_switch_transaction_in_home(home)?;
 
-    let (_, target_paused_after) = load_journal_snapshot(&target_cfg)?;
+    let target_paused_after = target_snap_now.paused.unwrap_or(true);
+    if !target_resumed && tx.explicit_resume && !tx.target_resume_superseded && !target_paused_after
+    {
+        // Retry recovery after resume already applied prior to crash in `restoring`.
+        target_resumed = true;
+    }
+
     Ok(json!({
         "status": "switched",
+        "dry_run": false,
         "source": source_name,
         "target": opts.target,
         "active_profile": final_active.profile,
         "selection_generation": final_active.selection_generation,
         "target_resumed": target_resumed,
-        "target_paused": target_paused_after.unwrap_or(true),
+        "target_resume_superseded": tx.target_resume_superseded,
+        "target_paused": target_paused_after,
         "default_paused_fence": source_name == DEFAULT_PROFILE,
     }))
 }
 
-/// Write a tiny helper file inside tests or check if a config mode uses any active model lanes.
 #[allow(dead_code)]
 fn _mode_check(_: Mode) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Harness, Mode, SpoolConfig};
+    use crate::config::{AnswerLoopConfig, Harness, Mode, SpoolConfig};
+    use std::sync::Mutex;
 
     fn make_cfg(dir: &Path, chain: &str, addr: &str) -> (PathBuf, Config) {
         let cfg_path = dir.join("config.toml");
@@ -1268,12 +2380,106 @@ mod tests {
         (cfg_path, cfg)
     }
 
+    #[derive(Default)]
+    struct FakeServiceState {
+        profile_aware: bool,
+        status_error: bool,
+        controller_active: bool,
+        timer_active: bool,
+        pid: Option<u64>,
+        invocation_id: Option<String>,
+        stop_fails_to_quiesce: bool,
+        stop_calls: usize,
+        start_calls: Vec<(bool, bool)>,
+        writer_free: bool,
+        verify_new_invocation_mismatch: bool,
+    }
+
+    struct FakeServiceOps(Mutex<FakeServiceState>);
+
+    impl SwitchServiceOps for FakeServiceOps {
+        fn probe_installed_profile_aware(&self, _home: &Path, target: &str) -> bool {
+            target == DEFAULT_PROFILE || self.0.lock().unwrap().profile_aware
+        }
+
+        fn observe_status(&self, _home: &Path) -> Result<ManagedServiceStatus> {
+            let s = self.0.lock().unwrap();
+            ensure!(!s.status_error, "simulated service status failure");
+            Ok(ManagedServiceStatus {
+                managed_installed: true,
+                controller_active: s.controller_active,
+                controller_stopped: !s.controller_active,
+                controller_pid: if s.controller_active { s.pid } else { None },
+                controller_invocation_id: s.invocation_id.clone(),
+                timer_active: s.timer_active,
+                timer_stopped: !s.timer_active,
+            })
+        }
+
+        fn stop_units(&self, _home: &Path) -> Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.stop_calls += 1;
+            if !s.stop_fails_to_quiesce {
+                s.controller_active = false;
+                s.timer_active = false;
+                s.pid = None;
+            }
+            Ok(())
+        }
+
+        fn verify_source_writer_free(&self, _source_cfg: Option<&Config>) -> Result<bool> {
+            Ok(self.0.lock().unwrap().writer_free)
+        }
+
+        fn start_units(&self, _home: &Path, controller: bool, timer: bool) -> Result<()> {
+            let mut s = self.0.lock().unwrap();
+            s.start_calls.push((controller, timer));
+            if controller {
+                s.controller_active = true;
+                s.pid = Some(9999);
+                if !s.verify_new_invocation_mismatch {
+                    s.invocation_id = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+                }
+            }
+            if timer {
+                s.timer_active = true;
+            }
+            Ok(())
+        }
+
+        fn verify_target_running(
+            &self,
+            _home: &Path,
+            _target_cfg: &Config,
+            controller_expected: bool,
+            timer_expected: bool,
+            prior_invocation_id: Option<&str>,
+        ) -> Result<()> {
+            let s = self.0.lock().unwrap();
+            ensure!(
+                s.controller_active == controller_expected,
+                "controller mismatch"
+            );
+            ensure!(s.timer_active == timer_expected, "timer mismatch");
+            if controller_expected {
+                ensure!(s.pid.is_some(), "missing pid");
+                if let Some(prior) = prior_invocation_id {
+                    ensure!(
+                        s.invocation_id.as_deref() != Some(prior),
+                        "invocation id did not rotate"
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn profile_name_grammar_is_strict_single_component_ascii() {
         for valid in [
-            "muninn",
-            "huginn-2",
-            "alpha_1",
+            "alpha",
+            "beta-2",
+            "gamma_1",
             "a",
             "0123456789abcdef0123456789abcdef",
         ] {
@@ -1314,13 +2520,13 @@ mod tests {
 
         // Corrupt record must fail closed, never silently falling back to default.
         let path = active_target_path_in_home(home.path());
-        write_private_file(&path, b"{not valid json", "corrupt").unwrap();
+        write_control_record_file(&path, b"{not valid json", "corrupt").unwrap();
         assert!(active_target_in_home(home.path()).is_err());
 
         // Unknown schema version fails closed.
-        write_private_file(
+        write_control_record_file(
             &path,
-            br#"{"schema":2,"profile":"muninn","selection_generation":1,"updated_at":1}"#,
+            br#"{"schema":2,"profile":"alpha","selection_generation":1,"updated_at":1}"#,
             "bad-schema",
         )
         .unwrap();
@@ -1331,25 +2537,25 @@ mod tests {
             home.path(),
             &ActiveTargetRecord {
                 schema: 1,
-                profile: "muninn".into(),
+                profile: "alpha".into(),
                 selection_generation: 3,
                 updated_at: 1_798_000_000,
             },
         )
         .unwrap();
         let active = active_target_in_home(home.path()).unwrap();
-        assert_eq!(active.profile, "muninn");
+        assert_eq!(active.profile, "alpha");
         assert_eq!(active.selection_generation, 3);
         assert!(active.record_present);
         assert_eq!(
             active.config_path,
             home.path()
-                .join(".local/share/agmi-profiles/muninn/config.toml")
+                .join(".local/share/agmi-profiles/alpha/config.toml")
         );
     }
 
     #[test]
-    fn disjointness_rejects_overlapping_state_spool_and_duplicate_account() {
+    fn disjointness_rejects_overlapping_state_spool_symmetrically_and_duplicate_account() {
         let home = tempfile::tempdir().unwrap();
         let default_dir = home.path().join(".config/agmi");
         fs::create_dir_all(&default_dir).unwrap();
@@ -1357,6 +2563,12 @@ mod tests {
         let addr_b = format!("poa1{}2", "1".repeat(31));
         let (_, mut default_cfg) = make_cfg(&default_dir, "test-chain", &addr_a);
         default_cfg.state_dir = home.path().join(".local/share/agmi");
+        default_cfg.capabilities.answer.model.harness = Harness::Spool;
+        default_cfg.capabilities.answer.model.executable = PathBuf::new();
+        default_cfg.capabilities.answer.model.spool = Some(SpoolConfig {
+            dir: home.path().join("shared-spool"),
+            ..SpoolConfig::default()
+        });
         fs::create_dir_all(&default_cfg.state_dir).unwrap();
         fs::write(
             default_config_in_home(home.path()),
@@ -1364,25 +2576,29 @@ mod tests {
         )
         .unwrap();
 
-        let pdir = profile_dir_in_home(home.path(), "muninn").unwrap();
+        let pdir = profile_dir_in_home(home.path(), "alpha").unwrap();
         fs::create_dir_all(&pdir).unwrap();
         let (p_cfg_path, mut p_cfg) = make_cfg(&pdir, "test-chain", &addr_b);
 
         // Distinct sibling layout + distinct account succeeds.
-        verify_disjoint_in_home(home.path(), "muninn", &p_cfg_path, &p_cfg).unwrap();
+        verify_disjoint_in_home(home.path(), "alpha", &p_cfg_path, &p_cfg).unwrap();
 
         // Duplicate account fails closed.
-        p_cfg.network.address = addr_a.clone();
-        assert!(verify_disjoint_in_home(home.path(), "muninn", &p_cfg_path, &p_cfg).is_err());
+        p_cfg.network.address = addr_a;
+        assert!(verify_disjoint_in_home(home.path(), "alpha", &p_cfg_path, &p_cfg).is_err());
 
         // Nested state_dir inside default's state_dir fails closed.
-        p_cfg.network.address = addr_b;
+        p_cfg.network.address = addr_b.clone();
         p_cfg.state_dir = default_cfg.state_dir.join("nested");
-        assert!(verify_disjoint_in_home(home.path(), "muninn", &p_cfg_path, &p_cfg).is_err());
+        assert!(verify_disjoint_in_home(home.path(), "alpha", &p_cfg_path, &p_cfg).is_err());
+
+        // W4-12 symmetric check: candidate state_dir overlapping other profile's spool fails closed.
+        p_cfg.state_dir = home.path().join("shared-spool");
+        assert!(verify_disjoint_in_home(home.path(), "alpha", &p_cfg_path, &p_cfg).is_err());
     }
 
     #[test]
-    fn role_aware_clone_copies_guidance_isolates_spools_and_strips_webhook_secrets() {
+    fn role_aware_clone_copies_guidance_isolates_spools_and_blocks_inactive_credential_rubric() {
         let dir = tempfile::tempdir().unwrap();
         let src_dir = dir.path().join("src");
         let dst_dir = dir.path().join("dst");
@@ -1390,13 +2606,21 @@ mod tests {
         fs::create_dir_all(&dst_dir).unwrap();
         let core_md = src_dir.join("answer/core.md");
         fs::write(&core_md, "Answer core guidance fixture\n").unwrap();
+        let cred_file = src_dir.join("api.key");
+        fs::write(&cred_file, "pk_secret_fixture_0123456789abcdef\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&core_md, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let mut source = Config::default();
+        let src_cfg_path = src_dir.join("config.toml");
+        let mut source = Config {
+            state_dir: src_dir.join("state"),
+            ..Default::default()
+        };
+        source.network.credential_file = cred_file.clone();
         source.capabilities.answer.model.harness = Harness::Spool;
         source.capabilities.answer.model.core_guidance_file = Some(core_md);
         source.capabilities.answer.model.spool = Some(SpoolConfig {
@@ -1407,46 +2631,69 @@ mod tests {
         });
 
         let mut target = Config::default();
-        let roles = clone_capabilities_from(&source, &dst_dir, &mut target).unwrap();
+        let (roles, files) =
+            prepare_cloned_capabilities(&src_cfg_path, &source, &dst_dir, &mut target).unwrap();
         assert_eq!(roles, vec!["answer:core"]);
-        assert_eq!(
-            target
-                .capabilities
-                .answer
-                .model
-                .core_guidance_file
-                .as_deref(),
-            Some(Path::new("answer/core-guidance.md"))
-        );
-        assert_eq!(
-            fs::read_to_string(dst_dir.join("answer/core-guidance.md")).unwrap(),
-            "Answer core guidance fixture\n"
-        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, dst_dir.join("answer/core-guidance.md"));
+        assert_eq!(files[0].1, b"Answer core guidance fixture\n");
         let cloned_spool = target.capabilities.answer.model.spool.as_ref().unwrap();
         assert_eq!(cloned_spool.dir, dst_dir.join("spool/answer"));
         assert!(cloned_spool.webhook_url.is_none());
         assert!(cloned_spool.webhook_secret_file.is_none());
+
+        // W4-07: disabled AnswerLoop rubric pointing at source credential MUST fail closed before reading.
+        source.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
+            enabled: false,
+            rubric_file: Some(cred_file),
+            ..AnswerLoopConfig::default()
+        });
+        let err =
+            prepare_cloned_capabilities(&src_cfg_path, &source, &dst_dir, &mut target).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ReservedTarget"),
+            "expected ReservedTarget refusal, got: {err:#}"
+        );
     }
 
     #[tokio::test]
     async fn switch_transaction_advances_generation_keeps_target_paused_and_blocks_downgrade() {
         let home = tempfile::tempdir().unwrap();
         let default_dir = home.path().join(".config/agmi");
-        let muninn_dir = profile_dir_in_home(home.path(), "muninn").unwrap();
+        let blue_dir = profile_dir_in_home(home.path(), "blue").unwrap();
         fs::create_dir_all(&default_dir).unwrap();
-        fs::create_dir_all(&muninn_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
 
         let addr_a = format!("poa1{}", "1".repeat(32));
         let addr_b = format!("poa1{}2", "1".repeat(31));
         let chain = format!("profile-switch-test-{}", std::process::id());
         let (_, _) = make_cfg(&default_dir, &chain, &addr_a);
-        let (_, _) = make_cfg(&muninn_dir, &chain, &addr_b);
+        let (_, _) = make_cfg(&blue_dir, &chain, &addr_b);
 
-        // Switch default -> muninn (no --resume: target stays paused).
+        // W4-19: dry-run is mutation-free (creates no lock/profile control files) and returns current/proposed/dry_run.
+        let preview = switch_in_home(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview["status"], "dry_run");
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["current"], "default");
+        assert_eq!(preview["proposed"], "blue");
+        assert!(!switch_lock_path_in_home(home.path()).exists());
+        assert!(!active_target_path_in_home(home.path()).exists());
+
+        // Switch default -> blue (no --resume: target stays paused).
         let switched = switch_in_home(
             home.path(),
             SwitchOptions {
-                target: "muninn",
+                target: "blue",
                 drain_seconds: 5,
                 explicit_resume: false,
                 dry_run: false,
@@ -1455,7 +2702,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(switched["status"], "switched");
-        assert_eq!(switched["active_profile"], "muninn");
+        assert_eq!(switched["active_profile"], "blue");
         assert_eq!(switched["selection_generation"], 1);
         assert_eq!(switched["target_resumed"], false);
         assert_eq!(switched["default_paused_fence"], true);
@@ -1465,12 +2712,23 @@ mod tests {
                 .is_none()
         );
 
-        // Startup guard allows muninn and fences default.
-        guard_managed_active_startup_in_home(home.path(), "muninn").unwrap();
-        assert!(guard_managed_active_startup_in_home(home.path(), "default").is_err());
+        // W4-02 / W4-14: Startup guard validates full ManagedTarget snapshot & respects update_pending flag.
+        let mt_blue = resolve_managed_target_in_home(home.path()).unwrap();
+        assert_eq!(mt_blue.profile, "blue");
+        assert_eq!(mt_blue.selection_generation, 1);
+        guard_managed_active_startup_in_home(home.path(), &mt_blue, false).unwrap();
+        assert!(guard_managed_active_startup_in_home(home.path(), &mt_blue, true).is_err());
+        let stale_default = ManagedTarget {
+            home: home.path().to_path_buf(),
+            profile: "default".into(),
+            config_path: default_config_in_home(home.path()),
+            selection_generation: 0,
+            record_present: false,
+        };
+        assert!(guard_managed_active_startup_in_home(home.path(), &stale_default, false).is_err());
 
-        // Downgrade fence refuses a profile-unaware target binary while muninn is active.
-        let fake_old = home.path().join("fake-v071");
+        // Downgrade fence refuses a profile-unaware target binary while blue is active.
+        let fake_old = home.path().join("fake-prior");
         fs::write(
             &fake_old,
             "#!/bin/sh\nprintf '{\"ok\":true,\"data\":{\"commands\":[]}}'\n",
@@ -1482,6 +2740,22 @@ mod tests {
             fs::set_permissions(&fake_old, fs::Permissions::from_mode(0o700)).unwrap();
         }
         assert!(check_downgrade_allowed_in_home(home.path(), &fake_old).is_err());
+
+        // W4-10: already-active + --resume initializes fresh journal & resumes cleanly!
+        let resumed_active = switch_in_home(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: true,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_active["status"], "already_active");
+        assert_eq!(resumed_active["target_resumed"], true);
+        assert_eq!(resumed_active["target_paused"], false);
 
         // Switch back to default -> generation advances to 2 and downgrade to old binary succeeds.
         let back = switch_in_home(
@@ -1499,5 +2773,407 @@ mod tests {
         assert_eq!(back["active_profile"], "default");
         assert_eq!(back["selection_generation"], 2);
         check_downgrade_allowed_in_home(home.path(), &fake_old).unwrap();
+
+        // W4-15: switched-away named profile `blue` stays paused after commit.
+        let shown_blue = show_in_home(home.path(), Some("blue")).unwrap();
+        assert_eq!(shown_blue["paused"], true);
+    }
+
+    #[tokio::test]
+    async fn switch_w4_01_04_05_08_10_15_recovery_and_guardrails() {
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config/agmi");
+        let blue_dir = profile_dir_in_home(home.path(), "blue").unwrap();
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+
+        let addr_a = format!("poa1{}3", "1".repeat(31));
+        let addr_b = format!("poa1{}4", "1".repeat(31));
+        let chain = format!("profile-recovery-test-{}", std::process::id());
+        let (_, default_cfg) = make_cfg(&default_dir, &chain, &addr_a);
+        let (_, blue_cfg) = make_cfg(&blue_dir, &chain, &addr_b);
+
+        // Initialize default journal and unpause it so we exercise real drain + pause ownership.
+        let (db_a, gen_a, paused_a) = crate::runtime::init_control_store(&default_cfg).unwrap();
+        assert!(paused_a);
+        crate::runtime::restore_update_pause(&default_cfg, &db_a, gen_a, true, false).unwrap();
+
+        // W4-08: profile-unaware installed release refuses switching to named profile `blue`.
+        let unaware_ops = FakeServiceOps(Mutex::new(FakeServiceState {
+            profile_aware: false,
+            writer_free: true,
+            ..Default::default()
+        }));
+        let err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: true,
+                dry_run: false,
+            },
+            &unaware_ops,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("refused by decision kernel"));
+
+        // W4-01: manager status error or stuck active controller fails closed before active-target publish!
+        let stuck_ops = FakeServiceOps(Mutex::new(FakeServiceState {
+            profile_aware: true,
+            controller_active: true,
+            timer_active: false,
+            pid: Some(4242),
+            invocation_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            stop_fails_to_quiesce: true,
+            writer_free: true,
+            ..Default::default()
+        }));
+        assert!(
+            switch_in_home_with_ops(
+                home.path(),
+                SwitchOptions {
+                    target: "blue",
+                    drain_seconds: 5,
+                    explicit_resume: true,
+                    dry_run: false,
+                },
+                &stuck_ops,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        // Active target MUST still be `default`!
+        assert_eq!(
+            active_target_in_home(home.path()).unwrap().profile,
+            "default"
+        );
+
+        // W4-04 + W4-10 + W4-01: now retry with a healthy manager -> recovers from persisted `quiesced`,
+        // preserves controller=true / timer=false independently, rotates InvocationID, and initializes+resumes fresh `blue`!
+        let healthy_ops = FakeServiceOps(Mutex::new(FakeServiceState {
+            profile_aware: true,
+            controller_active: true,
+            timer_active: false,
+            pid: Some(4242),
+            invocation_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            writer_free: true,
+            ..Default::default()
+        }));
+        let recovered = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: true,
+                dry_run: false,
+            },
+            &healthy_ops,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered["status"], "switched");
+        assert_eq!(recovered["active_profile"], "blue");
+        assert_eq!(recovered["target_resumed"], true);
+        assert_eq!(recovered["target_paused"], false);
+        assert_eq!(
+            healthy_ops.0.lock().unwrap().start_calls,
+            vec![(true, false)]
+        );
+        // Default stays paused for N-1 safety.
+        assert_eq!(
+            show_in_home(home.path(), Some("default")).unwrap()["paused"],
+            true
+        );
+
+        // W4-04: inject fault at EVERY durable phase when switching blue -> default, then recover cleanly!
+        for fault in [
+            TestSwitchFault::Prepared,
+            TestSwitchFault::DrainingWrite,
+            TestSwitchFault::QuiescedWrite,
+            TestSwitchFault::ActiveTargetPublish,
+            TestSwitchFault::SelectedWrite,
+            TestSwitchFault::RestoringWrite,
+        ] {
+            // Reset to blue active & unpaused before each fault injection cycle.
+            write_active_target_in_home(
+                home.path(),
+                &ActiveTargetRecord {
+                    schema: 1,
+                    profile: "blue".into(),
+                    selection_generation: 10,
+                    updated_at: now_unix_seconds(),
+                },
+            )
+            .unwrap();
+            let _ = remove_switch_transaction_in_home(home.path());
+            let snap_b = load_journal_snapshot_detailed(&blue_cfg);
+            if snap_b.paused == Some(true) {
+                crate::runtime::restore_update_pause(
+                    &blue_cfg,
+                    snap_b.database_id.as_deref().unwrap(),
+                    snap_b.control_generation.unwrap(),
+                    true,
+                    false,
+                )
+                .unwrap();
+            }
+            let ops_f = FakeServiceOps(Mutex::new(FakeServiceState {
+                profile_aware: true,
+                controller_active: true,
+                timer_active: true,
+                pid: Some(5050),
+                invocation_id: Some("cccccccccccccccccccccccccccccccc".into()),
+                writer_free: true,
+                ..Default::default()
+            }));
+            assert!(
+                switch_in_home_with_ops(
+                    home.path(),
+                    SwitchOptions {
+                        target: "default",
+                        drain_seconds: 5,
+                        explicit_resume: true,
+                        dry_run: false,
+                    },
+                    &ops_f,
+                    Some(fault as usize),
+                )
+                .await
+                .is_err(),
+                "expected injected fault {fault:?}"
+            );
+            let done = switch_in_home_with_ops(
+                home.path(),
+                SwitchOptions {
+                    target: "default",
+                    drain_seconds: 5,
+                    explicit_resume: true,
+                    dry_run: false,
+                },
+                &ops_f,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("recovery from {fault:?} failed: {e:#}"));
+            assert_eq!(done["status"], "switched");
+            assert_eq!(done["active_profile"], "default");
+            assert_eq!(done["target_resumed"], true);
+            assert_eq!(done["target_paused"], false);
+        }
+
+        // W4-05: Concurrent newer operator `pause` on `blue` during `draining` MUST WIN over `--resume`!
+        let snap_b = load_journal_snapshot_detailed(&blue_cfg);
+        if snap_b.paused == Some(true) {
+            crate::runtime::restore_update_pause(
+                &blue_cfg,
+                snap_b.database_id.as_deref().unwrap(),
+                snap_b.control_generation.unwrap(),
+                true,
+                false,
+            )
+            .unwrap();
+        }
+        let ops_c = FakeServiceOps(Mutex::new(FakeServiceState {
+            profile_aware: true,
+            writer_free: true,
+            ..Default::default()
+        }));
+        assert!(
+            switch_in_home_with_ops(
+                home.path(),
+                SwitchOptions {
+                    target: "blue",
+                    drain_seconds: 5,
+                    explicit_resume: true,
+                    dry_run: false,
+                },
+                &ops_c,
+                Some(TestSwitchFault::DrainingWrite as usize),
+            )
+            .await
+            .is_err()
+        );
+        // Terminal B pauses `blue` while Terminal A is in `draining`.
+        crate::runtime::pause(&blue_cfg).unwrap();
+        // Terminal A resumes its switch -> must complete WITHOUT overwriting Terminal B's pause!
+        let finished = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: true,
+                dry_run: false,
+            },
+            &ops_c,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished["status"], "switched");
+        assert_eq!(finished["target_resumed"], false);
+        assert_eq!(finished["target_resume_superseded"], true);
+        assert_eq!(finished["target_paused"], true);
+        assert_eq!(
+            show_in_home(home.path(), Some("blue")).unwrap()["paused"],
+            true
+        );
+
+        // W4-15: Cancelled pre-commit switch from named profile `blue` restores owned source pause!
+        let snap_b2 = load_journal_snapshot_detailed(&blue_cfg);
+        crate::runtime::restore_update_pause(
+            &blue_cfg,
+            snap_b2.database_id.as_deref().unwrap(),
+            snap_b2.control_generation.unwrap(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            switch_in_home_with_ops(
+                home.path(),
+                SwitchOptions {
+                    target: "default",
+                    drain_seconds: 5,
+                    explicit_resume: false,
+                    dry_run: false,
+                },
+                &ops_c,
+                Some(TestSwitchFault::QuiescedWrite as usize),
+            )
+            .await
+            .is_err()
+        );
+        // Mark transaction cancelled before commit -> recovery restores blue's owned pause!
+        let mut tx = read_switch_transaction_in_home(home.path())
+            .unwrap()
+            .unwrap();
+        assert!(tx.source_pause_owned);
+        tx.cancelled = true;
+        write_switch_transaction_in_home(home.path(), &tx).unwrap();
+        let rec_cancel = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "default",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops_c,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec_cancel["status"], "cancelled_recovered");
+        assert_eq!(rec_cancel["source_pause_restored"], true);
+        assert_eq!(
+            show_in_home(home.path(), Some("blue")).unwrap()["paused"],
+            false
+        );
+    }
+
+    #[test]
+    fn profile_inspect_distinguishes_absent_vs_invalid_journal_state() {
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config/agmi");
+        fs::create_dir_all(&default_dir).unwrap();
+        let addr_a = format!("poa1{}5", "1".repeat(31));
+        let (_, cfg) = make_cfg(&default_dir, "journal-inspect-test", &addr_a);
+
+        // Absent journal -> journal_state == "absent".
+        let absent = show_in_home(home.path(), Some("default")).unwrap();
+        assert_eq!(absent["journal_state"], "absent");
+        assert_eq!(absent["journal_initialized"], false);
+
+        // Corrupt sqlite file -> journal_state != "absent" (invalid/unavailable, with diagnostic).
+        fs::write(cfg.state_dir.join("state.sqlite3"), b"corrupt sqlite bytes").unwrap();
+        let broken = show_in_home(home.path(), Some("default")).unwrap();
+        assert_ne!(broken["journal_state"], "absent");
+        assert!(broken["journal_error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn failed_profile_create_never_deletes_concurrent_writer_files_and_control_files_are_reserved()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let blue_dir = profile_dir_in_home(home.path(), "blue").unwrap();
+        let bad_key = home.path().join("oversized.key");
+        // Exceed 4096-byte credential limit so prepare_init fails cleanly.
+        fs::write(&bad_key, "x".repeat(4097)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Pre-populate a concurrent writer's config before create fails; create must NOT delete it (`W4-06`).
+        let failed = create_in_home(
+            home.path(),
+            CreateOptions {
+                name: "blue",
+                from: None,
+                init: InitOptions {
+                    account: Some(&format!("poa1{}6", "1".repeat(31))),
+                    network: crate::config::NetworkConfig::default(),
+                    credential_file: Some(&bad_key),
+                    key_stdin: false,
+                    state_dir: None,
+                    portable_root: true,
+                    dry_run: false,
+                    no_mirror: true,
+                },
+            },
+        )
+        .await;
+        assert!(failed.is_err());
+        // Failed create must NOT have created `blue_dir` at all.
+        assert!(!blue_dir.exists());
+
+        // Now create `blue_dir/config.toml` as another writer and retry failed create: existing file survives!
+        fs::create_dir_all(&blue_dir).unwrap();
+        let existing_cfg = blue_dir.join("config.toml");
+        fs::write(&existing_cfg, "# concurrent writer config\n").unwrap();
+        let failed_again = create_in_home(
+            home.path(),
+            CreateOptions {
+                name: "blue",
+                from: None,
+                init: InitOptions {
+                    account: Some(&format!("poa1{}6", "1".repeat(31))),
+                    network: crate::config::NetworkConfig::default(),
+                    credential_file: Some(&bad_key),
+                    key_stdin: false,
+                    state_dir: None,
+                    portable_root: true,
+                    dry_run: false,
+                    no_mirror: true,
+                },
+            },
+        )
+        .await;
+        assert!(failed_again.is_err());
+        assert_eq!(
+            fs::read_to_string(&existing_cfg).unwrap(),
+            "# concurrent writer config\n"
+        );
+
+        // W4-11: profile control records inside account_home are reserved while normal profile configs are allowed.
+        if let Ok(acct_home) = account_home() {
+            assert!(crate::fs_util::is_reserved_system_namespace(
+                &active_target_path_in_home(&acct_home)
+            ));
+            assert!(crate::fs_util::is_reserved_system_namespace(
+                &switch_state_path_in_home(&acct_home)
+            ));
+            assert!(crate::fs_util::is_reserved_system_namespace(
+                &switch_lock_path_in_home(&acct_home)
+            ));
+            assert!(!crate::fs_util::is_reserved_system_namespace(
+                &profile_config_in_home(&acct_home, "blue").unwrap()
+            ));
+        }
     }
 }

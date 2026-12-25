@@ -73,11 +73,12 @@ pub(in super::super) fn with_advisory_owner<T>(work: impl FnOnce() -> Result<T>)
                 )) == selected.image,
                 "advisory_adoption_deferred"
             );
+            let default_config = crate::profile::default_config_in_home(&home);
             ensure!(
                 managed_argv(
                     &fs::read(process.join("cmdline"))?,
                     &root.join(release).join("agmi"),
-                    &config
+                    &default_config
                 ),
                 "advisory_adoption_deferred"
             );
@@ -467,6 +468,27 @@ pub(in super::super) fn guard_managed_run(config_path: &Path) -> Result<()> {
     guard_managed_run_with(&installation, config_path, Path::new("/proc/self/exe"))
 }
 
+pub(in super::super) fn guard_managed_run_for_target(
+    target: &crate::profile::ManagedTarget,
+) -> Result<()> {
+    let root = target.home.join(".local/share/agmi/releases");
+    if !exists(&root)? {
+        return Ok(());
+    }
+    ensure!(
+        fs::symlink_metadata(&root)?.is_dir(),
+        "invalid managed releases directory"
+    );
+    account_owned_ancestors(&root, &target.home)?;
+    let installation =
+        Installation::new_for_config(target.home.clone(), target.config_path.clone())?;
+    guard_managed_run_with(
+        &installation,
+        &target.config_path,
+        Path::new("/proc/self/exe"),
+    )
+}
+
 pub(in super::super) fn installed_identity() -> Result<InstalledIdentity> {
     let installation =
         Installation::new(std::env::var_os("HOME").context("HOME unavailable")?.into())?;
@@ -647,14 +669,9 @@ impl Installation {
             "runtime binary does not match the selected release"
         );
         let command = fs::read(process.join("cmdline"))?;
-        let mut arguments = command.split(|byte| *byte == 0);
+        let default_config = crate::profile::default_config_in_home(&self.home);
         ensure!(
-            arguments.next() == Some(binary.as_os_str().as_bytes())
-                && arguments.next() == Some(b"--config".as_slice())
-                && arguments.next() == Some(self.config.as_os_str().as_bytes())
-                && arguments.next() == Some(b"run".as_slice())
-                && arguments.next() == Some(b"".as_slice())
-                && arguments.next().is_none(),
+            managed_argv(&command, &binary, &default_config),
             "runtime arguments do not own the canonical configuration"
         );
         ensure!(
@@ -856,6 +873,12 @@ pub(in super::super) fn with_repair_runtime(
         );
         account_owned_ancestors(&installation.root, &installation.home)?;
         installation.lock = Some(InstallLock::acquire(&installation.root)?);
+        let active_under_lock = crate::profile::active_config_path_in_home(&account_home)?;
+        ensure!(
+            resolve_missing(&selected)? == resolve_missing(&active_under_lock)?,
+            "active profile selection changed during repair"
+        );
+        installation.config = active_under_lock;
         // A selected Doctor child must repair as the release that the
         // installer lock still selects, not whichever release replaced it.
         // A standalone operator binary retains the existing local workflow.

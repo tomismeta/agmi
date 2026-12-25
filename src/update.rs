@@ -1231,6 +1231,8 @@ async fn bounded_pipe(
 }
 async fn child(binary: &Path, args: &[&str], timeout: bool) -> Result<(bool, Vec<u8>)> {
     let mut child = tokio::process::Command::new(binary)
+        .env_remove("AGMI_MANAGED_SERVICE")
+        .env_remove("AGMI_PROFILE")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1900,9 +1902,17 @@ fn qualify_diagnosis(
         report["readiness"] = Value::Null;
     }
 }
-async fn diagnose(report: &mut Value, repair: bool, target: Option<&str>) {
+async fn diagnose(
+    report: &mut Value,
+    repair: bool,
+    target: Option<&str>,
+    expected_selection: &(String, u64),
+) {
     let mut repair_invoked = false;
     let result = async {
+        if repair {
+            crate::profile::ensure_selection_generation_unchanged(expected_selection)?;
+        }
         let (current, _) = installed()?;
         ensure!(
             diagnostic_target_matches(report, target, &current.release),
@@ -2190,6 +2200,7 @@ fn install(
                     "update_deferred_active_answerloop"
                         | "update_drain_check_unavailable"
                         | "update_private_approval_unsupported"
+                        | "profile_downgrade_refused"
                 )
             {
                 return Err(error);
@@ -2317,6 +2328,14 @@ fn validate_pending_target(options: &Options<'_>, target: &str) -> Result<()> {
 /// Discover the fixed publisher's latest stable release, or explicitly select a
 /// local release. Preview paths do not initialize or mutate any user state.
 pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
+    run_with_selection(config_path, options, None).await
+}
+
+pub async fn run_with_selection(
+    config_path: &Path,
+    options: Options<'_>,
+    expected_selection: Option<(String, u64)>,
+) -> Result<Value> {
     ensure!(
         !(options.release.is_some() && (options.binary.is_some() || options.sha256.is_some()))
             && options.binary.is_some() == options.sha256.is_some(),
@@ -2367,7 +2386,10 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
     if options.check {
         return advisory::standalone_check(config_path).await;
     }
-    let initial_selection = crate::profile::active_selection_generation()?;
+    let initial_selection = match expected_selection {
+        Some(sel) => sel,
+        None => crate::profile::active_selection_generation()?,
+    };
     // Recovery routing is deliberately before release discovery, no-op handling,
     // or any interpretation of configuration/journal data by this executable.
     let pending_state = if options.dry_run {
@@ -2492,7 +2514,13 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
             } else {
                 None
             };
-            diagnose(&mut report, options.repair, Some(&target)).await;
+            diagnose(
+                &mut report,
+                options.repair,
+                Some(&target),
+                &initial_selection,
+            )
+            .await;
         }
         return Ok(report);
     }
@@ -2701,7 +2729,13 @@ async fn complete_discovery(
                 )? && !options.migrate
                     && report["installation"]["operation_mode"] != "maintenance"
                 {
-                    diagnose(&mut report, options.repair, Some(&selected.release)).await;
+                    diagnose(
+                        &mut report,
+                        options.repair,
+                        Some(&selected.release),
+                        initial_selection,
+                    )
+                    .await;
                 }
             }
             return Ok(report);
@@ -2810,7 +2844,13 @@ async fn complete_discovery(
     )? && !options.migrate
         && report["installation"]["operation_mode"] != "maintenance"
     {
-        diagnose(&mut report, options.repair, Some(&target)).await;
+        diagnose(
+            &mut report,
+            options.repair,
+            Some(&target),
+            initial_selection,
+        )
+        .await;
     }
     Ok(report)
 }

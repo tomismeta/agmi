@@ -446,17 +446,29 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
         request.action == "stage" || bound_dispute_capable(binary, true),
         installer_preflight_error("target_replay_fence_required")
     );
-    if request.action != "stage" {
+    // Hold the installer lease across downgrade check + incoming activation when releases exist (W4-13).
+    let _downgrade_lease = if request.action != "stage" {
         let home = crate::store::account_home()?;
+        let releases = home.join(".local/share/agmi/releases");
+        let lease = releases
+            .is_dir()
+            .then(|| update_state::Lease::acquire_or_reuse(&releases))
+            .transpose()?;
         crate::profile::check_downgrade_allowed_in_home(&home, binary)?;
-    }
+        lease
+    } else {
+        None
+    };
     let action = match request.action {
         "stage" => "install",
         "activate" => "update",
         action => action,
     };
     let mut command = Command::new(binary);
-    command.args(["--json", action]);
+    command
+        .env_remove("AGMI_MANAGED_SERVICE")
+        .env_remove("AGMI_PROFILE")
+        .args(["--json", action]);
     if request.action == "activate" {
         command.args(["--release", request.target]);
     } else {

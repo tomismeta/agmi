@@ -1438,7 +1438,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
     assert prior is not None and expected_prior_hash and digest(prior) == expected_prior_hash
     prior_manifest = embedded_manifest(prior)
     cand_manifest = embedded_manifest(binary)
-    assert prior_manifest['package_version'] == '0.7.0', prior_manifest
+    assert prior_manifest['package_version'] == '0.7.1', prior_manifest
     assert prior_manifest['journal_schema'] == cand_manifest['journal_schema'] == '5', (
         prior_manifest, cand_manifest)
     cand_hash = digest(binary)
@@ -1607,7 +1607,38 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert authority() == initial_authority and control() == before_control
         assert all(path.read_bytes() == value for path, value in private_files.items())
         assert not fixture.writes and not fixture.model_calls('answer')
-        print('PASS managed N-1 v0.7.0 bidirectional downgrade, recovery, and restoration verified', flush=True)
+        # Verify canonical N-1-compatible ExecStart + AGMI_MANAGED_SERVICE=1 in candidate unit (W4-03).
+        cand_unit_text = (releases / cand_id / 'agmi.service').read_text(encoding='utf-8')
+        assert '--config "%h/.config/agmi/config.toml" run' in cand_unit_text, cand_unit_text
+        assert 'Environment="AGMI_MANAGED_SERVICE=1"' in cand_unit_text, cand_unit_text
+        cand_health_text = (releases / cand_id / 'agmi-health.service').read_text(encoding='utf-8')
+        assert 'Environment="AGMI_MANAGED_SERVICE=1"' in cand_health_text, cand_health_text
+        # Exercise live managed multi-profile switch on systemd (W4-01, W4-03, W4-21, W4-22):
+        # default -> blue must rotate InvocationID, attach writer to blue, keep default paused,
+        # and refuse downgrade to profile-unaware v0.7.1 until switched back to default.
+        blue_dir = home / '.local/share/agmi-profiles/blue'
+        blue_dir.mkdir(parents=True, mode=0o700)
+        blue_fixture = Fixture(str(binary), blue_dir)
+        blue_fixture.address = 'poa1' + '2' * 32
+        try:
+            for lane in blue_fixture.lanes.values():
+                lane['mode'] = 'off'
+            blue_fixture.configure()
+            before_inv = property_value('agmi.service', 'InvocationID')
+            switched_blue = cli(binary, 'profile', 'switch', 'blue')
+            assert switched_blue['status'] == 'switched' and switched_blue['active_profile'] == 'blue', switched_blue
+            after_inv = property_value('agmi.service', 'InvocationID')
+            assert after_inv and after_inv != before_inv, (before_inv, after_inv)
+            assert active('agmi.service') and active('agmi-health.timer')
+            refused_down = cli(binary, 'update', '--release', prior_id, success=False)
+            assert refused_down['code'] == 'profile_downgrade_refused', refused_down
+            switched_back = cli(binary, 'profile', 'switch', 'default')
+            assert switched_back['status'] == 'switched' and switched_back['active_profile'] == 'default', switched_back
+            back_inv = property_value('agmi.service', 'InvocationID')
+            assert back_inv and back_inv != after_inv, (after_inv, back_inv)
+        finally:
+            blue_fixture.close()
+        print('PASS managed N-1 v0.7.1 bidirectional downgrade, multi-profile switch, recovery, and restoration verified', flush=True)
     finally:
         primary_failure = sys.exc_info()[0] is not None
         try:

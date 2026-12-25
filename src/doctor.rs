@@ -940,6 +940,18 @@ pub fn check(path: &Path, repair: bool) -> Value {
     if let Some(current) = &loaded_config {
         attach_origin_policy(path, current, &mut report);
         report["credential_custody"] = assess_credential_custody(current);
+        if let Ok(home) = crate::profile::account_home()
+            && let Ok(active) = crate::profile::active_target_in_home(&home)
+            && let Ok(Some(profile_name)) =
+                crate::profile::registered_profile_for_config_in_home(&home, path)
+        {
+            report["profile"] = json!({
+                "name": profile_name,
+                "active": active.profile == profile_name,
+                "active_profile": active.profile,
+                "selection_generation": active.selection_generation,
+            });
+        }
     }
     if let Some(count) = prelaunch_storms
         .last()

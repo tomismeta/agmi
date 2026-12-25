@@ -4244,28 +4244,41 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
         "candidate binary must report profile awareness via commands --json"
     );
 
-    // 2. Mutual exclusion between --profile, --config, --root, and --managed-active.
-    let conflict = binary()
-        .args(["--profile", "default", "--root", "/tmp", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(conflict.status.code(), Some(2));
+    // 2. Mutual exclusion between --profile, --config, --root, and --managed-active (including cross-level, W4-16).
+    for conflict_args in [
+        &["--profile", "default", "--root", "/tmp", "status"][..],
+        &["--profile", "default", "--config", "/tmp/c.toml", "status"][..],
+        &[
+            "--profile",
+            "blue",
+            "config",
+            "init",
+            "--root",
+            "/tmp/isolated",
+            "--no-mirror",
+        ][..],
+        &["--managed-active", "status", "--config", "/tmp/c.toml"][..],
+        &["--managed-active", "status", "--profile", "blue"][..],
+    ] {
+        let conflict = binary().args(conflict_args).output().unwrap();
+        assert_eq!(
+            conflict.status.code(),
+            Some(2),
+            "expected usage conflict for {conflict_args:?}"
+        );
+    }
 
-    let conflict_cfg = binary()
-        .args(["--profile", "default", "--config", "/tmp/c.toml", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(conflict_cfg.status.code(), Some(2));
-
-    // 3. AGMI_PROFILE is strictly refused on mutating / service-affecting commands.
+    // 3. AGMI_PROFILE is strictly refused on mutating, service-affecting, releases, and standalone spool commands (W4-17).
     for args in [
         &["--json", "pause"][..],
         &["--json", "resume"][..],
         &["--json", "doctor", "--repair"][..],
         &["--json", "profile", "switch", "default"][..],
+        &["--json", "releases", "prune", "--dry-run"][..],
+        &["--json", "spool", "init"][..],
     ] {
         let out = binary()
-            .env("AGMI_PROFILE", "muninn")
+            .env("AGMI_PROFILE", "blue")
             .args(args)
             .output()
             .unwrap();
@@ -4279,17 +4292,61 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            stderr_or_stdout.contains("profile_env_refused"),
-            "expected profile_env_refused for {args:?}, got: {stderr_or_stdout}"
+            stderr_or_stdout.contains("profile_env_refused")
+                || stderr_or_stdout.contains("service_config_unsupported"),
+            "expected profile env refusal for {args:?}, got: {stderr_or_stdout}"
         );
     }
 
-    // 4. --profile is refused on installation-wide service/releases/update commands.
-    let svc_refused = binary()
-        .args(["--profile", "muninn", "--json", "service", "status"])
+    // 4. --profile is refused on installation-wide service/releases and standalone spool commands (W4-17).
+    for args in [
+        &["--profile", "blue", "--json", "service", "status"][..],
+        &["--profile", "blue", "--json", "releases", "list"][..],
+        &["--profile", "blue", "--json", "spool", "init"][..],
+    ] {
+        let refused = binary().args(args).output().unwrap();
+        assert!(
+            !refused.status.success(),
+            "--profile must be refused on {args:?}"
+        );
+    }
+
+    // 4b. Reserved profile control records under ~/.local/share/agmi-profiles cannot be occupied by generic config init (W4-11).
+    let fake_home = tempfile::tempdir().unwrap();
+    let active_rec = fake_home
+        .path()
+        .join(".local/share/agmi-profiles/.active-target.json");
+    let reserved_refused = binary()
+        .env("HOME", fake_home.path())
+        .args([
+            "--json",
+            "--config",
+            active_rec.to_str().unwrap(),
+            "config",
+            "init",
+            "--no-mirror",
+        ])
         .output()
         .unwrap();
-    assert!(!svc_refused.status.success());
+    assert!(
+        !reserved_refused.status.success(),
+        "config init must refuse targeting .active-target.json"
+    );
+    assert!(!active_rec.exists());
+
+    // 4c. AGMI_MANAGED_SERVICE=1 conflicts with --profile / non-default --config / --root (W4-03).
+    let managed_env_conflict = binary()
+        .env("AGMI_MANAGED_SERVICE", "1")
+        .args([
+            "--json",
+            "--config",
+            "/tmp/nondefault.toml",
+            "run",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(!managed_env_conflict.status.success());
 
     // 5. Fresh `init --api-key-file` without `--account` refuses custom non-official networks,
     //    while `--key-stdin` continues to require `--account` at argument parsing.

@@ -537,6 +537,15 @@ pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> 
             "State directory cannot target reserved account-lock or managed release namespaces.",
         ));
     }
+    // Enforce symmetric cross-profile disjointness on every registered profile mutation (`W4-12`).
+    if let Ok(home) = crate::profile::account_home() {
+        crate::profile::verify_registered_config_disjoint_in_home(&home, &path, config)?;
+    }
+    if let Some(env_home) = dirs::home_dir()
+        && crate::profile::account_home().ok().as_ref() != Some(&env_home)
+    {
+        crate::profile::verify_registered_config_disjoint_in_home(&env_home, &path, config)?;
+    }
     let mut cached: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut load_role = |target: &Option<PathBuf>,
                          role: crate::config::GuidanceRoleSpec|

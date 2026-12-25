@@ -196,12 +196,11 @@ pub(in super::super) fn self_start_ticks() -> Option<u64> {
     process_start(&bounded_bytes(Path::new("/proc/self/stat")).ok()?).ok()
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn managed_argv(command: &[u8], binary: &Path, config: &Path) -> bool {
+pub(super) fn managed_argv(command: &[u8], binary: &Path, default_config: &Path) -> bool {
     let legacy = command.split(|byte| *byte == 0).eq([
         binary.as_os_str().as_bytes(),
         b"--config",
-        config.as_os_str().as_bytes(),
+        default_config.as_os_str().as_bytes(),
         b"run",
         b"",
     ]);
@@ -695,8 +694,8 @@ pub(in super::super) fn observe_process_into(
         let binary = root
             .join(selected.release.as_ref().context("missing release")?)
             .join("agmi");
-        let canonical_config = crate::profile::active_config_path_in_home(&home)?;
-        let argv_matches = managed_argv(&command, &binary, &canonical_config);
+        let default_config = crate::profile::default_config_in_home(&home);
+        let argv_matches = managed_argv(&command, &binary, &default_config);
         let policy = &status["effective_runtime"]["policy"]["process"];
         ensure!(
             related_runtime_snapshot(&tuple, status),

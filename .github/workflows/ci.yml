@@ -1205,7 +1205,7 @@ jobs:
               --old-binary /input/agmi-v032 --old-sha256 "$AGMI_V032_SHA256"
 
   acceptance-systemd-managed-n-minus-one:
-    name: Acceptance — systemd managed N-1 (v0.7.0)
+    name: Acceptance — systemd managed N-1 (v0.7.1)
     needs:
       - plan
       - release-musl
@@ -1229,8 +1229,8 @@ jobs:
           fixture-artifact-id: ${{ needs.acceptance-fixture.outputs.artifact_id }}
           fixture-tar-sha256: ${{ needs.acceptance-fixture.outputs.tar_sha256 }}
           fixture-image-id: ${{ needs.acceptance-fixture.outputs.image_id }}
-      - name: Fetch verified published v0.7.0 fixture
-        run: tools/fetch-release-fixture.sh v0.7.0
+      - name: Fetch verified published v0.7.1 fixture
+        run: tools/fetch-release-fixture.sh v0.7.1
       - name: Isolated systemd managed N-1 suite
         timeout-minutes: 10
         env:
@@ -1538,7 +1538,7 @@ jobs:
           python3 -B tests/transport_fixture.py --binary "$bin"
 
   acceptance-n-minus-one:
-    name: Acceptance — bidirectional N-1 rollback drill (v0.7.0)
+    name: Acceptance — bidirectional N-1 rollback drill (v0.7.1)
     needs:
       - plan
       - release-musl
@@ -1559,9 +1559,9 @@ jobs:
           artifact-ids: ${{ needs.release-musl.outputs.musl_bin_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/cand-bin
-      - name: Fetch verified published v0.7.0 fixture
-        run: tools/fetch-release-fixture.sh v0.7.0
-      - name: Verify candidate and published v0.7.0 prior binary and run drill
+      - name: Fetch verified published v0.7.1 fixture
+        run: tools/fetch-release-fixture.sh v0.7.1
+      - name: Verify candidate and published v0.7.1 prior binary and run drill
         env:
           CAND_SHA256: ${{ needs.release-musl.outputs.binary_sha256 }}
         run: |
@@ -1595,7 +1595,7 @@ jobs:
               AGMI_PRIOR_BIN="$stage/prior-agmi" \
               python3 -B "$stage/rollback-drill.py" \
                 --group "$grp" \
-                --prior v0.7.0 \
+                --prior v0.7.1 \
                 --candidate "$stage/cand-agmi" \
                 --candidate-sha256 "$CAND_SHA256" \
                 --expected-candidate-commit "$GITHUB_SHA" >"$log" 2>&1 || rc=$?

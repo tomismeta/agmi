@@ -282,9 +282,9 @@ pub(super) use process::{journal_bracket, observe_process_into, self_start_ticks
 pub(super) use repair::with_advisory_owner;
 use repair::*;
 pub(super) use repair::{
-    guard_managed_recovery, guard_managed_run, installed_identity, managed_overlap_config_path,
-    managed_root, pending_update_state, pending_update_target, verify_managed_stopped_for_config,
-    with_repair_runtime,
+    guard_managed_recovery, guard_managed_run, guard_managed_run_for_target, installed_identity,
+    managed_overlap_config_path, managed_root, pending_update_state, pending_update_target,
+    verify_managed_stopped_for_config, with_repair_runtime,
 };
 use staging::*;
 use upgrade_inputs::*;
@@ -342,6 +342,11 @@ impl Installation {
     fn new(home: PathBuf) -> Result<Self> {
         ensure!(home.is_absolute(), "HOME must be absolute");
         let config = crate::profile::active_config_path_in_home(&home)?;
+        Self::new_for_config(home, config)
+    }
+
+    fn new_for_config(home: PathBuf, config: PathBuf) -> Result<Self> {
+        ensure!(home.is_absolute(), "HOME must be absolute");
         Ok(Self {
             root: home.join(".local/share/agmi/releases"),
             bin: home.join(".local/bin"),
@@ -3120,6 +3125,8 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.action == "service" && matches!(request.target, "start" | "restart" | "enable");
         installation.lock =
             Some(installation.prepare(request.action != "stage" && !positive_service)?);
+        // Re-resolve active profile config under the exclusive installer lease (W4-13).
+        installation.config = crate::profile::active_config_path_in_home(&installation.home)?;
         let pending_record = update_state::read(&installation.root)?;
         if let Some(record) = &pending_record
             && request.action != "service"
@@ -3271,13 +3278,14 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
                 installation
                     .observed_restoration(if cancelled { "cancelled" } else { "failed" }, false);
             }
-            // Preserve typed update drain deferrals from incoming-binary handoff.
+            // Preserve typed update drain deferrals and profile downgrade fences from incoming-binary handoff.
             if let Some(le) = error.downcast_ref::<crate::lifecycle::LifecycleError>()
                 && matches!(
                     le.code,
                     "update_deferred_active_answerloop"
                         | "update_drain_check_unavailable"
                         | "update_private_approval_unsupported"
+                        | "profile_downgrade_refused"
                 )
             {
                 return Err(error);

@@ -8,7 +8,8 @@ StartLimitBurst=3
 
 [Service]
 Type=notify
-ExecStart="%h/.local/share/agmi/releases/@AGMI_RELEASE_ID@/agmi" --managed-active run
+ExecStart="%h/.local/share/agmi/releases/@AGMI_RELEASE_ID@/agmi" --config "%h/.config/agmi/config.toml" run
+Environment="AGMI_MANAGED_SERVICE=1"
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RuntimeDirectory=agmi
 RuntimeDirectoryMode=0700

@@ -265,18 +265,19 @@ pub(crate) fn parser(
     })
 }
 
-pub(crate) fn conflicting_selectors(args: &[std::ffi::OsString]) -> Value {
+pub(crate) fn conflicting_selectors_fields(args: &[std::ffi::OsString], fields: &[&str]) -> Value {
     let root = super::Cli::command();
     let mut help_path = recognized_help_subcommand_path(args, &root);
     help_path.push("--help".to_owned());
     let help_refs: Vec<&str> = help_path.iter().map(String::as_str).collect();
     let help = action(None, &help_refs, false);
+    let joined = fields.join(" and ");
     json!({
         "code": "invalid_arguments",
-        "message": "Invalid command arguments: --config and --root cannot be used together.",
+        "message": format!("Invalid command arguments: {joined} cannot be used together."),
         "details": {
             "reason": "conflicting_fields",
-            "fields": ["--config", "--root"],
+            "fields": fields,
             "missing_fields": []
         },
         "next_actions": [help]
@@ -753,6 +754,15 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
             action(None, &["update", "--help"], false),
             action(None, &["service", "status"], false),
             instr(guidance, false)
+        ])
+    } else if code == "profile_downgrade_refused" {
+        json!([
+            action(None, &["profile", "switch", "default"], true),
+            action(None, &["profile", "list"], false),
+            instr(
+                "Switch active selection back to 'default' before activating a profile-unaware prior release.",
+                true
+            )
         ])
     } else if code == "credential_rotation_requires_pause" {
         json!([
@@ -1456,6 +1466,24 @@ mod update_throttle_tests {
                 .to_string()
                 .contains("rate-limited or temporarily throttled"),
             "{value}"
+        );
+    }
+
+    #[test]
+    fn profile_downgrade_refused_preserves_code_and_switch_back_action() {
+        let error: anyhow::Error = agmi::lifecycle::LifecycleError {
+            code: "profile_downgrade_refused",
+            message: "Cannot activate a profile-unaware release while a named profile is active.",
+        }
+        .into();
+        let value = execution(&error, None);
+        assert_eq!(value["code"], "profile_downgrade_refused");
+        assert!(
+            value["next_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["argv"] == json!(["agmi", "profile", "switch", "default"]))
         );
     }
 }

@@ -719,6 +719,18 @@ pub fn resume(config: &Config) -> Result<()> {
     AccountLock::control_store(config, &gate)?.set_paused(false, &gate)
 }
 
+pub(crate) fn init_control_store(config: &Config) -> Result<(String, i64, bool)> {
+    config.validate()?;
+    if config.network.address.is_empty() || config.network.credential_file.as_os_str().is_empty() {
+        bail!("initializing profile control requires a configured account and credential file");
+    }
+    let gate = AccountAdmissionGuard::for_control(config)?;
+    let store = AccountLock::control_store(config, &gate)?;
+    let (db_id, _) = store.database_identity()?;
+    let ctl = store.control()?;
+    Ok((db_id, ctl.generation, ctl.paused))
+}
+
 pub(crate) fn restore_update_pause(
     config: &Config,
     database_id: &str,
@@ -1386,7 +1398,22 @@ pub fn disable_core_dumps() {
 }
 
 pub async fn run(config_path: &Path, once: bool) -> Result<()> {
-    crate::lifecycle::guard_managed_run(config_path)?;
+    run_with_managed_target(config_path, once, None).await
+}
+
+pub async fn run_with_managed_target(
+    config_path: &Path,
+    once: bool,
+    managed_target: Option<&crate::profile::ManagedTarget>,
+) -> Result<()> {
+    if let Some(target) = managed_target {
+        // Run the updater restoration fence FIRST so authorized restoration (`W4-02`)
+        // is distinguished from a conflicting update before checking profile startup.
+        crate::lifecycle::guard_managed_run_for_target(target)?;
+        crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;
+    } else {
+        crate::lifecycle::guard_managed_run(config_path)?;
+    }
     let config_guard = crate::admin::lock_config_directory(config_path)?;
     let config = Config::load(config_path)?;
     config.validate()?;
@@ -1399,6 +1426,13 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
         })?,
     );
     let (_account, mut store) = AccountLock::acquire(&config)?;
+    if let Some(target) = managed_target {
+        // Re-verify selection generation and fences AFTER acquiring writer authority
+        // and BEFORE any journal recovery or runtime_state write (W4-14).
+        crate::profile::verify_managed_target_unchanged(target)?;
+        crate::lifecycle::guard_managed_run_for_target(target)?;
+        crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;
+    }
     drop(config_guard);
     {
         let _gate = AccountAdmissionGuard::acquire(&config)?;

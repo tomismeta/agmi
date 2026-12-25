@@ -1467,7 +1467,20 @@ fn explicit_action_config(cli: &Cli) -> Option<PathBuf> {
             .map(|root| root.join("config.toml"));
     }
     if let Some(name) = cli.profile.as_deref() {
-        return dirs::home_dir().and_then(|home| profile::profile_config_in_home(&home, name).ok());
+        return profile::profile_account_home()
+            .ok()
+            .and_then(|home| profile::profile_config_in_home(&home, name).ok());
+    }
+    // Derive next-action scope from AGMI_PROFILE on allowed inspection commands so
+    // recommended mutations address the inspected profile rather than default (W4-18).
+    if allows_agmi_profile_env(&cli.command)
+        && let Some(env_profile) = std::env::var_os("AGMI_PROFILE").filter(|v| !v.is_empty())
+        && let Some(name) = env_profile.to_str()
+        && profile::is_valid_profile_selector(name)
+    {
+        return profile::profile_account_home()
+            .ok()
+            .and_then(|home| profile::profile_config_in_home(&home, name).ok());
     }
     None
 }
@@ -1511,20 +1524,73 @@ fn allows_agmi_profile_env(command: &Command) -> bool {
     )
 }
 
-fn config_path(cli: &Cli) -> Result<PathBuf> {
+fn managed_service_env_requested() -> Result<bool> {
+    let Some(val) = std::env::var_os("AGMI_MANAGED_SERVICE").filter(|v| !v.is_empty()) else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        val == std::ffi::OsStr::new("1"),
+        cli_error::BoundaryError(
+            "service_config_unsupported",
+            "AGMI_MANAGED_SERVICE must be '1' when set by a managed service unit."
+        )
+    );
+    Ok(true)
+}
+
+fn resolve_config_target(cli: &Cli) -> Result<(PathBuf, Option<profile::ManagedTarget>)> {
+    if managed_service_env_requested()? {
+        anyhow::ensure!(
+            cli.root.is_none()
+                && cli.profile.is_none()
+                && !cli.managed_active
+                && std::env::var_os("AGMI_PROFILE").is_none_or(|v| v.is_empty()),
+            cli_error::BoundaryError(
+                "service_config_unsupported",
+                "AGMI_MANAGED_SERVICE=1 cannot be combined with --root, --profile, --managed-active, or AGMI_PROFILE."
+            )
+        );
+        anyhow::ensure!(
+            matches!(cli.command, Command::Run { .. } | Command::Health { .. }),
+            cli_error::BoundaryError(
+                "service_config_unsupported",
+                "AGMI_MANAGED_SERVICE=1 is supported only for managed `run` and `health` service invocations."
+            )
+        );
+        let home = profile::account_home()?;
+        if let Some(path) = &cli.config {
+            validate_config_selector(path).map_err(anyhow::Error::msg)?;
+            let abs = std::path::absolute(path)?;
+            let expected_default = profile::default_config_in_home(&home);
+            let same_default = match (
+                agmi::fs_util::canonicalize_existing_prefix(&abs),
+                agmi::fs_util::canonicalize_existing_prefix(&expected_default),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => abs == expected_default,
+            };
+            anyhow::ensure!(
+                same_default,
+                cli_error::BoundaryError(
+                    "service_config_unsupported",
+                    "AGMI_MANAGED_SERVICE=1 requires the canonical default --config path."
+                )
+            );
+        }
+        let target = profile::resolve_managed_target_in_home(&home)?;
+        return Ok((std::path::absolute(&target.config_path)?, Some(target)));
+    }
     if let Some(path) = &cli.config {
         validate_config_selector(path).map_err(anyhow::Error::msg)?;
-        return Ok(std::path::absolute(path)?);
+        return Ok((std::path::absolute(path)?, None));
     }
     if let Some(root) = &cli.root {
         let resolved = resolve_root_dir(root).map_err(anyhow::Error::msg)?;
-        return Ok(resolved.join("config.toml"));
+        return Ok((resolved.join("config.toml"), None));
     }
     if cli.managed_active {
-        let home = profile::account_home()?;
-        return Ok(std::path::absolute(profile::active_config_path_in_home(
-            &home,
-        )?)?);
+        let target = profile::resolve_managed_target()?;
+        return Ok((std::path::absolute(&target.config_path)?, Some(target)));
     }
     if let Some(name) = cli.profile.as_deref() {
         anyhow::ensure!(
@@ -1534,11 +1600,11 @@ fn config_path(cli: &Cli) -> Result<PathBuf> {
                 "Invalid --profile name; expected 'default' or 1..=32 lowercase ASCII alphanumeric/'-'/'_' characters."
             )
         );
-        let home =
-            dirs::home_dir().context("cannot locate home directory; use --config or --root")?;
-        return Ok(std::path::absolute(profile::profile_config_in_home(
-            &home, name,
-        )?)?);
+        let home = profile::profile_account_home()?;
+        return Ok((
+            std::path::absolute(profile::profile_config_in_home(&home, name)?)?,
+            None,
+        ));
     }
     if let Some(env_profile) = std::env::var_os("AGMI_PROFILE").filter(|v| !v.is_empty()) {
         let name = env_profile.to_str().ok_or(cli_error::BoundaryError(
@@ -1556,17 +1622,44 @@ fn config_path(cli: &Cli) -> Result<PathBuf> {
             profile::is_valid_profile_selector(name),
             cli_error::BoundaryError("profile_invalid_name", "Invalid AGMI_PROFILE name.")
         );
-        let home =
-            dirs::home_dir().context("cannot locate home directory; use --config or --root")?;
-        return Ok(std::path::absolute(profile::profile_config_in_home(
-            &home, name,
-        )?)?);
+        let home = profile::profile_account_home()?;
+        return Ok((
+            std::path::absolute(profile::profile_config_in_home(&home, name)?)?,
+            None,
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(acct_home) = profile::account_home() {
+            let env_matches = match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                None => true,
+                Some(raw) => {
+                    let env_path = PathBuf::from(raw);
+                    match (
+                        agmi::fs_util::canonicalize_existing_prefix(&env_path),
+                        agmi::fs_util::canonicalize_existing_prefix(&acct_home),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => env_path == acct_home,
+                    }
+                }
+            };
+            if env_matches {
+                let target = profile::resolve_managed_target_in_home(&acct_home)?;
+                return Ok((std::path::absolute(&target.config_path)?, Some(target)));
+            }
+        }
     }
     let home = dirs::home_dir()
         .context("cannot locate home directory; use --config, --root, or --profile")?;
-    Ok(std::path::absolute(profile::active_config_path_in_home(
-        &home,
-    )?)?)
+    Ok((
+        std::path::absolute(profile::default_config_in_home(&home))?,
+        None,
+    ))
+}
+
+fn config_path(cli: &Cli) -> Result<PathBuf> {
+    Ok(resolve_config_target(cli)?.0)
 }
 
 fn diagnostic_prerequisite(code: &'static str, repair: Option<bool>) -> Value {
@@ -1660,6 +1753,22 @@ fn initialize(
             )
         },
     )?;
+    // Acquire shared profile namespace lock & enforce symmetric cross-profile disjointness
+    // whenever `config init` targets a registered profile path (`W4-06`, `W4-12`).
+    let mut _profile_ns_lock = None;
+    if let Ok(acct_home) = profile::account_home()
+        && let Ok(Some(prof_name)) =
+            profile::registered_profile_for_config_in_home(&acct_home, &abs_path)
+    {
+        _profile_ns_lock = Some(profile::ProfileNamespaceLock::acquire(&acct_home)?);
+        profile::verify_disjoint_in_home(&acct_home, &prof_name, &abs_path, &resolved)?;
+    } else if let Some(env_home) = dirs::home_dir()
+        && let Ok(Some(prof_name)) =
+            profile::registered_profile_for_config_in_home(&env_home, &abs_path)
+    {
+        _profile_ns_lock = Some(profile::ProfileNamespaceLock::acquire(&env_home)?);
+        profile::verify_disjoint_in_home(&env_home, &prof_name, &abs_path, &resolved)?;
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -1933,10 +2042,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             cli.config.is_none()
                 && cli.root.is_none()
                 && cli.profile.is_none()
-                && !cli.managed_active,
+                && !cli.managed_active
+                && std::env::var_os("AGMI_PROFILE").is_none_or(|v| v.is_empty()),
             cli_error::BoundaryError(
                 "service_config_unsupported",
-                "Managed releases use only ~/.local/share/agmi/releases; --config, --root, and --profile are unsupported."
+                "Managed releases use only ~/.local/share/agmi/releases; --config, --root, --profile, and AGMI_PROFILE are unsupported."
             )
         );
         return match command {
@@ -1970,7 +2080,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 )
             );
         }
-        let home = dirs::home_dir().context("cannot locate home directory")?;
+        let home = profile::profile_account_home()?;
         return match command {
             ProfileCommand::List => Ok(("profile_list", profile::list_in_home(&home)?)),
             ProfileCommand::Show { name } => Ok((
@@ -2047,8 +2157,8 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             )),
         };
     }
-    let path = match config_path(cli) {
-        Ok(path) => path,
+    let (path, resolved_managed_target) = match resolve_config_target(cli) {
+        Ok(pair) => pair,
         Err(err) => {
             if err.downcast_ref::<cli_error::BoundaryError>().is_some()
                 || err.downcast_ref::<lifecycle::LifecycleError>().is_some()
@@ -2078,6 +2188,13 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             }
         }
     };
+    let explicit_managed_service =
+        cli.managed_active || managed_service_env_requested().unwrap_or(false);
+    let portable_profile_root = cli.root.is_some()
+        || cli
+            .profile
+            .as_deref()
+            .is_some_and(|p| p != profile::DEFAULT_PROFILE);
     let mut managed_control = if matches!(
         cli.command,
         Command::Recover {
@@ -2153,7 +2270,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                                 http_seconds: *http_seconds,
                                 expected_pow_algo: expected_pow_algo.clone(),
                                 retry_rejected: *retry_rejected,
-                                portable_root: cli.root.is_some(),
+                                portable_root: portable_profile_root,
                             },
                             *confirm,
                             managed_control.as_mut(),
@@ -2163,14 +2280,14 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 }
                 IdentityCommand::Status => Ok((
                     "identity_status",
-                    registration::status_with_portable_root(&path, cli.root.is_some())?,
+                    registration::status_with_portable_root(&path, portable_profile_root)?,
                 )),
                 IdentityCommand::Resume { confirm } => Ok((
                     "identity_resume",
                     registration::resume_with_guard_and_root(
                         &path,
                         *confirm,
-                        cli.root.is_some(),
+                        portable_profile_root,
                         managed_control.as_mut(),
                     )?,
                 )),
@@ -2203,23 +2320,50 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                     admin::MINEPOA_MIRROR_ORIGIN.into(),
                 ];
             }
+            let init_opts = lifecycle::InitOptions {
+                account: account.as_deref(),
+                network,
+                credential_file: api_key_file.as_deref(),
+                key_stdin: *key_stdin,
+                state_dir: state_dir.as_deref(),
+                portable_root: portable_profile_root,
+                no_mirror: *no_mirror,
+                dry_run: *dry_run,
+            };
+            // Verify symmetric cross-profile disjointness & hold profile namespace lock
+            // when `init` targets a registered profile path (`W4-06`, `W4-12`).
+            let prepared = lifecycle::prepare_init(&path, init_opts).await?;
+            let mut _ns_lock = None;
+            if let Ok(acct_home) = profile::account_home()
+                && let Ok(Some(prof_name)) =
+                    profile::registered_profile_for_config_in_home(&acct_home, &prepared.path)
+            {
+                if !*dry_run {
+                    _ns_lock = Some(profile::ProfileNamespaceLock::acquire(&acct_home)?);
+                }
+                profile::verify_disjoint_in_home(
+                    &acct_home,
+                    &prof_name,
+                    &prepared.path,
+                    &prepared.config,
+                )?;
+            } else if let Some(env_home) = dirs::home_dir()
+                && let Ok(Some(prof_name)) =
+                    profile::registered_profile_for_config_in_home(&env_home, &prepared.path)
+            {
+                if !*dry_run {
+                    _ns_lock = Some(profile::ProfileNamespaceLock::acquire(&env_home)?);
+                }
+                profile::verify_disjoint_in_home(
+                    &env_home,
+                    &prof_name,
+                    &prepared.path,
+                    &prepared.config,
+                )?;
+            }
             return Ok((
                 "init",
-                lifecycle::init_with_guard(
-                    &path,
-                    lifecycle::InitOptions {
-                        account: account.as_deref(),
-                        network,
-                        credential_file: api_key_file.as_deref(),
-                        key_stdin: *key_stdin,
-                        state_dir: state_dir.as_deref(),
-                        portable_root: cli.root.is_some(),
-                        no_mirror: *no_mirror,
-                        dry_run: *dry_run,
-                    },
-                    managed_control.as_mut(),
-                )
-                .await?,
+                lifecycle::commit_prepared_init(prepared, None, managed_control.as_mut())?,
             ));
         }
         Command::Credentials {
@@ -2328,9 +2472,12 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 )
             );
             let proposal = proposal.as_deref().map(update_proposal).transpose()?;
+            let expected_selection = resolved_managed_target
+                .as_ref()
+                .map(|t| (t.profile.clone(), t.selection_generation));
             return Ok((
                 "update",
-                update::run(
+                update::run_with_selection(
                     &path,
                     update::Options {
                         release: release.as_deref(),
@@ -2349,6 +2496,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                         drain_seconds: *drain_seconds,
                         force: *force,
                     },
+                    expected_selection,
                 )
                 .await?,
             ));
@@ -2380,7 +2528,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             initialize(
                 &path,
                 *no_mirror,
-                cli.root.is_some(),
+                portable_profile_root,
                 managed_control.as_mut(),
             )?,
         ));
@@ -2441,12 +2589,10 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             };
         }
         Command::Run { once } => {
-            if cli.managed_active {
-                let home = profile::account_home()?;
-                let active = profile::active_target_in_home(&home)?;
-                profile::guard_managed_active_startup_in_home(&home, &active.profile)?;
-            }
-            runtime::run(&path, *once).await?;
+            let run_target = explicit_managed_service
+                .then_some(resolved_managed_target.as_ref())
+                .flatten();
+            runtime::run_with_managed_target(&path, *once, run_target).await?;
             return Ok((
                 "run",
                 json!({"stopped":true,"run_mode":if *once {"once"} else {"continuous"}}),
@@ -3654,8 +3800,25 @@ async fn async_main() {
         }
         std::process::exit(2);
     };
-    if cli.config.is_some() && cli.root.is_some() {
-        exit_usage_error(cli_error::conflicting_selectors(&arguments));
+    // Enforce cross-level exclusivity across all four selectors after global propagation (`W4-16`).
+    let mut active_selectors: Vec<&str> = Vec::new();
+    if cli.config.is_some() {
+        active_selectors.push("--config");
+    }
+    if cli.root.is_some() {
+        active_selectors.push("--root");
+    }
+    if cli.profile.is_some() {
+        active_selectors.push("--profile");
+    }
+    if cli.managed_active {
+        active_selectors.push("--managed-active");
+    }
+    if active_selectors.len() > 1 {
+        exit_usage_error(cli_error::conflicting_selectors_fields(
+            &arguments,
+            &active_selectors,
+        ));
     }
     if let Some(cfg) = cli.config.as_deref()
         && let Err(msg) = validate_config_selector(cfg)
@@ -3667,6 +3830,36 @@ async fn async_main() {
             Ok(resolved) => cli.root = Some(resolved),
             Err(msg) => exit_usage_error(cli_error::invalid_selector("--root", msg, &arguments)),
         }
+    }
+    if let Command::Spool { command } = &cli.command {
+        // Reject unsupported profile/service selectors before early standalone spool dispatch (`W4-17`).
+        if cli.profile.is_some()
+            || cli.managed_active
+            || std::env::var_os("AGMI_PROFILE").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("AGMI_MANAGED_SERVICE").is_some_and(|v| !v.is_empty())
+        {
+            let err: anyhow::Error = cli_error::BoundaryError(
+                "service_config_unsupported",
+                "Standalone spool commands do not accept --profile, --managed-active, AGMI_PROFILE, or AGMI_MANAGED_SERVICE; use --root or --dir explicitly.",
+            )
+            .into();
+            let diagnostic = cli_error::execution(&err, None);
+            if cli.json {
+                eprintln!(
+                    "{}",
+                    json!({"schema":SCHEMA,"ok":false,"type":"error","error":diagnostic})
+                );
+            } else {
+                cli_error::human_error(&diagnostic);
+            }
+            std::process::exit(1);
+        }
+        let root_spool = cli.root.as_deref().map(|r| r.join("spool"));
+        let code = spool_cli::run(command, cli.json, root_spool.as_deref());
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
     }
     if matches!(cli.command, Command::BuildInfo { manifest: true, .. }) {
         if let Err(err) =
@@ -3714,14 +3907,6 @@ async fn async_main() {
         {
             eprintln!("agmi: cannot write completion output");
             std::process::exit(1);
-        }
-        return;
-    }
-    if let Command::Spool { command } = &cli.command {
-        let root_spool = cli.root.as_deref().map(|r| r.join("spool"));
-        let code = spool_cli::run(command, cli.json, root_spool.as_deref());
-        if code != 0 {
-            std::process::exit(code);
         }
         return;
     }

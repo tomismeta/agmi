@@ -32,9 +32,9 @@ pub use host::{
     pause_with_drain, preselect_recovery_ack_bucket, preview_recovery_ack_bucket, reads,
     recover_model, recovery_ack, recovery_adopt, recovery_authorize, recovery_grants,
     recovery_inspect, recovery_resolve, recovery_revoke, recovery_triage_filtered, resume, run,
-    status, status_compact, test_lane_webhook,
+    run_with_managed_target, status, status_compact, test_lane_webhook,
 };
-pub(crate) use host::{restore_update_pause, status_evidence};
+pub(crate) use host::{init_control_store, restore_update_pause, status_evidence};
 use registry::NativeLanes;
 use services::{AnswerServices, GradeServices, MineServices};
 

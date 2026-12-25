@@ -68,36 +68,45 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
             if let Some(profiles) = data["profiles"].as_array() {
                 for p in profiles {
                     let marker = if p["active"] == true { "*" } else { " " };
+                    let pause_label = match (p["paused"].as_bool(), p["journal_state"].as_str()) {
+                        (Some(true), _) => "true",
+                        (Some(false), _) => "false",
+                        (None, Some("absent")) => "uninitialized",
+                        (None, Some("unavailable")) => "unknown (unavailable)",
+                        (None, Some("invalid")) => "unknown (invalid)",
+                        (None, _) => "unknown",
+                    };
                     let _ = writeln!(
                         out,
                         "{marker} {}  account={}  paused={}  config={}",
                         str_or(&p["name"], "?"),
                         str_or(&p["account"], "unconfigured"),
-                        p["paused"].as_bool().map_or("uninitialized", |b| if b {
-                            "true"
-                        } else {
-                            "false"
-                        }),
+                        pause_label,
                         str_or(&p["config_path"], "?")
                     );
                 }
             }
         }
         "profile_show" => {
+            let pause_label = match (data["paused"].as_bool(), data["journal_state"].as_str()) {
+                (Some(true), _) => "true",
+                (Some(false), _) => "false",
+                (None, Some("absent")) => "uninitialized",
+                (None, Some("unavailable")) => "unknown (unavailable)",
+                (None, Some("invalid")) => "unknown (invalid)",
+                (None, _) => "unknown",
+            };
             let _ = writeln!(
                 out,
-                "Profile: {} (active={}, selection_generation={})\n  config: {}\n  account: {}\n  journal_initialized: {}\n  paused: {}",
+                "Profile: {} (active={}, selection_generation={})\n  config: {}\n  account: {}\n  journal_state: {}\n  journal_initialized: {}\n  paused: {}",
                 str_or(&data["name"], "?"),
                 data["active"] == true,
                 data["selection_generation"].as_u64().unwrap_or(0),
                 str_or(&data["config_path"], "?"),
                 str_or(&data["account"], "unconfigured"),
+                str_or(&data["journal_state"], "unknown"),
                 data["journal_initialized"] == true,
-                data["paused"].as_bool().map_or("uninitialized", |b| if b {
-                    "true"
-                } else {
-                    "false"
-                })
+                pause_label
             );
         }
         "profile_create" => {
@@ -114,14 +123,24 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
             );
         }
         "profile_switch" => {
-            let _ = writeln!(
-                out,
-                "Profile switch {}: active={} (selection_generation={}, target_paused={}).",
-                str_or(&data["status"], "completed"),
-                str_or(&data["active_profile"], str_or(&data["target"], "?")),
-                data["selection_generation"].as_u64().unwrap_or(0),
-                data["target_paused"].as_bool().unwrap_or(true)
-            );
+            if data["dry_run"] == true {
+                let _ = writeln!(
+                    out,
+                    "Profile switch dry run: current={} proposed={} (selection_generation={}, no changes made).",
+                    str_or(&data["current"], str_or(&data["active_profile"], "?")),
+                    str_or(&data["proposed"], str_or(&data["target"], "?")),
+                    data["selection_generation"].as_u64().unwrap_or(0),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Profile switch {}: active={} (selection_generation={}, target_paused={}).",
+                    str_or(&data["status"], "completed"),
+                    str_or(&data["active_profile"], str_or(&data["current"], "?")),
+                    data["selection_generation"].as_u64().unwrap_or(0),
+                    data["target_paused"].as_bool().unwrap_or(true)
+                );
+            }
         }
         "recovery_grants" => {
             let grants = data["grants"].as_array().map_or(&[][..], Vec::as_slice);
