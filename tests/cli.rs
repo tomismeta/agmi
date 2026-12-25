@@ -4182,7 +4182,7 @@ fn notify_socket_only_fires_from_run_and_never_from_passive_commands_or_omp_env(
     );
     drop(db);
 
-    // W3-01: v0.7.1-compatible config carrying CREDENTIALS_DIRECTORY / NOTIFY_SOCKET on a
+    // v0.7.1-compatible config carrying CREDENTIALS_DIRECTORY / NOTIFY_SOCKET on a
     // disabled OMP route must still pass `config check` (refusal happens at omp::spawn time).
     let legacy_omp_cfg = dir.path().join("legacy-omp.toml");
     let mut legacy = cfg.clone();
@@ -4237,14 +4237,14 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
     use std::os::unix::fs::PermissionsExt;
 
     // 1. Candidate binary advertises profile subcommands via `commands --json`, enabling
-    //    capability-based N-1 downgrade detection without modifying BUILD-INFO.txt.
+    // capability-based N-1 downgrade detection without modifying BUILD-INFO.txt.
     let bin_path = std::path::Path::new(env!("CARGO_BIN_EXE_agmi"));
     assert!(
         agmi::profile::target_binary_profile_aware(bin_path),
         "candidate binary must report profile awareness via commands --json"
     );
 
-    // 2. Mutual exclusion between --profile, --config, --root, and --managed-active (including cross-level, W4-16).
+    // 2. Mutual exclusion between --profile, --config, --root, and --managed-active (including cross-level).
     for conflict_args in [
         &["--profile", "default", "--root", "/tmp", "status"][..],
         &["--profile", "default", "--config", "/tmp/c.toml", "status"][..],
@@ -4268,7 +4268,7 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
         );
     }
 
-    // 3. AGMI_PROFILE is strictly refused on mutating, service-affecting, releases, and standalone spool commands (W4-17).
+    // 3. AGMI_PROFILE is strictly refused on mutating, service-affecting, releases, and standalone spool commands.
     for args in [
         &["--json", "pause"][..],
         &["--json", "resume"][..],
@@ -4298,7 +4298,7 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
         );
     }
 
-    // 4. --profile is refused on installation-wide service/releases and standalone spool commands (W4-17).
+    // 4. --profile is refused on installation-wide service/releases and standalone spool commands.
     for args in [
         &["--profile", "blue", "--json", "service", "status"][..],
         &["--profile", "blue", "--json", "releases", "list"][..],
@@ -4311,7 +4311,7 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
         );
     }
 
-    // 4b. Reserved profile control records under ~/.local/share/agmi-profiles cannot be occupied by generic config init (W4-11).
+    // 4b. Reserved profile control records under ~/.local/share/agmi-profiles cannot be occupied by generic config init.
     let fake_home = tempfile::tempdir().unwrap();
     let active_rec = fake_home
         .path()
@@ -4334,7 +4334,7 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
     );
     assert!(!active_rec.exists());
 
-    // 4c. AGMI_MANAGED_SERVICE=1 conflicts with --profile / non-default --config / --root (W4-03).
+    // 4c. AGMI_MANAGED_SERVICE=1 conflicts with --profile / non-default --config / --root.
     let managed_env_conflict = binary()
         .env("AGMI_MANAGED_SERVICE", "1")
         .args([
@@ -4349,7 +4349,7 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
     assert!(!managed_env_conflict.status.success());
 
     // 4d. AGMI_PROFILE on allowed read-only inspection scopes next-action recommendations
-    //     to that inspected profile's config path rather than default (W4-18).
+    // to that inspected profile's config path rather than default.
     let scoped_out = binary()
         .env("AGMI_PROFILE", "nonexistent-scope-probe")
         .args(["--json", "health"])
@@ -4364,7 +4364,7 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
     );
 
     // 5. Fresh `init --api-key-file` without `--account` refuses custom non-official networks,
-    //    while `--key-stdin` continues to require `--account` at argument parsing.
+    // while `--key-stdin` continues to require `--account` at argument parsing.
     let tmp = tempfile::tempdir().unwrap();
     let key = tmp.path().join("api.key");
     fs::write(&key, "pk_test_init_discovery_0123456789abcdef\n").unwrap();

@@ -50,8 +50,7 @@ pub struct ActiveTarget {
 }
 
 /// Canonical managed-target snapshot carried into runtime admission and health checks
-/// so startup verification and writer-authority checks always validate the same identity
-/// (`W4-02`, `W4-03`, `W4-14`).
+/// so startup verification and writer-authority checks always validate the same identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedTarget {
     pub home: PathBuf,
@@ -200,7 +199,7 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Authorized atomic publisher for profile control records (`.active-target.json`,
-/// `.switch-state.json`) inside the reserved profile control namespace (`W4-11`).
+/// `.switch-state.json`) inside the reserved profile control namespace.
 fn write_control_record_file(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     let parent = path
         .parent()
@@ -319,7 +318,7 @@ pub fn account_home() -> Result<PathBuf> {
 }
 
 /// Resolve the OS passwd account home for profile commands, refusing a mismatched `HOME`
-/// environment variable so SSH/sudo sessions never diverge from systemd (`W4-14`).
+/// environment variable so SSH/sudo sessions never diverge from systemd.
 pub fn profile_account_home() -> Result<PathBuf> {
     let home = account_home()?;
     #[cfg(unix)]
@@ -453,7 +452,7 @@ fn update_state_pending_in_home(home: &Path) -> Result<bool> {
 }
 
 /// Startup fence for managed runtime startup invoking the formally verified
-/// `decision::profile_switch::startup_allowed` kernel (`W4-02`, `W4-14`).
+/// `decision::profile_switch::startup_allowed` kernel.
 ///
 /// Callers MUST evaluate `guard_managed_run_for_target(target)` first so authorized
 /// updater restoration passes `update_pending = false` while any conflicting or unreadable
@@ -582,7 +581,7 @@ pub fn registered_profiles_in_home(home: &Path) -> Result<Vec<(String, PathBuf)>
     Ok(out)
 }
 
-/// Symmetric cross-profile disjointness check (`W4-12`): validates that a candidate
+/// Symmetric cross-profile disjointness check: validates that a candidate
 /// profile's config, state_dir, spool dirs, and `(chain, address)` are strictly disjoint
 /// from every other registered profile in `home` in both directions.
 pub fn verify_disjoint_in_home(
@@ -645,7 +644,7 @@ pub fn verify_disjoint_in_home(
                 );
             }
         }
-        // Symmetric reverse check: candidate state_dir/config against other profiles' spools (W4-12).
+        // Symmetric reverse check: candidate state_dir/config against other profiles' spools.
         for os in &other_spools {
             ensure!(
                 !paths_overlap(&candidate.state_dir, os)
@@ -705,7 +704,7 @@ pub fn registered_profile_for_config_in_home(
 }
 
 /// Enforce cross-profile disjointness whenever `config_path` is a registered profile
-/// (called from `config init`, `init`, `config apply`, `lane set`, etc. — `W4-12`).
+/// (called from `config init`, `init`, `config apply`, `lane set`, etc.).
 pub fn verify_registered_config_disjoint_in_home(
     home: &Path,
     config_path: &Path,
@@ -927,7 +926,7 @@ fn isolate_spool_config(
 
 pub(crate) type ClonedCapabilities = (Vec<String>, Vec<(PathBuf, Vec<u8>)>);
 
-/// Read-only role-aware capability cloning preparation (`W4-07`, `W4-19`):
+/// Read-only role-aware capability cloning preparation:
 /// enforces the source profile's `ReservedContext` (rejecting credentials, config,
 /// companion, durable state, and reserved system namespaces on EVERY configured role,
 /// including inactive AnswerLoop roles) BEFORE reading a single byte, and returns
@@ -1036,7 +1035,7 @@ pub(crate) fn prepare_cloned_capabilities(
 }
 
 /// Exclusive lock on the profile namespace shared between `profile create` and
-/// named `--profile <name> config init` / `init` (`W4-06`).
+/// named `--profile <name> config init` / `init`.
 pub struct ProfileNamespaceLock {
     _file: File,
 }
@@ -1100,7 +1099,7 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
         None
     };
 
-    // Validate cloned guidance roles (including reserved-target checks — W4-07) in memory
+    // Validate cloned guidance roles (including reserved-target checks) in memory
     // BEFORE reading stdin, making network requests, or touching disk.
     let mut precheck_cloned = None;
     if let Some((src_path, src_cfg)) = source_pair.as_ref() {
@@ -1117,7 +1116,7 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
 
     // Read credentials and verify hosted identity BEFORE creating `profile_dir` or acquiring
     // any lock so a waiting/failing `profile create` can never collide with or delete another
-    // cooperating CLI writer's directory (`W4-06`, `W4-19`).
+    // cooperating CLI writer's directory.
     let mut prepared = crate::lifecycle::prepare_init(&config_path, opts.init).await?;
 
     let mut cloned_roles = Vec::new();
@@ -1130,7 +1129,7 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
     }
 
     // Evaluate cross-profile disjointness on the prospective configuration in BOTH dry-run
-    // and live modes (`W4-12`, `W4-19`).
+    // and live modes.
     verify_disjoint_in_home(home, opts.name, &config_path, &prepared.config)?;
 
     if dry_run {
@@ -1144,7 +1143,7 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
         return Ok(report);
     }
 
-    // Publish under the shared profile namespace lock with strict no-replace semantics (`W4-06`).
+    // Publish under the shared profile namespace lock with strict no-replace semantics.
     let _ns_lock = ProfileNamespaceLock::acquire(home)?;
     // If a prior interrupted create left an empty directory before writing config.toml,
     // remove_dir succeeds ONLY when strictly empty; any non-empty directory is preserved.
@@ -1415,7 +1414,7 @@ impl SwitchServiceOps for RealSwitchServiceOps {
         if crate::store::Store::read_only(cfg)?.is_none() {
             return Ok(true);
         }
-        // Probe the exclusive OS writer lock without leaving it held (`W4-01`).
+        // Probe the exclusive OS writer lock without leaving it held.
         match crate::store::AccountLock::stopped(cfg) {
             Ok(_guard) => Ok(true),
             Err(_) => Ok(false),
@@ -1500,7 +1499,7 @@ impl SwitchServiceOps for RealSwitchServiceOps {
                             "controller InvocationID did not change across profile switch"
                         );
                     }
-                    // Prove the new controller attached writer authority to the TARGET profile's journal (`W4-01`, `W4-03`).
+                    // Prove the new controller attached writer authority to the TARGET profile's journal.
                     let evidence = crate::runtime::status_evidence(target_cfg)?;
                     let proc_info = &evidence["effective_runtime"]["policy"]["process"];
                     ensure!(
@@ -1537,7 +1536,7 @@ impl SwitchServiceOps for RealSwitchServiceOps {
 }
 
 /// Fault-injection hook used strictly by unit tests to verify crash recovery at every
-/// durable transaction phase (`W4-04`).
+/// durable transaction phase.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestSwitchFault {
@@ -1574,7 +1573,7 @@ async fn switch_in_home_with_ops(
         }
     );
 
-    // Dry-run is strictly read-only: NEVER create directories or lock files (`W4-19`).
+    // Dry-run is strictly read-only: NEVER create directories or lock files.
     let _switch_lock = if opts.dry_run {
         None
     } else {
@@ -1613,7 +1612,7 @@ async fn switch_in_home_with_ops(
     }
     let target_originally_paused = target_snap.paused.unwrap_or(true);
 
-    // Already-active fast path (`W4-10`): honor explicit `--resume` consistently via
+    // Already-active fast path: honor explicit `--resume` consistently via
     // guarded initialization + conditional CAS resume rather than silently skipping it.
     if let Ok(active) = &active_res
         && active.profile == opts.target
@@ -1697,7 +1696,7 @@ async fn switch_in_home_with_ops(
         },
     };
 
-    // Reconcile the `(Quiesced, Target)` crash window (`W4-15`): active-target publication
+    // Reconcile the `(Quiesced, Target)` crash window: active-target publication
     // with `planned_generation` is the monotonic commit point, so roll forward to `selected`.
     if let (Some(tx), Ok(active)) = (existing_tx.as_mut(), &active_res) {
         ensure!(
@@ -1726,10 +1725,10 @@ async fn switch_in_home_with_ops(
         Ok(_) => SelectedProfile::Foreign,
     };
 
-    // Probe actual installed release capability under the installer lease (`W4-08`).
+    // Probe actual installed release capability under the installer lease.
     let target_profile_aware = ops.probe_installed_profile_aware(home, opts.target);
 
-    // Derive real authority, pause, and intent evidence from live observations (`W4-05`).
+    // Derive real authority, pause, and intent evidence from live observations.
     let compute_evidence = |tx_opt: Option<&SwitchTransaction>,
                             src_snap: &JournalSnapshot,
                             tgt_snap: &JournalSnapshot,
@@ -1785,7 +1784,7 @@ async fn switch_in_home_with_ops(
         }
     };
 
-    // Dry-run preview (`W4-19`): read-only kernel check and explicit `dry_run`/`current`/`proposed`.
+    // Dry-run preview: read-only kernel check and explicit `dry_run`/`current`/`proposed`.
     if opts.dry_run {
         let initial_phase = match &existing_tx {
             None => Phase::None,
@@ -1900,7 +1899,7 @@ async fn switch_in_home_with_ops(
     let mut source_snap_now = source_snap;
     let mut target_snap_now = target_snap;
 
-    // Cancelled pre-commit recovery path (`W4-15`): uses `may_restore_source_pause` with the
+    // Cancelled pre-commit recovery path: uses `may_restore_source_pause` with the
     // real `tx.source_pause_owned` flag and conditional generation-checked restoration.
     if tx.cancelled {
         let ev = compute_evidence(
@@ -1950,7 +1949,7 @@ async fn switch_in_home_with_ops(
         }));
     }
 
-    // Helper: detect if a newer operator control change on target superseded `--resume` (`W4-05`),
+    // Helper: detect if a newer operator control change on target superseded `--resume`,
     // including a concurrent operator initializing an initially-absent target journal.
     let check_target_supersede = |tx: &mut SwitchTransaction, live: &JournalSnapshot| -> bool {
         if !tx.explicit_resume {
@@ -1979,7 +1978,7 @@ async fn switch_in_home_with_ops(
     let mut drain_verified = false;
     let mut stopped_verified = false;
     if selected_now == SelectedProfile::Source {
-        // Phase 2: Prepared -> Draining, OR replay unfinished Draining on retry (`W4-04`).
+        // Phase 2: Prepared -> Draining, OR replay unfinished Draining on retry.
         let phase_now = tx.kernel_phase()?;
         if matches!(phase_now, Phase::Prepared | Phase::Draining) {
             if phase_now == Phase::Prepared {
@@ -2016,8 +2015,8 @@ async fn switch_in_home_with_ops(
             }
 
             // Execute/replay idempotent drain on source without holding the installer lease
-            // (so `pause_with_drain`'s internal `guard_managed_mutation` never deadlocks, `W4-01`)
-            // and without re-incrementing `control.generation` if the pause already committed (`W4-04`).
+            // (so `pause_with_drain`'s internal `guard_managed_mutation` never deadlocks)
+            // and without re-incrementing `control.generation` if the pause already committed.
             if let Some(src_cfg) = source_cfg.as_ref()
                 && crate::store::Store::read_only(src_cfg)?.is_some()
             {
@@ -2044,7 +2043,7 @@ async fn switch_in_home_with_ops(
             }
             drain_verified = true;
         } else if phase_now == Phase::Quiesced {
-            // Re-observe source pause state on retry of pre-commit `Quiesced` (`W4-04`).
+            // Re-observe source pause state on retry of pre-commit `Quiesced`.
             if let Some(src_cfg) = source_cfg.as_ref() {
                 source_snap_now = load_journal_snapshot_detailed(src_cfg);
                 ensure!(
@@ -2058,9 +2057,9 @@ async fn switch_in_home_with_ops(
             drain_verified = true;
         }
 
-        // Acquire the installer lease AFTER `pause_with_drain` completes (avoiding W4-01 self-deadlock)
-        // and hold it across quiesce, installed-release capability verification (`W4-08`), atomic
-        // active-target commit, and service restoration (`W4-13`).
+        // Acquire the installer lease AFTER `pause_with_drain` completes (avoiding self-deadlock)
+        // and hold it across quiesce, installed-release capability verification, atomic
+        // active-target commit, and service restoration.
         #[cfg(unix)]
         let _post_drain_install_lease = {
             let releases = home.join(".local/share/agmi/releases");
@@ -2081,7 +2080,7 @@ async fn switch_in_home_with_ops(
             }
         );
 
-        // Phase 3: Draining -> Quiesced, OR replay unfinished Quiesced on retry (`W4-01`, `W4-04`).
+        // Phase 3: Draining -> Quiesced, OR replay unfinished Quiesced on retry.
         let phase_now = tx.kernel_phase()?;
         if phase_now == Phase::Draining {
             let ev = compute_evidence(
@@ -2107,7 +2106,7 @@ async fn switch_in_home_with_ops(
                     message: "Decision kernel refused quiescing source profile.",
                 }
             );
-            // Capture independent controller & timer intent BEFORE stopping (`W4-01`).
+            // Capture independent controller & timer intent BEFORE stopping.
             if !tx.service_intent_captured {
                 let st_svc = ops.observe_status(home)?;
                 tx.controller_was_active = st_svc.controller_active;
@@ -2124,7 +2123,7 @@ async fn switch_in_home_with_ops(
             }
         }
 
-        // Observe/replay managed stop and REQUIRE affirmative quiescence evidence (`W4-01`).
+        // Observe/replay managed stop and REQUIRE affirmative quiescence evidence.
         let mut svc_status = ops.observe_status(home)?;
         if !tx.service_intent_captured {
             tx.controller_was_active = svc_status.controller_active;
@@ -2158,7 +2157,7 @@ async fn switch_in_home_with_ops(
         );
         stopped_verified = true;
 
-        // Re-read target snapshot before commit so concurrent pauses are detected cleanly (`W4-05`).
+        // Re-read target snapshot before commit so concurrent pauses are detected cleanly.
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
         if check_target_supersede(&mut tx, &target_snap_now) {
             tx.updated_at = now_unix_seconds();
@@ -2214,7 +2213,7 @@ async fn switch_in_home_with_ops(
     }
 
     // Phase 5: Selected -> Restoring (post-commit monotonic forward).
-    // Note: ALL switched-away sources intentionally remain paused after commit (`W4-15`).
+    // Note: ALL switched-away sources intentionally remain paused after commit.
     // Participation is restored only via explicit `--resume` on a subsequent switch or `agmi resume`.
     let mut target_resumed = false;
     if tx.kernel_phase()? == Phase::Selected {
@@ -2248,7 +2247,7 @@ async fn switch_in_home_with_ops(
         );
 
         // Target resume is strictly opt-in via `--resume`, gated by `may_resume_target`,
-        // initializes fresh journals if absent (`W4-10`), and uses conditional CAS (`W4-05`).
+        // initializes fresh journals if absent, and uses conditional CAS.
         if kernel::may_resume_target(st_restore, &ev_restore) {
             let (db_id, expected_gen, expected_paused) = match (
                 tx.target_database_id.clone(),
@@ -2278,7 +2277,7 @@ async fn switch_in_home_with_ops(
                         target_resumed = ev_res["paused"] == false;
                     }
                     Err(err) if is_control_conflict_error(&err) => {
-                        // Newer concurrent operator control mutation wins (`W4-05`).
+                        // Newer concurrent operator control mutation wins.
                         tx.target_resume_superseded = true;
                         tx.explicit_resume = false;
                         target_resumed = false;
@@ -2298,7 +2297,7 @@ async fn switch_in_home_with_ops(
     }
 
     // Phase 6-7: Restoring -> VerifyAndFinish (replays managed service start & verifies
-    // new InvocationID + target journal writer PID on both initial run and retry — `W4-01`, `W4-04`).
+    // new InvocationID + target journal writer PID on both initial run and retry).
     if tx.controller_was_active || tx.timer_was_active {
         let cur = ops.observe_status(home)?;
         let need_ctrl = tx.controller_was_active && !cur.controller_active;
@@ -2619,7 +2618,7 @@ mod tests {
         p_cfg.state_dir = default_cfg.state_dir.join("nested");
         assert!(verify_disjoint_in_home(home.path(), "alpha", &p_cfg_path, &p_cfg).is_err());
 
-        // W4-12 symmetric check: candidate state_dir overlapping other profile's spool fails closed.
+        // Symmetric check: candidate state_dir overlapping other profile's spool fails closed.
         p_cfg.state_dir = home.path().join("shared-spool");
         assert!(verify_disjoint_in_home(home.path(), "alpha", &p_cfg_path, &p_cfg).is_err());
     }
@@ -2669,7 +2668,7 @@ mod tests {
         assert!(cloned_spool.webhook_url.is_none());
         assert!(cloned_spool.webhook_secret_file.is_none());
 
-        // W4-07: disabled AnswerLoop rubric pointing at source credential MUST fail closed before reading.
+        // disabled AnswerLoop rubric pointing at source credential MUST fail closed before reading.
         source.capabilities.answer.preparation.answer_loop = Some(AnswerLoopConfig {
             enabled: false,
             rubric_file: Some(cred_file),
@@ -2697,7 +2696,7 @@ mod tests {
         let (_, _) = make_cfg(&default_dir, &chain, &addr_a);
         let (_, _) = make_cfg(&blue_dir, &chain, &addr_b);
 
-        // W4-19: dry-run is mutation-free (creates no lock/profile control files) and returns current/proposed/dry_run.
+        // dry-run is mutation-free (creates no lock/profile control files) and returns current/proposed/dry_run.
         let preview = switch_in_home(
             home.path(),
             SwitchOptions {
@@ -2739,7 +2738,7 @@ mod tests {
                 .is_none()
         );
 
-        // W4-02 / W4-14: Startup guard validates full ManagedTarget snapshot & respects update_pending flag.
+        // Startup guard validates full ManagedTarget snapshot & respects update_pending flag.
         let mt_blue = resolve_managed_target_in_home(home.path()).unwrap();
         assert_eq!(mt_blue.profile, "blue");
         assert_eq!(mt_blue.selection_generation, 1);
@@ -2768,7 +2767,7 @@ mod tests {
         }
         assert!(check_downgrade_allowed_in_home(home.path(), &fake_old).is_err());
 
-        // W4-10: already-active + --resume initializes fresh journal & resumes cleanly!
+        // already-active + --resume initializes fresh journal & resumes cleanly!
         let resumed_active = switch_in_home(
             home.path(),
             SwitchOptions {
@@ -2801,7 +2800,7 @@ mod tests {
         assert_eq!(back["selection_generation"], 2);
         check_downgrade_allowed_in_home(home.path(), &fake_old).unwrap();
 
-        // W4-15: switched-away named profile `blue` stays paused after commit.
+        // switched-away named profile `blue` stays paused after commit.
         let shown_blue = show_in_home(home.path(), Some("blue")).unwrap();
         assert_eq!(shown_blue["paused"], true);
     }
@@ -2825,7 +2824,7 @@ mod tests {
         assert!(paused_a);
         crate::runtime::restore_update_pause(&default_cfg, &db_a, gen_a, true, false).unwrap();
 
-        // W4-08: profile-unaware installed release refuses switching to named profile `blue`.
+        // profile-unaware installed release refuses switching to named profile `blue`.
         let unaware_ops = FakeServiceOps(Mutex::new(FakeServiceState {
             profile_aware: false,
             writer_free: true,
@@ -2846,7 +2845,7 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("refused by decision kernel"));
 
-        // W4-01: manager status error or stuck active controller fails closed before active-target publish!
+        // manager status error or stuck active controller fails closed before active-target publish!
         let stuck_ops = FakeServiceOps(Mutex::new(FakeServiceState {
             profile_aware: true,
             controller_active: true,
@@ -2878,7 +2877,7 @@ mod tests {
             "default"
         );
 
-        // W4-04 + W4-10 + W4-01: now retry with a healthy manager -> recovers from persisted `quiesced`,
+        // now retry with a healthy manager -> recovers from persisted `quiesced`,
         // preserves controller=true / timer=false independently, rotates InvocationID, and initializes+resumes fresh `blue`!
         let healthy_ops = FakeServiceOps(Mutex::new(FakeServiceState {
             profile_aware: true,
@@ -2916,7 +2915,7 @@ mod tests {
             true
         );
 
-        // W4-04: inject fault at EVERY durable phase when switching blue -> default, then recover cleanly!
+        // inject fault at EVERY durable phase when switching blue -> default, then recover cleanly!
         for fault in [
             TestSwitchFault::Prepared,
             TestSwitchFault::DrainingWrite,
@@ -2992,7 +2991,7 @@ mod tests {
             assert_eq!(done["target_paused"], false);
         }
 
-        // W4-05: Concurrent newer operator `pause` on `blue` during `draining` MUST WIN over `--resume`!
+        // Concurrent newer operator `pause` on `blue` during `draining` MUST WIN over `--resume`!
         let snap_b = load_journal_snapshot_detailed(&blue_cfg);
         if snap_b.paused == Some(true) {
             crate::runtime::restore_update_pause(
@@ -3049,7 +3048,7 @@ mod tests {
             true
         );
 
-        // W4-15: Cancelled pre-commit switch from named profile `blue` restores owned source pause!
+        // Cancelled pre-commit switch from named profile `blue` restores owned source pause!
         let snap_b2 = load_journal_snapshot_detailed(&blue_cfg);
         crate::runtime::restore_update_pause(
             &blue_cfg,
@@ -3101,7 +3100,7 @@ mod tests {
             false
         );
 
-        // W4-05 (absent target) + W4-01 (managed releases dir no-deadlock) + W4-04 (no double pause gen):
+        // Combined absent-target, managed releases dir no-deadlock, and no double pause generation:
         let green_dir = profile_dir_in_home(home.path(), "green").unwrap();
         fs::create_dir_all(&green_dir).unwrap();
         let addr_c = format!("poa1{}7", "1".repeat(31));
@@ -3196,7 +3195,7 @@ mod tests {
             fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        // Pre-populate a concurrent writer's config before create fails; create must NOT delete it (`W4-06`).
+        // Pre-populate a concurrent writer's config before create fails; create must NOT delete it.
         let failed = create_in_home(
             home.path(),
             CreateOptions {
@@ -3247,7 +3246,7 @@ mod tests {
             "# concurrent writer config\n"
         );
 
-        // W4-11: profile control records inside account_home are reserved while normal profile configs are allowed.
+        // profile control records inside account_home are reserved while normal profile configs are allowed.
         if let Ok(acct_home) = account_home() {
             assert!(crate::fs_util::is_reserved_system_namespace(
                 &active_target_path_in_home(&acct_home)

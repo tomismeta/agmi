@@ -2210,7 +2210,7 @@ mod tests {
         assert_eq!(two_uid["private_file_verified"], true);
         assert_eq!(two_uid["active_native_harnesses"], json!([]));
 
-        // W3-10: Disabled sharpen stage (max_sharpen_rounds == 0) with a native override
+        // Disabled sharpen stage (max_sharpen_rounds == 0) with a native override
         // must not count as active native exposure when pitch/select use spool.
         let mut loop_cfg = crate::config::AnswerLoopConfig {
             enabled: true,
@@ -2234,7 +2234,7 @@ mod tests {
         assert_eq!(no_sharpen["active_native_harnesses"], json!([]));
         cfg.capabilities.answer.preparation.answer_loop = None;
 
-        // W3-09: Multi-linked or oversized (>4096B) owner-only files fail verification.
+        // Multi-linked or oversized (>4096B) owner-only files fail verification.
         let hardlink = dir.path().join("api.key.link");
         std::fs::hard_link(&key_path, &hardlink).unwrap();
         let multi = assess_credential_custody(&cfg);

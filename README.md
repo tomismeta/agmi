@@ -48,7 +48,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 > first (see [Updates](#updates)).
 
 `install.sh` refuses to overwrite a symlink or directory. Pin a tag with
-`AGMI_VERSION=v0.7.1` once published or choose a directory with `AGMI_INSTALL_DIR`.
+`AGMI_VERSION=v0.8.0` once published or choose a directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
 and a C compiler/linker for bundled SQLite):
@@ -243,6 +243,7 @@ Use `agmi status` for lane evidence or `agmi doctor` if continuation is unclear.
 | List non-terminal operations? | `agmi operations list --outstanding` |
 | What was recorded for an epoch? | `agmi epoch` (or `agmi epoch --recent 5`, `--work-epoch N`, or `--refresh`) |
 | Inspect or prune old managed releases? | `agmi releases list` / `agmi releases prune --keep 2 --dry-run` |
+| List, create, or switch single-active profiles? | `agmi profile list` / `agmi profile create <name>` / `agmi profile switch <target>` |
 | Preview AnswerLoop on a past answer? | `agmi simulate answer --operation ID` |
 
 - **Automation / Agents:** pass `--json` (schema `agmi.cli.v1`) and discover
@@ -285,11 +286,11 @@ shell:
 
   python3 -B tools/sign-release.py verify \
     --assets "$ASSETS" \
-    --version 0.7.1 \
+    --version 0.8.0 \
     --target x86_64-unknown-linux-musl \
     --public-key ./agmi-release-key.pub.pem \
     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
-  tar -xzf "$ASSETS/agmi-v0.7.1-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  tar -xzf "$ASSETS/agmi-v0.8.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
   BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
   printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
   agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
@@ -312,9 +313,11 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback `v0.7.0 <-> v0.7.1`:** both use journal format `5` and the same
-  configuration fields. Only if reverting further to `v0.6.0`, [remove explicit
-  scheduling overrides](docs/OPERATIONS.md#configuration-and-reload).
+- **Rollback `v0.7.1 <-> v0.8.0`:** both use journal format `5` and the same
+  configuration fields. Active `default`-profile installs roll back cleanly to
+  `v0.7.1`; if a named profile is active (`agmi profile switch`), switch back to
+  `default` before downgrading below `v0.8.0`. Only if reverting further to
+  `v0.6.0`, [remove explicit scheduling overrides](docs/OPERATIONS.md#configuration-and-reload).
   `--drain-seconds` drains active
   AnswerLoop runs cleanly before restarting the controller. **Spool upgrade
   floor:** once a host has executed `harness = "spool"`, downgrading below
@@ -335,24 +338,28 @@ agmi update --migrate            # optional: when a format migration runs, stay 
 
 ## Security & verification
 
-- **Transport:** One `rustls`-only HTTP/1.1 client (TLS 1.2+, embedded WebPKI
-  roots, disabled proxies, disabled auto-redirects, disabled transport retries;
-  explicit 3-hop GitHub asset CDN allowlist for release downloads), with
-  optional authorized mirror fallback (`<config>.origins.toml`, pre-send-only
-  for mutations, canonical `base_url` pinned;
-  [network & outcomes](SECURITY.md#network-and-outcomes)).
+- **Transport & cryptography:** One `rustls` + `aws-lc-rs` HTTP/1.1 client
+  (TLS 1.2+ with `X25519MLKEM768` post-quantum hybrid key exchange on TLS 1.3,
+  embedded WebPKI roots, DNS destination-IP pinning rejecting non-public
+  addresses on non-loopback HTTPS clients, explicit `Accept-Encoding: identity`
+  with fail-closed `Content-Encoding` checks, disabled proxies, disabled
+  auto-redirects, disabled transport retries; explicit 3-hop GitHub asset CDN
+  allowlist for release downloads), with optional authorized mirror fallback
+  (`<config>.origins.toml`, pre-send-only for mutations, canonical `base_url`
+  pinned; [network & outcomes](SECURITY.md#network-and-outcomes)).
 - **Signed updates vs. HTTPS bootstrap:** `v0.5.0+` `agmi update` authenticates
   detached Ed25519 `SHA256SUMS.sig` signatures against compiled keys before
   parsing manifests; `install.sh` and `<= v0.4.4` network updates verify
   `SHA256SUMS` over HTTPS only
   ([key custody & rotation](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap)).
-- **Formal decision kernels:** Thirteen dependency-free policy kernels, including
-  `spool_arbiter` and `store_control`, use pinned Lean 4 (`v4.36.0`),
-  a differential Rust/Lean lockstep oracle, and Kani (`0.68.0`) bounded harnesses
-  with CI-checked `kani::cover!` non-vacuity
+- **Formal decision kernels:** Fourteen dependency-free policy kernels,
+  including `spool_arbiter`, `store_control`, and `profile_switch`, use pinned
+  Lean 4 (`v4.36.0`, 209 theorems), a differential Rust/Lean lockstep oracle,
+  and Kani (`0.68.0`, 89/89 bounded harnesses with 100% CI-checked
+  `kani::cover!` non-vacuity)
   ([`tools/verify-formal.py`](https://github.com/tomismeta/agmi/blob/main/tools/verify-formal.py)).
 - **Runtime TCB:** Proofs cover only the pure kernels under stated bounds;
-  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
+  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`aws-lc-rs`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs
   ([TCB & trust boundaries](SECURITY.md#formal-verification-tcb-boundaries)).
 

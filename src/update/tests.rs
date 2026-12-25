@@ -2495,7 +2495,7 @@ fn ed25519_rfc8032_vectors_and_noncanonical_signature_enforcement() {
         "update_signature_invalid"
     );
 
-    // Identity public key (0x01, 0x00*31) with all-zero signature is rejected under aws-lc-rs (W5-08).
+    // Identity public key (0x01, 0x00*31) with all-zero signature is rejected under aws-lc-rs.
     let mut small_order_pk = [0u8; 32];
     small_order_pk[0] = 0x01;
     let small_id = encode_lower_hex(&release_key_id(&small_order_pk));
@@ -2511,7 +2511,7 @@ fn ed25519_rfc8032_vectors_and_noncanonical_signature_enforcement() {
 
     // Real OpenSSL-signed historical release SHA256SUMS + SHA256SUMS.sig loaded from
     // tests/fixtures/ verifies cleanly under aws-lc-rs against its pinned historical signer key
-    // (decoupled from mutable runtime RELEASE_KEYS and keeping version literals out of src/, W5-07).
+    // (decoupled from mutable runtime RELEASE_KEYS and keeping version literals out of src/).
     const HISTORICAL_INTEROP_KEY_A: [u8; 32] = [
         0xd3, 0xf9, 0xa8, 0xc1, 0xbf, 0x36, 0x41, 0xcc, 0x92, 0x48, 0xa2, 0x1d, 0x14, 0x47, 0x33,
         0x1d, 0xb9, 0x4b, 0x1e, 0x9d, 0x51, 0xcd, 0xff, 0x5e, 0xf9, 0xd5, 0x96, 0x8e, 0xf5, 0x51,

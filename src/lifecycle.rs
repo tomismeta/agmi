@@ -893,7 +893,7 @@ pub async fn prepare_init(path: &Path, options: InitOptions<'_>) -> Result<Prepa
             origins.join(" and ")
         );
     }
-    // Keep discovery authorization strictly separate from terminal interactivity (W4-09):
+    // Keep discovery authorization strictly separate from terminal interactivity:
     // headless `--api-key-file` discovery must never open `/dev/tty` or prompt.
     let verified_address =
         verify(&config, &bytes.0, origin_policy.plan.clone(), interactive).await?;
@@ -1510,7 +1510,7 @@ pub(crate) fn guard_managed_run(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Authorized-restoration check for a canonical managed target snapshot (`W4-02` / `W4-14`).
+/// Authorized-restoration check for a canonical managed target snapshot.
 /// Returns `Ok(())` only when either no update is active or `decision::lifecycle::startup`
 /// affirmatively authorizes restoration of the pinned target's database/revision/inputs.
 pub(crate) fn guard_managed_run_for_target(target: &crate::profile::ManagedTarget) -> Result<()> {

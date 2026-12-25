@@ -971,7 +971,10 @@ oversized plan fails with `repair_receipt_too_large` before service stop or
 repair; it is never silently applied as a truncated batch.
 
 Before managed stop, doctor checks saved companion metadata and routing
-eligibility under existing authority without rebinding the account. An invalid
+eligibility under existing authority without rebinding the account. On managed
+Linux installations, invoke standalone `doctor --repair` from the selected
+managed release executable (`~/.local/bin/agmi`) rather than an out-of-sync
+standalone binary on `PATH`. An invalid
 [origin policy](#configurable-origin-fallback-configoriginstoml) blocks repair
 (`execution=not_started`); fix it before requesting repair again. Eligibility
 and tokens are rechecked under the configuration, account and admission locks.
@@ -1042,7 +1045,26 @@ agmi service status
 agmi resume
 ```
 
-Fresh `install` stages and activates a verified release while stopped, then enables the user units; it does not start or resume participation and refuses an existing installation. Rust owns filesystem changes, hashing, unit rendering and cutover control flow; only system integration invokes `systemctl`/`systemd-analyze`. `service start|stop|restart|enable|disable|status` provides explicit supervision controls without changing participation pause. Linux user-systemd and the standard configuration layout are required; configure user lingering if supervision must survive logout.
+Fresh `install` stages and activates a verified release while stopped, then enables the user units (`Type=notify` with `READY=1` emitted after initial runtime state refresh and `STOPPING=1` on shutdown, `LimitCORE=0`, and `Environment="AGMI_MANAGED_SERVICE=1"` on canonical `--config "%h/.config/agmi/config.toml"`); it does not start or resume participation and refuses an existing installation. Passive `status`/`health`/`doctor` output also reports `credential_custody` (`two_uid_configured` vs. `single_uid_fence_only`) based on local file ownership without probing external accounts. Rust owns filesystem changes, hashing, unit rendering and cutover control flow; only system integration invokes `systemctl`/`systemd-analyze`. `service start|stop|restart|enable|disable|status` provides explicit supervision controls without changing participation pause. Linux user-systemd and the standard configuration layout are required; configure user lingering if supervision must survive logout.
+
+### Single-active named profiles
+
+One managed `agmi` instance can hold multiple isolated account profiles while running **only one active profile at a time**:
+
+```sh
+agmi profile list
+agmi profile create staging --account "$ADDR" --api-key-file /path/to/key
+agmi profile create staging-copy --from default --account "$ADDR2" --api-key-file /path/to/key2
+agmi profile show staging
+agmi profile switch staging --drain-seconds 60 --dry-run
+agmi profile switch staging --drain-seconds 60          # preserves target pause state
+agmi profile switch staging --drain-seconds 60 --resume # explicitly resumes target
+```
+
+- **Isolation:** `default` uses the canonical `~/.config/agmi/config.toml` layout. Named profiles live under `~/.local/share/agmi-profiles/<name>/` (`config.toml`, `state/`, guidance files) with strict cross-profile namespace, account, credential, and `state_dir` disjointness. `--from` clones capability settings and configured guidance roles only — never SQLite state, credentials, or webhook secrets.
+- **Selecting a profile on CLI commands:** Pass global `--profile <name>` or set `AGMI_PROFILE=<name>` (mutually exclusive with `--config` and `--root`) to inspect or administer any inactive or active profile directly.
+- **Drain-safe atomic switch:** `agmi profile switch` drains the active profile under the profile namespace and installer leases, stops the managed controller, atomically advances the active target pointer, restarts the managed service (verifying `systemd` `InvocationID` rotation), and preserves the target profile's paused state unless `--resume` is explicitly passed. Interrupted switches recover deterministically from durable switch state on rerun.
+- **Rollback boundary:** Shipped systemd units keep canonical `--config "%h/.config/agmi/config.toml"` so hosts running `default` roll back cleanly to `v0.7.1`. If a named profile is active (`active_profile != "default"`), switch back to `default` before downgrading below `v0.8.0` (downgrading directly is refused with `profile_downgrade_refused`).
 
 Disabling boot activation preserves the exact unit-definition symlink targets,
 including relative targets, so a later `service enable` remains possible without

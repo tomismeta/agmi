@@ -537,7 +537,7 @@ pub(crate) fn validate_complete(path: &Path, config: &mut Config) -> Result<()> 
             "State directory cannot target reserved account-lock or managed release namespaces.",
         ));
     }
-    // Enforce symmetric cross-profile disjointness on every registered profile mutation (`W4-12`).
+    // Enforce symmetric cross-profile disjointness on every registered profile mutation.
     if let Ok(home) = crate::profile::account_home() {
         crate::profile::verify_registered_config_disjoint_in_home(&home, &path, config)?;
     }
@@ -1105,7 +1105,7 @@ pub fn apply_with_guard(
     validate_patch(&patch, &patch_shape(), 0)?;
     let source_path = path;
     let path = absolute_target(path)?;
-    // Serialize concurrent registered-profile mutations so disjointness cannot race (`W4-12`).
+    // Serialize concurrent registered-profile mutations so disjointness cannot race.
     let mut _profile_ns_lock = None;
     if !dry_run {
         if let Ok(acct_home) = crate::profile::account_home()
@@ -1874,7 +1874,7 @@ pub fn guidance_set_with_guard(
     }
     let source_path = path;
     let path = absolute_target(path)?;
-    // Serialize concurrent registered-profile mutations so disjointness cannot race (`W4-12`).
+    // Serialize concurrent registered-profile mutations so disjointness cannot race.
     let mut _profile_ns_lock = None;
     if !dry_run {
         if let Ok(acct_home) = crate::profile::account_home()

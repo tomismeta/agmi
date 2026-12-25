@@ -64,7 +64,7 @@ def _cargo_tree_packages(target: str, edges: str | None = None) -> set[tuple[str
 
 
 def cmd_crypto_single_provider(_args: argparse.Namespace) -> int:
-    # Single checked all-target Cargo dependency inspection (fails closed on Cargo errors, W5-03).
+    # Single checked all-target Cargo dependency inspection (fails closed on Cargo errors).
     all_pkgs = _cargo_tree_packages("all")
     ring_versions = sorted(ver for name, ver in all_pkgs if name == "ring")
     if ring_versions:
@@ -118,7 +118,7 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
 
     # Distinguish selected target runtime dependencies (`DEPENDS_ON`), build tools (`BUILD_TOOL_OF`),
     # and remaining locked source inventory (`CONTAINS`) so unused optional/other-OS crates never
-    # appear as linked runtime dependencies of the release executable (`W5-04`).
+    # appear as linked runtime dependencies of the release executable.
     normal_deps = _cargo_tree_packages(args.target, edges="normal")
     build_deps = _cargo_tree_packages(args.target, edges="build") - normal_deps
 

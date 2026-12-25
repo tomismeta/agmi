@@ -1472,7 +1472,7 @@ fn explicit_action_config(cli: &Cli) -> Option<PathBuf> {
             .and_then(|home| profile::profile_config_in_home(&home, name).ok());
     }
     // Derive next-action scope from AGMI_PROFILE on allowed inspection commands so
-    // recommended mutations address the inspected profile rather than default (W4-18).
+    // recommended mutations address the inspected profile rather than default.
     if allows_agmi_profile_env(&cli.command)
         && let Some(env_profile) = std::env::var_os("AGMI_PROFILE").filter(|v| !v.is_empty())
         && let Some(name) = env_profile.to_str()
@@ -1754,7 +1754,7 @@ fn initialize(
         },
     )?;
     // Acquire shared profile namespace lock & enforce symmetric cross-profile disjointness
-    // whenever `config init` targets a registered profile path (`W4-06`, `W4-12`).
+    // whenever `config init` targets a registered profile path.
     let mut _profile_ns_lock = None;
     if let Ok(acct_home) = profile::account_home()
         && let Ok(Some(prof_name)) =
@@ -2331,7 +2331,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
                 dry_run: *dry_run,
             };
             // Verify symmetric cross-profile disjointness & hold profile namespace lock
-            // when `init` targets a registered profile path (`W4-06`, `W4-12`).
+            // when `init` targets a registered profile path.
             let prepared = lifecycle::prepare_init(&path, init_opts).await?;
             let mut _ns_lock = None;
             if let Ok(acct_home) = profile::account_home()
@@ -3801,7 +3801,7 @@ async fn async_main() {
         }
         std::process::exit(2);
     };
-    // Enforce cross-level exclusivity across all four selectors after global propagation (`W4-16`).
+    // Enforce cross-level exclusivity across all four selectors after global propagation.
     let mut active_selectors: Vec<&str> = Vec::new();
     if cli.config.is_some() {
         active_selectors.push("--config");
@@ -3833,7 +3833,7 @@ async fn async_main() {
         }
     }
     if let Command::Spool { command } = &cli.command {
-        // Reject unsupported profile/service selectors before early standalone spool dispatch (`W4-17`).
+        // Reject unsupported profile/service selectors before early standalone spool dispatch.
         if cli.profile.is_some()
             || cli.managed_active
             || std::env::var_os("AGMI_PROFILE").is_some_and(|v| !v.is_empty())

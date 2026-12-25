@@ -15,11 +15,13 @@ explicit uncertainty handling.
   becoming `failed` or silently replaying.
 - **Models generate artifacts, never authority:** harnesses never hold MinePOA credentials, acquire
   journal locks, or decide replay or settlement truth.
-- **Structural `unsafe` containment:** crate roots enforce `#![deny(unsafe_code)]`, `src/decision/`
-  enforces `#![forbid(unsafe_code)]`, and all audited OS syscalls live under `src/os/`.
-- **Single transport & authenticate-before-parse updates:** one `rustls`-only HTTP/1.1 builder
-  (`src/net.rs`) serves all outbound profiles, and `src/update.rs` verifies Ed25519 signatures
-  before parsing release manifests.
+- **Structural `unsafe` containment:** crate roots enforce `#![deny(unsafe_code)]`, Clippy enforces
+  `undocumented_unsafe_blocks = "deny"`, `src/decision/` enforces `#![forbid(unsafe_code)]`, and
+  all audited OS syscalls live under `src/os/` with explicit `// SAFETY:` proofs.
+- **Single transport & cryptographic provider:** one `rustls` + `aws-lc-rs` HTTP/1.1 builder
+  (`src/net.rs`) serves all outbound profiles (with `X25519MLKEM768` hybrid TLS 1.3 key exchange,
+  DNS destination-IP pinning, and `Accept-Encoding: identity`), and `src/update.rs` verifies Ed25519
+  signatures via `aws-lc-rs` before parsing release manifests.
 
 ## Durable Participation Controller
 
@@ -83,9 +85,10 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 
 ## Module ownership map
 
-- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): thirteen pure policy kernels — `outcome`,
+- **`src/decision/`** (`#![forbid(unsafe_code)]`, zero deps): fourteen pure policy kernels — `outcome`,
   `lifecycle`, `answer_loop`, `reconciliation`, `fairness`, `update_policy`, `origin_routing`,
-  `rebind`, `pacing`, `read_demand`, `circuit_breaker`, `spool_arbiter`, and `store_control`.
+  `rebind`, `pacing`, `read_demand`, `circuit_breaker`, `spool_arbiter`, `store_control`, and
+  `profile_switch`.
 - **`src/os/`**: sole audited `unsafe` boundary (`account`, `files`, `process`, `sqlite`, `terminal`)
   owning FD-pinned atomic I/O, `flock`/inode authority, non-reaping `ProbeChild` (`waitid(WNOWAIT)`),
   process-group teardown, and terminal secrecy.
@@ -99,7 +102,8 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   served-in-round arbitration, bounded discovery/reconciliation pipelines (`io.rs`), and AnswerLoop
   orchestration (`src/answerloop.rs`).
 - **`src/protocol.rs`, `src/protocol/`, `src/net.rs` & `src/net/{origins,circuit_breaker,traffic}.rs`**:
-  MinePOA HTTP/1.1 `rustls`-only transport (TLS 1.2+, embedded WebPKI roots, no proxies/redirects/retries),
+  MinePOA HTTP/1.1 `rustls` + `aws-lc-rs` transport (TLS 1.2+, `X25519MLKEM768` hybrid TLS 1.3,
+  embedded WebPKI roots, DNS destination-IP pinning, `Accept-Encoding: identity`, no proxies/redirects/retries),
   scoped circuit breakers and AIMD read concurrency, low-cardinality request-activity counters, bounded
   authorized origin-fallback routing (`<config>.origins.toml`, pre-send-only for mutations, concurrent
   restriction fencing, single-flight failback probe), duplicate-key-rejecting raw JSON decoding, and
@@ -108,9 +112,10 @@ dispatch HTTP effect (single shared admission slot, original deadline)
   authenticated harness adapters — pure-Rust `omp` stdio gateway (`src/solver/omp.rs`, `omp >= 19.3.0`),
   embedded `adapters/hermes.py` and `adapters/openclaw.mjs` bridges, and the zero-dependency POSIX
   `spool` harness + standalone `agmi spool` worker CLI with host-owned invocation identity and deadlines.
-- **`src/update.rs`, `src/update/` & `src/installer/`**: pure RFC 8032 Ed25519 updater
-  (`SHA256SUMS.sig` via `ring`), durable update-advisory/restriction records (`signed1:<keyset_hash>:`),
-  drain-aware `systemd --user` handoffs, and release retention/pruning.
+- **`src/update.rs`, `src/update/`, `src/installer/` & `src/profile.rs`**: pure RFC 8032 Ed25519 updater
+  (`SHA256SUMS.sig` via `aws-lc-rs`), durable update-advisory/restriction records (`signed1:<keyset_hash>:`),
+  drain-aware `Type=notify` `systemd --user` handoffs, single-active named profile switching
+  (`~/.local/share/agmi-profiles/`), and release retention/pruning.
 - **`src/simulate/`**: strictly read-only offline AnswerLoop replay (`reconstruct`, `runner`,
   `report`), upfront call budgeting, and private `0600` reports.
 - **`src/cli_error/views.rs`, `src/cli_error/human/` & `src/health/`**: read-only local operational
@@ -132,10 +137,11 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 - **Signed advisories & rollback safety:** durable account-wide advisory and restriction records under
   `~/.local/share/agmi/update-advisory/` fail closed if missing or unreadable; positive availability
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
-  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.6.0 <-> v0.7.0`
-  with omitted optional `v0.7.0` overrides (`harness = "spool"` establishes a `v0.6.0` upgrade floor).
+  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.7.1 <-> v0.8.0`
+  on the `default` profile (hosts switched to a named profile must switch back to `default` before
+  downgrading below `v0.8.0`; `harness = "spool"` establishes a `v0.6.0` upgrade floor).
 - **Formal scope vs. runtime TCB:** formal proofs cover only the pure kernels under stated bounds;
-  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`, and external harnesses
+  wire/JSON parsing, SQLite WAL/`fsync`, TLS/`aws-lc-rs`, OS leases/`systemd --user`, and external harnesses
   are verified by direct tests, transport fixtures, rollback drills, and Linux qualification.
   Operational signing-key custody is a maintainer responsibility outside software verification.
 

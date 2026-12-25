@@ -3125,7 +3125,7 @@ pub(super) fn run(arguments: &[String], plan: Value) -> Result<Value> {
             request.action == "service" && matches!(request.target, "start" | "restart" | "enable");
         installation.lock =
             Some(installation.prepare(request.action != "stage" && !positive_service)?);
-        // Re-resolve active profile config under the exclusive installer lease (W4-13).
+        // Re-resolve active profile config under the exclusive installer lease.
         installation.config = crate::profile::active_config_path_in_home(&installation.home)?;
         let pending_record = update_state::read(&installation.root)?;
         if let Some(record) = &pending_record

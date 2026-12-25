@@ -720,7 +720,7 @@ pub fn resume(config: &Config) -> Result<()> {
 }
 
 /// Wait for an already-paused journal to finish draining in-flight work without bumping
-/// `control.generation` a second time (used on interrupted `profile switch` draining retry, `W4-04`).
+/// `control.generation` a second time (used on interrupted `profile switch` draining retry).
 pub(crate) async fn wait_paused_drain(config_path: &Path, drain_seconds: u64) -> Result<Value> {
     let config = Config::load_metadata(config_path)?;
     let Some(store) = Store::read_only(&config)? else {
@@ -1444,7 +1444,7 @@ pub async fn run_with_managed_target(
     managed_target: Option<&crate::profile::ManagedTarget>,
 ) -> Result<()> {
     if let Some(target) = managed_target {
-        // Run the updater restoration fence FIRST so authorized restoration (`W4-02`)
+        // Run the updater restoration fence FIRST so authorized restoration
         // is distinguished from a conflicting update before checking profile startup.
         crate::lifecycle::guard_managed_run_for_target(target)?;
         crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;
@@ -1464,7 +1464,7 @@ pub async fn run_with_managed_target(
     );
     if let Some(target) = managed_target {
         // Re-verify selection generation and fences immediately BEFORE acquiring writer
-        // authority so stale startups never initialize a journal or `.binding` (`W4-14`).
+        // authority so stale startups never initialize a journal or `.binding`.
         crate::profile::verify_managed_target_unchanged(target)?;
         crate::lifecycle::guard_managed_run_for_target(target)?;
         crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;
@@ -1472,7 +1472,7 @@ pub async fn run_with_managed_target(
     let (_account, mut store) = AccountLock::acquire(&config)?;
     if let Some(target) = managed_target {
         // Re-verify again AFTER acquiring writer authority and BEFORE any journal recovery
-        // or runtime_state write (`W4-14`).
+        // or runtime_state write.
         crate::profile::verify_managed_target_unchanged(target)?;
         crate::lifecycle::guard_managed_run_for_target(target)?;
         crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;

@@ -447,7 +447,7 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
         installer_preflight_error("target_replay_fence_required")
     );
     // Verify downgrade allowance under the installer lease and release BEFORE spawning
-    // the incoming binary so the child installer can acquire `.install-lock` (`W4-03`, `W4-13`).
+    // the incoming binary so the child installer can acquire `.install-lock`.
     if request.action != "stage" {
         let home = crate::store::account_home()?;
         let releases = home.join(".local/share/agmi/releases");

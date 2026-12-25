@@ -1610,13 +1610,13 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert authority() == initial_authority and control() == before_control
         assert all(path.read_bytes() == value for path, value in private_files.items())
         assert not fixture.writes and not fixture.model_calls('answer')
-        # Verify canonical N-1-compatible ExecStart + AGMI_MANAGED_SERVICE=1 in candidate unit (W4-03).
+        # Verify canonical N-1-compatible ExecStart + AGMI_MANAGED_SERVICE=1 in candidate unit.
         cand_unit_text = (releases / cand_id / 'agmi.service').read_text(encoding='utf-8')
         assert '--config "%h/.config/agmi/config.toml" run' in cand_unit_text, cand_unit_text
         assert 'Environment="AGMI_MANAGED_SERVICE=1"' in cand_unit_text, cand_unit_text
         cand_health_text = (releases / cand_id / 'agmi-health.service').read_text(encoding='utf-8')
         assert 'Environment="AGMI_MANAGED_SERVICE=1"' in cand_health_text, cand_health_text
-        # Exercise live managed multi-profile switch on systemd (W4-01, W4-03, W4-21, W4-22):
+        # Exercise live managed multi-profile switch on systemd:
         # default -> blue must rotate InvocationID, attach writer to blue, keep default paused,
         # and refuse downgrade to profile-unaware v0.7.1 until switched back to default.
         blue_dir = home / '.local/share/agmi-profiles/blue'

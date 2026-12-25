@@ -732,7 +732,7 @@ fn aws_lc_rs_tls13_negotiates_x25519mlkem768_and_falls_back_to_x25519() {
 
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_cert_der)).unwrap();
-    // Exercise the process-wide installed default provider on the client (W5-09).
+    // Exercise the process-wide installed default provider on the client.
     let installed_provider = rustls::crypto::CryptoProvider::get_default()
         .expect("ensure_crypto_provider must install process-default CryptoProvider")
         .clone();
