@@ -154,6 +154,54 @@ def cmd_check_crate_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_extracted_crate(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.extracted_dir).resolve()
+    if not root.is_dir():
+        raise SystemExit(f"extracted crate directory not found: {root}")
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    broken: list[str] = []
+    for doc in sorted(root.rglob("*.md")):
+        text = doc.read_text(encoding="utf-8")
+        for match in link_re.finditer(text):
+            target = match.group(1).strip()
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel = target.split("#", 1)[0]
+            if not rel:
+                continue
+            resolved = (doc.parent / rel).resolve()
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                broken.append(f"{doc.relative_to(root)} -> {target} (escapes crate root)")
+                continue
+            if not resolved.exists():
+                broken.append(f"{doc.relative_to(root)} -> {target} (missing in crate)")
+    if broken:
+        raise SystemExit("broken relative markdown links in extracted .crate:\n" + "\n".join(broken))
+
+    if args.require_released_changelog:
+        changelog = root / "CHANGELOG.md"
+        if not changelog.is_file():
+            raise SystemExit("CHANGELOG.md missing from extracted .crate")
+        headings = [
+            line.strip()
+            for line in changelog.read_text(encoding="utf-8").splitlines()
+            if line.startswith("## ")
+        ]
+        if not headings:
+            raise SystemExit("CHANGELOG.md has no version headings")
+        top = headings[0]
+        if "(unreleased)" in top.lower():
+            raise SystemExit(f"tag build refuses unreleased CHANGELOG.md heading: {top!r}")
+        if args.version and top != f"## {args.version}":
+            raise SystemExit(
+                f"tag build requires top CHANGELOG.md heading '## {args.version}', got {top!r}"
+            )
+    print(f"Verified extracted crate docs and metadata in {root}")
+    return 0
+
+
 def cmd_extract_test_bin(args: argparse.Namespace) -> int:
     exes: list[str] = []
     with pathlib.Path(args.artifacts_jsonl).open(encoding="utf-8") as fh:
@@ -628,6 +676,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass --allow-dirty to cargo package --list (for uncommitted local-gates runs)",
     )
     p_crate.set_defaults(func=cmd_check_crate_list)
+
+    p_ext_crate = sub.add_parser(
+        "check-extracted-crate",
+        help="Verify extracted .crate markdown links resolve inside archive and enforce released CHANGELOG on tags",
+    )
+    p_ext_crate.add_argument("extracted_dir", help="Path to extracted agmi-<version> directory")
+    p_ext_crate.add_argument("--version", default=None, help="Expected package version")
+    p_ext_crate.add_argument(
+        "--require-released-changelog",
+        action="store_true",
+        help="Reject (unreleased) or mismatched top CHANGELOG.md heading",
+    )
+    p_ext_crate.set_defaults(func=cmd_check_extracted_crate)
 
     p_ext = sub.add_parser(
         "extract-test-bin",

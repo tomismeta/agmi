@@ -42,6 +42,8 @@ def main():
     chain = 'test-' + uuid.uuid4().hex
     shared = {'epoch': 10, 'writes': [], 'reads': [], 'complete': False}
     guard = threading.Lock()
+    page0_arrived = threading.Event()
+    allow_page0 = threading.Event()
     release_page = threading.Event()
 
     class Upstream(http.server.BaseHTTPRequestHandler):
@@ -79,10 +81,10 @@ def main():
                 if args.slow_inventory:
                     offset = int(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('offset', ['0'])[0])
                     if offset == 0:
-                        # Simulate elapsed time within this still-running cycle.
-                        with sqlite3.connect(shared['database']) as connection:
-                            connection.execute('UPDATE runtime_state SET observed_at=?',
-                                               (int(time.time()) - 1000,))
+                        # Wire-only mock: signal the test driver and wait for release
+                        # without ever opening or mutating agmi's SQLite journal directly.
+                        page0_arrived.set()
+                        allow_page0.wait(timeout=10)
                         body['has_more'] = True
                     else:
                         body['assignments'][0]['answer_txid'] = 'b' * 64
@@ -329,6 +331,13 @@ mode = "off"
                                   'wallet_mutations': len(shared['writes'])}))
                 return
             if args.slow_inventory:
+                wait_until(lambda: page0_arrived.is_set())
+                # Simulate elapsed wall time in the test driver (never inside the wire mock)
+                # before releasing page 0 so request progress must refresh controller liveness.
+                with sqlite3.connect(shared['database']) as connection:
+                    connection.execute('UPDATE runtime_state SET observed_at=?',
+                                       (int(time.time()) - 1000,))
+                allow_page0.set()
                 wait_until(lambda: shared.get('second_page', False))
                 health = invoke('health')['data']
                 stale = 'controller_stale' in health['issues']
@@ -554,6 +563,7 @@ mode = "off"
                 'core_edit_preserved_captured_work': captured is not None,
                 'health_blocked': True}))
     finally:
+        allow_page0.set()
         release_page.set()
         stop_child()
         server.shutdown()

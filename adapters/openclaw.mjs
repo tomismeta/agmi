@@ -86,6 +86,7 @@ try {
     idempotencyKey: runId,
   }, {
     mode: 'backend',
+    clientName: 'gateway-client',
     scopes: ['operator.admin'],
     expectFinal: true,
     progress: false,

@@ -4,6 +4,8 @@ use std::io;
 
 pub(crate) fn db_has_moved(conn: &rusqlite::Connection) -> io::Result<bool> {
     let mut moved: std::ffi::c_int = 0;
+    // SAFETY: `conn` is a valid open SQLite connection, `c"main"` is NUL-terminated, and
+    // `SQLITE_FCNTL_HAS_MOVED` writes a single `c_int` to `&mut moved`.
     let rc = unsafe {
         rusqlite::ffi::sqlite3_file_control(
             conn.handle(),
@@ -41,6 +43,8 @@ unsafe extern "C" fn wal_hook_trampoline(
     _: std::ffi::c_int,
 ) -> std::ffi::c_int {
     if !context.is_null() {
+        // SAFETY: `install_wal_hook` registered a boxed `WalHookContext` that stays live until
+        // replaced or cleared via `sqlite3_wal_hook` before being reclaimed.
         let ctx = unsafe { &*context.cast::<WalHookContext>() };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.cb)()));
     }
@@ -49,9 +53,11 @@ unsafe extern "C" fn wal_hook_trampoline(
 
 #[cfg(test)]
 pub(crate) fn install_wal_hook(conn: &rusqlite::Connection, cb: Box<dyn Fn() + Send + 'static>) {
+    // SAFETY: `conn` is a live `rusqlite::Connection` whose raw handle is not closed here.
     let handle = unsafe { conn.handle() };
     let key = handle as usize;
     let boxed = Box::into_raw(Box::new(WalHookContext { cb }));
+    // SAFETY: `handle` is valid and `boxed` remains valid until deregistered in `clear_wal_hook` or overwritten.
     unsafe {
         rusqlite::ffi::sqlite3_wal_hook(handle, Some(wal_hook_trampoline), boxed.cast());
     }
@@ -60,6 +66,8 @@ pub(crate) fn install_wal_hook(conn: &rusqlite::Connection, cb: Box<dyn Fn() + S
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, boxed as usize);
     if let Some(old) = prev {
+        // SAFETY: `old` was previously created via `Box::into_raw(Box::new(WalHookContext { .. }))`
+        // and has just been replaced in SQLite's hook slot above.
         unsafe {
             drop(Box::from_raw(old as *mut WalHookContext));
         }
@@ -68,8 +76,10 @@ pub(crate) fn install_wal_hook(conn: &rusqlite::Connection, cb: Box<dyn Fn() + S
 
 #[cfg(test)]
 pub(crate) fn clear_wal_hook(conn: &rusqlite::Connection) {
+    // SAFETY: `conn` is a live `rusqlite::Connection` whose raw handle is not closed here.
     let handle = unsafe { conn.handle() };
     let key = handle as usize;
+    // SAFETY: Passing `None` and null removes any previously installed WAL hook on `handle`.
     unsafe {
         rusqlite::ffi::sqlite3_wal_hook(handle, None, std::ptr::null_mut());
     }
@@ -78,6 +88,7 @@ pub(crate) fn clear_wal_hook(conn: &rusqlite::Connection) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
     if let Some(old) = prev {
+        // SAFETY: `old` was created via `Box::into_raw` in `install_wal_hook` and just deregistered.
         unsafe {
             drop(Box::from_raw(old as *mut WalHookContext));
         }
@@ -99,6 +110,8 @@ unsafe extern "C" fn progress_trampoline(context: *mut std::ffi::c_void) -> std:
     if context.is_null() {
         return 0;
     }
+    // SAFETY: `install_progress_handler` registered a boxed `ProgressContext` that stays live
+    // until cleared or replaced before reclamation.
     let ctx = unsafe { &*context.cast::<ProgressContext>() };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.cb)())) {
         Ok(true) => 1,
@@ -112,9 +125,11 @@ pub(crate) fn install_progress_handler(
     steps: i32,
     cb: Box<dyn Fn() -> bool + Send + 'static>,
 ) {
+    // SAFETY: `conn` is a live `rusqlite::Connection` whose raw handle is not closed here.
     let handle = unsafe { conn.handle() };
     let key = handle as usize;
     let boxed = Box::into_raw(Box::new(ProgressContext { cb }));
+    // SAFETY: `handle` is valid and `boxed` stays valid until cleared or overwritten.
     unsafe {
         rusqlite::ffi::sqlite3_progress_handler(
             handle,
@@ -128,6 +143,7 @@ pub(crate) fn install_progress_handler(
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, boxed as usize);
     if let Some(old) = prev {
+        // SAFETY: `old` was created via `Box::into_raw` and has been replaced in SQLite above.
         unsafe {
             drop(Box::from_raw(old as *mut ProgressContext));
         }
@@ -136,8 +152,10 @@ pub(crate) fn install_progress_handler(
 
 #[cfg(test)]
 pub(crate) fn clear_progress_handler(conn: &rusqlite::Connection) {
+    // SAFETY: `conn` is a live `rusqlite::Connection` whose raw handle is not closed here.
     let handle = unsafe { conn.handle() };
     let key = handle as usize;
+    // SAFETY: Passing `None` and null removes any progress handler on `handle`.
     unsafe {
         rusqlite::ffi::sqlite3_progress_handler(handle, 0, None, std::ptr::null_mut());
     }
@@ -146,6 +164,7 @@ pub(crate) fn clear_progress_handler(conn: &rusqlite::Connection) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
     if let Some(old) = prev {
+        // SAFETY: `old` was created via `Box::into_raw` in `install_progress_handler` and just deregistered.
         unsafe {
             drop(Box::from_raw(old as *mut ProgressContext));
         }
@@ -163,6 +182,7 @@ pub(crate) fn count_statements<T>(conn: &rusqlite::Connection, f: impl FnOnce() 
         _: *mut std::ffi::c_void,
     ) -> std::ffi::c_int {
         if trace_type == rusqlite::ffi::SQLITE_TRACE_STMT && !ctx.is_null() {
+            // SAFETY: `ctx` points to the stack `AtomicU64` which outlives `TraceGuard` (which clears the hook on drop).
             let counter = unsafe { &*ctx.cast::<AtomicU64>() };
             counter.fetch_add(1, Ordering::Relaxed);
         }
@@ -172,6 +192,7 @@ pub(crate) fn count_statements<T>(conn: &rusqlite::Connection, f: impl FnOnce() 
     struct TraceGuard<'a>(&'a rusqlite::Connection);
     impl Drop for TraceGuard<'_> {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is still live; clearing trace hook ensures `counter` is not referenced after return or unwind.
             unsafe {
                 rusqlite::ffi::sqlite3_trace_v2(self.0.handle(), 0, None, std::ptr::null_mut());
             }
@@ -180,6 +201,7 @@ pub(crate) fn count_statements<T>(conn: &rusqlite::Connection, f: impl FnOnce() 
 
     let counter = AtomicU64::new(0);
     let guard = TraceGuard(conn);
+    // SAFETY: `conn` is live and `guard` clears `sqlite3_trace_v2` before `counter` drops (even on panic).
     unsafe {
         rusqlite::ffi::sqlite3_trace_v2(
             conn.handle(),

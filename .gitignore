@@ -1,5 +1,6 @@
 /target/
 /.agmi/
+/.local/
 /.env
 /.env.*
 /config.local.toml

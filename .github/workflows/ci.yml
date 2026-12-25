@@ -633,6 +633,13 @@ jobs:
           head_sha="$(git rev-parse HEAD)"
           vcs_sha="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["git"]["sha1"])' "$extracted/.cargo_vcs_info.json")"
           test "$vcs_sha" = "$head_sha"
+          if [ "${{ needs.plan.outputs.is_tag }}" = "true" ]; then
+            python3 -B tools/ci-helpers.py check-extracted-crate "$extracted" \
+              --version "$version" --require-released-changelog
+          else
+            python3 -B tools/ci-helpers.py check-extracted-crate "$extracted" \
+              --version "$version"
+          fi
 
           # Build and install the extracted crate first so I/O-bound lifecycle
           # smoke scenarios run in parallel with libtest compilation and rustdoc.
@@ -651,13 +658,16 @@ jobs:
           python3 -B tests/lifecycle_smoke.py "$installed" --scenario prompt &
           pid_prompt=$!
 
-          # Capture the exact extracted-crate libtest executable for updater-verify (zero 4th compile).
+          # Capture the exact extracted-crate libtest executable for updater-verify and
+          # execute all four shipped integration test targets directly from the unpacked .crate.
           libtest_json="$package_root/libtest-artifacts.jsonl"
           cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked --lib --no-run \
             --target-dir "$crate_target" --message-format=json > "$libtest_json"
           libtest_exe="$(python3 -B tools/ci-helpers.py extract-test-bin "$libtest_json" agmi --kind lib)"
           install -m 0755 "$libtest_exe" "$package_root/updater-libtest"
           libtest_sha="$(sha256sum "$package_root/updater-libtest" | cut -d ' ' -f 1)"
+          cargo +1.96.0 test --manifest-path "$extracted/Cargo.toml" --locked \
+            --target-dir "$crate_target" --test cli --test epoch --test health --test spool_cli
 
           RUSTDOCFLAGS="-D warnings" cargo +1.96.0 doc --locked --lib --no-deps \
             --manifest-path "$extracted/Cargo.toml" --target-dir "$crate_target"

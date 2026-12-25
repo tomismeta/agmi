@@ -22,6 +22,7 @@ fn c_os(value: &OsStr) -> io::Result<CString> {
 #[cfg(unix)]
 pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
     let cpath = c_os(path.as_os_str())?;
+    // SAFETY: `cpath` is a valid NUL-terminated path and no mode argument is required without `O_CREAT`.
     let fd = unsafe {
         libc::open(
             cpath.as_ptr(),
@@ -31,12 +32,14 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly opened owned file descriptor from `libc::open`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(unix)]
 pub(crate) fn openat_dir_nofollow(dir: &File, name: &OsStr) -> io::Result<File> {
     let cname = c_os(name)?;
+    // SAFETY: `dir` is an open directory fd and `cname` is a NUL-terminated entry name; `O_CREAT` is unset.
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
@@ -47,6 +50,7 @@ pub(crate) fn openat_dir_nofollow(dir: &File, name: &OsStr) -> io::Result<File> 
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly opened owned file descriptor from `libc::openat`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -57,10 +61,12 @@ pub(crate) fn openat_nofollow_rdonly(dir: &File, name: &OsStr, nonblock: bool) -
     if nonblock {
         flags |= libc::O_NONBLOCK;
     }
+    // SAFETY: `dir` is an open directory fd and `cname` is a NUL-terminated entry name; `O_CREAT` is unset.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly opened owned file descriptor from `libc::openat`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -78,10 +84,12 @@ pub(crate) fn openat_create_new(
         libc::O_WRONLY
     };
     let flags = access | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir` is an open directory fd, `cname` is NUL-terminated, and variadic mode is passed as `c_uint`.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode as libc::c_uint) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly created owned file descriptor from `libc::openat`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -91,16 +99,19 @@ pub(crate) fn openat_parent_dir(dir_fd: BorrowedFd<'_>) -> io::Result<File> {
     let parent_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let parent_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a valid borrowed directory fd and `c".."` is a static NUL-terminated C string.
     let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c"..".as_ptr(), parent_flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly opened owned file descriptor from `libc::openat`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(unix)]
 pub(crate) fn mkdirat_mode(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
     let cname = c_os(name)?;
+    // SAFETY: `dir` is an open directory fd and `cname` is a valid NUL-terminated entry name.
     let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), cname.as_ptr(), mode as libc::mode_t) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -112,6 +123,7 @@ pub(crate) fn mkdirat_mode(dir: &File, name: &OsStr, mode: u32) -> io::Result<()
 pub(crate) fn unlink_in_dir(dir: &File, name: &OsStr, remove_dir: bool) -> io::Result<()> {
     let cname = c_os(name)?;
     let flags = if remove_dir { libc::AT_REMOVEDIR } else { 0 };
+    // SAFETY: `dir` is an open directory fd and `cname` is a valid NUL-terminated entry name.
     let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), flags) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -124,6 +136,7 @@ pub(crate) fn rename_in_dir(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<
     let cfrom = c_os(from)?;
     let cto = c_os(to)?;
     let fd = dir.as_raw_fd();
+    // SAFETY: `fd` is an open directory fd and both `cfrom` and `cto` are valid NUL-terminated strings.
     let rc = unsafe { libc::renameat(fd, cfrom.as_ptr(), fd, cto.as_ptr()) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -137,6 +150,7 @@ pub(crate) fn rename_noreplace_in_dir(dir: &File, from: &OsStr, to: &OsStr) -> i
     let cto = c_os(to)?;
     let fd = dir.as_raw_fd();
     #[cfg(target_os = "linux")]
+    // SAFETY: `fd` is an open directory fd and `cfrom`/`cto` are NUL-terminated; matches `renameat2` ABI.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -148,6 +162,7 @@ pub(crate) fn rename_noreplace_in_dir(dir: &File, from: &OsStr, to: &OsStr) -> i
         )
     };
     #[cfg(target_os = "macos")]
+    // SAFETY: `fd` is an open directory fd and `cfrom`/`cto` are NUL-terminated entry names.
     let rc = unsafe {
         libc::renameatx_np(fd, cfrom.as_ptr(), fd, cto.as_ptr(), libc::RENAME_EXCL) as libc::c_long
     };
@@ -182,9 +197,11 @@ fn stat_dev_u64(dev: libc::dev_t) -> u64 {
 #[cfg(unix)]
 pub(crate) fn fstat_identity(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
     let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a valid borrowed descriptor and `stat_buf` is a writable `libc::stat` out-pointer.
     if unsafe { libc::fstat(fd.as_raw_fd(), stat_buf.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fstat` succeeded, so `stat_buf` is fully initialized.
     let stat = unsafe { stat_buf.assume_init() };
     Ok((stat_dev_u64(stat.st_dev), stat.st_ino))
 }
@@ -193,6 +210,7 @@ pub(crate) fn fstat_identity(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
 pub(crate) fn fstatat_identity_nofollow(dir: &File, name: &OsStr) -> io::Result<(u64, u64)> {
     let cname = c_os(name)?;
     let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir` is an open directory fd, `cname` is NUL-terminated, and `stat_buf` is a valid out-pointer.
     if unsafe {
         libc::fstatat(
             dir.as_raw_fd(),
@@ -204,12 +222,14 @@ pub(crate) fn fstatat_identity_nofollow(dir: &File, name: &OsStr) -> io::Result<
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fstatat` succeeded, so `stat_buf` is fully initialized.
     let stat = unsafe { stat_buf.assume_init() };
     Ok((stat_dev_u64(stat.st_dev), stat.st_ino))
 }
 
 #[cfg(unix)]
 pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+    // SAFETY: `file` is an open descriptor owned by the caller for the call duration.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
@@ -223,6 +243,7 @@ pub(crate) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
 
 #[cfg(unix)]
 pub(crate) fn try_lock_shared(file: &File) -> io::Result<bool> {
+    // SAFETY: `file` is an open descriptor owned by the caller for the call duration.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
@@ -237,6 +258,7 @@ pub(crate) fn try_lock_shared(file: &File) -> io::Result<bool> {
 #[cfg(unix)]
 pub(crate) fn lock_exclusive_blocking(file: &File) -> io::Result<()> {
     loop {
+        // SAFETY: `file` is an open descriptor owned by the caller for the call duration.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
             return Ok(());
         }
@@ -262,15 +284,18 @@ pub(crate) fn openat_rdwr_nofollow(
     } else {
         0
     };
+    // SAFETY: `dir` is an open directory fd, `cname` is NUL-terminated, and mode is passed as `c_uint`.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags, mode) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly opened owned file descriptor from `libc::openat`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(unix)]
 pub(crate) fn fchmod_fd(file: &File, mode: u32) -> io::Result<()> {
+    // SAFETY: `file` is an open descriptor owned by the caller.
     if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -289,6 +314,7 @@ pub(crate) fn rename_noreplace_across_dirs(
     let ffd = from_dir.as_raw_fd();
     let tfd = to_dir.as_raw_fd();
     #[cfg(target_os = "linux")]
+    // SAFETY: `ffd`/`tfd` are open directory fds and `cfrom`/`cto` are NUL-terminated; matches `renameat2` ABI.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -300,6 +326,7 @@ pub(crate) fn rename_noreplace_across_dirs(
         )
     };
     #[cfg(target_os = "macos")]
+    // SAFETY: `ffd`/`tfd` are open directory fds and `cfrom`/`cto` are NUL-terminated entry names.
     let rc = unsafe {
         libc::renameatx_np(ffd, cfrom.as_ptr(), tfd, cto.as_ptr(), libc::RENAME_EXCL)
             as libc::c_long
@@ -320,6 +347,7 @@ pub(crate) fn rename_noreplace_across_dirs(
     if !fallback {
         return Err(err);
     }
+    // SAFETY: `ffd`/`tfd` are open directory fds and `cfrom`/`cto` are NUL-terminated entry names.
     if unsafe { libc::linkat(ffd, cfrom.as_ptr(), tfd, cto.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -371,8 +399,9 @@ fn finish_link_rename_fallback(
     from: &std::ffi::CStr,
     sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let source_unlink = (unsafe { libc::unlinkat(from_dir.as_raw_fd(), from.as_ptr(), 0) } != 0)
-        .then(io::Error::last_os_error);
+    // SAFETY: `from_dir` is an open directory fd and `from` is a valid NUL-terminated CStr.
+    let unlink_rc = unsafe { libc::unlinkat(from_dir.as_raw_fd(), from.as_ptr(), 0) };
+    let source_unlink = (unlink_rc != 0).then(io::Error::last_os_error);
     let source_sync = sync(from_dir).err();
     if source_unlink.is_some() || source_sync.is_some() {
         return Err(io::Error::other(LinkedRenameError {
@@ -388,9 +417,11 @@ pub(crate) fn is_local_persistent_fs(dir: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `dir` is an open directory fd and `st` is a valid writable `statfs` out-pointer.
         if unsafe { libc::fstatfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fstatfs` returned 0, so `st` is initialized.
         let f_type = unsafe { st.assume_init().f_type } as u64;
         // Local persistent filesystems allowlist (ext2/3/4, xfs, btrfs, f2fs, zfs, overlayfs).
         Ok(matches!(
@@ -401,9 +432,11 @@ pub(crate) fn is_local_persistent_fs(dir: &File) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
         let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `dir` is an open directory fd and `st` is a valid writable `statfs` out-pointer.
         if unsafe { libc::fstatfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fstatfs` returned 0, so `st` is initialized.
         let st = unsafe { st.assume_init() };
         let name_bytes: Vec<u8> = st
             .f_fstypename
@@ -422,15 +455,18 @@ pub(crate) fn is_local_persistent_fs(dir: &File) -> io::Result<bool> {
 
 #[cfg(unix)]
 pub(crate) fn dup_cloexec(fd: RawFd, min_fd: i32) -> io::Result<File> {
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open fd (or returns -1/EBADF without UB) with integer `min_fd`.
     let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
     if dup < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `dup >= 0` is a freshly duplicated owned file descriptor from `fcntl`.
     Ok(unsafe { File::from_raw_fd(dup) })
 }
 
 #[cfg(unix)]
 pub(crate) fn clear_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `F_SETFD` with 0 is async-signal-safe and clears `FD_CLOEXEC` on an integer fd.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -439,6 +475,7 @@ pub(crate) fn clear_cloexec(fd: RawFd) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn close_raw_fd(fd: RawFd) {
+    // SAFETY: Caller transfers exclusive ownership of the raw fd to be closed once.
     unsafe {
         libc::close(fd);
     }
@@ -446,6 +483,7 @@ pub(crate) fn close_raw_fd(fd: RawFd) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn syncfs(file: &File) -> io::Result<()> {
+    // SAFETY: `file` is an open descriptor owned by the caller.
     if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -455,6 +493,7 @@ pub(crate) fn syncfs(file: &File) -> io::Result<()> {
 #[cfg(all(unix, test))]
 pub(crate) fn mkfifo(path: &Path, mode: u32) -> io::Result<()> {
     let cpath = c_os(path.as_os_str())?;
+    // SAFETY: `cpath` is a valid NUL-terminated path for the call duration.
     if unsafe { libc::mkfifo(cpath.as_ptr(), mode as libc::mode_t) } != 0 {
         return Err(io::Error::last_os_error());
     }

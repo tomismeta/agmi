@@ -723,6 +723,8 @@ mod kani_proofs {
                 RebindStep::Refuse(RefuseReason::LostWitnessUnacknowledged)
             );
         }
+        kani::cover!(obs.binding == BindingState::Absent);
+        kani::cover!(requires_lost_witness_ack(obs));
     }
 
     #[kani::proof]
@@ -753,6 +755,8 @@ mod kani_proofs {
         if !obs.controller_stopped || obs.pending_managed_update {
             assert!(matches!(class, Classification::Refuse(_)));
         }
+        kani::cover!(matches!(class, Classification::Refuse(_)));
+        kani::cover!(matches!(class, Classification::Relocation));
     }
 
     #[kani::proof]
@@ -799,6 +803,8 @@ mod kani_proofs {
             );
             assert!(!is_mutating_step(step));
         }
+        kani::cover!(matches!(class, Classification::Relocation));
+        kani::cover!(matches!(class, Classification::AlreadyBound));
     }
 
     #[kani::proof]
@@ -854,6 +860,8 @@ mod kani_proofs {
         if obs.intent == IntentState::DivergentOrCorrupt {
             assert!(matches!(step, RebindStep::Refuse(_)));
         }
+        kani::cover!(step == RebindStep::CommitJournal);
+        kani::cover!(step == RebindStep::MarkWriter);
     }
 
     #[kani::proof]
@@ -884,6 +892,8 @@ mod kani_proofs {
                 unreachable!("supported state with approval and ack cannot refuse");
             }
         }
+        kani::cover!(s.phase == ProtocolPhase::ReadyToStage);
+        kani::cover!(s.phase == ProtocolPhase::WriterMarked && !verify_ok);
     }
 
     #[kani::proof]
@@ -918,5 +928,7 @@ mod kani_proofs {
         assert!(cur.writer_marked);
         assert!(cur.verified);
         assert!(!cur.intent_durable);
+        kani::cover!(initial.lost_witness && !initial.journal_paused);
+        kani::cover!(!initial.lost_witness && initial.journal_paused);
     }
 }

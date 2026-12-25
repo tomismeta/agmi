@@ -32,10 +32,13 @@ fn hosted_url_policy_enforces_https_or_explicit_loopback_fixture() {
 fn all_production_client_profiles_build() {
     for kind in [
         ClientKind::Hosted,
+        ClientKind::HostedWithConnectTimeout(Duration::from_secs(5)),
         ClientKind::Registration(Duration::from_secs(30)),
+        ClientKind::RegistrationWithConnectTimeout(Duration::from_secs(30), Duration::from_secs(5)),
         ClientKind::PublicReports,
         ClientKind::Release,
         ClientKind::Advisory,
+        ClientKind::SpoolWebhook,
     ] {
         assert!(client(kind).is_ok());
     }

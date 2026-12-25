@@ -1066,5 +1066,57 @@ class TestLiveQualifyGates(unittest.TestCase):
             self.assertEqual(len(confirm_invocations), 1)
 
 
+class TestCheckExtractedCrate(unittest.TestCase):
+    def setUp(self):
+        self.ci_helpers = load_module("ci_helpers", "tools/ci-helpers.py")
+
+    def run_helper(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "tools/ci-helpers.py"), "check-extracted-crate", *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_valid_docs_and_released_changelog_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "docs").mkdir()
+            (root / "docs" / "OPERATIONS.md").write_text("See [README](../README.md).\n", encoding="utf-8")
+            (root / "README.md").write_text(
+                "See [Ops](docs/OPERATIONS.md) and [External](https://example.invalid/doc).\n",
+                encoding="utf-8",
+            )
+            (root / "CHANGELOG.md").write_text("# Changelog\n\n## 0.8.0\n\n- Notes.\n", encoding="utf-8")
+            proc = self.run_helper(str(root), "--version", "0.8.0", "--require-released-changelog")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_rejects_broken_relative_link_and_escape(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "crate"
+            root.mkdir()
+            (root / "README.md").write_text("Broken [missing](docs/RELEASING.md).\n", encoding="utf-8")
+            proc = self.run_helper(str(root))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("missing in crate", proc.stderr)
+
+            (root / "README.md").write_text("Escape [up](../outside.md).\n", encoding="utf-8")
+            proc2 = self.run_helper(str(root))
+            self.assertNotEqual(proc2.returncode, 0)
+            self.assertIn("escapes crate root", proc2.stderr)
+
+    def test_rejects_unreleased_or_mismatched_changelog_on_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "CHANGELOG.md").write_text("# Changelog\n\n## 0.8.0 (unreleased)\n", encoding="utf-8")
+            proc = self.run_helper(str(root), "--version", "0.8.0", "--require-released-changelog")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("unreleased", proc.stderr)
+
+            (root / "CHANGELOG.md").write_text("# Changelog\n\n## 0.7.1\n", encoding="utf-8")
+            proc2 = self.run_helper(str(root), "--version", "0.8.0", "--require-released-changelog")
+            self.assertNotEqual(proc2.returncode, 0)
+            self.assertIn("## 0.8.0", proc2.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1587,7 +1587,7 @@ upload and do not publish a placeholder.
    public assets re-verify cleanly, and promotion is explicitly approved by the
    operator, mark the verified GitHub release **`--latest`** (`gh release edit
    vX.Y.Z --latest`). Confirm `/releases/latest` names that tag and that all six
-   asset digests are unchanged. (See [docs/RELEASING.md](RELEASING.md) for the
+   asset digests are unchanged. (See [docs/RELEASING.md](https://github.com/tomismeta/agmi/blob/main/docs/RELEASING.md) for the
    complete end-to-end release and key-rotation runbook.)
 
 If only GitHub is available, say so and retry only the missing registry step.

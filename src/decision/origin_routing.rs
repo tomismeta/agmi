@@ -435,6 +435,8 @@ mod kani_proofs {
             assert!(guard.effect_cutoff_valid);
             assert!(can_take_next_origin(budget));
         }
+        kani::cover!(d == Disposition::AdvanceOrigin);
+        kani::cover!(d == Disposition::Stop);
     }
 
     #[kani::proof]
@@ -455,17 +457,21 @@ mod kani_proofs {
             decide_step(kind, AttemptOutcome::PostSendOrBodyFailure, guard, budget),
             Disposition::Stop
         );
+        kani::cover!(kind == RequestKind::Read);
+        kani::cover!(kind == RequestKind::Effect);
     }
 
     #[kani::proof]
     fn or_budget_bounds() {
         let b = any_valid_budget();
-        if let Some(next) = take_next_origin(b) {
+        let next = take_next_origin(b);
+        if let Some(next) = next {
             assert!(next.visited_origins <= next.origin_count);
             assert!(next.attempts_used <= next.max_attempts);
             assert!(next.max_attempts <= MAX_ATTEMPTS_CAP);
         }
-        if let Some(after_stale) = claim_stale_socket_retry(b) {
+        let after_stale = claim_stale_socket_retry(b);
+        if let Some(after_stale) = after_stale {
             assert!(after_stale.stale_retry_used);
             assert!(after_stale.attempts_used <= after_stale.max_attempts);
             assert!(
@@ -475,6 +481,8 @@ mod kani_proofs {
             // Second stale retry in the same logical request is always refused.
             assert!(claim_stale_socket_retry(after_stale).is_none());
         }
+        kani::cover!(next.is_some());
+        kani::cover!(after_stale.is_some());
     }
 
     #[kani::proof]
@@ -484,6 +492,13 @@ mod kani_proofs {
         let current_gen: u64 = kani::any();
         let pending: u64 = kani::any();
         kani::assume(token_gen <= current_gen);
+        kani::cover!(fence_allows(
+            token_gen,
+            token_eligible,
+            current_gen,
+            pending
+        ));
+        kani::cover!(current_gen == u64::MAX);
 
         // Full u64 domain (including u64::MAX - 1 and u64::MAX): note + ack vetoes prior token.
         let (g1, p1) = fence_note_restriction(current_gen, pending);
@@ -529,6 +544,8 @@ mod kani_proofs {
             assert_eq!(restored.preferred, 0);
             assert!(!restored.probe_in_flight);
         }
+        kani::cover!(r1.claimed_probe);
+        kani::cover!(!r1.claimed_probe);
     }
 
     #[kani::proof]
@@ -562,5 +579,7 @@ mod kani_proofs {
             assert_eq!(no_sticky.preferred, 0);
             assert!(!no_sticky.sticky_active);
         }
+        kani::cover!(s.generation > 0);
+        kani::cover!(s.preferred == 0 && !s.sticky_active);
     }
 }

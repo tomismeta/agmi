@@ -161,15 +161,23 @@ def main():
     with contextlib.redirect_stdout(sys.stderr):
         from hermes_cli.runtime_provider import resolve_runtime_provider
         from run_agent import AIAgent
-        from hermes_state import SessionDB
         required = {"skip_context_files", "skip_memory", "skip_background_review",
                     "fallback_model", "enabled_toolsets", "run_budget_seconds",
-                    "session_db", "session_id", "side_agent", "cwd", "requested_provider"}
+                    "session_id", "side_agent", "cwd", "requested_provider"}
         agent_params = set(inspect.signature(AIAgent).parameters)
         if not required <= agent_params:
             raise RuntimeError("unsupported Hermes embedding isolation API")
         if not {"system_message", "task_id"} <= set(inspect.signature(AIAgent.run_conversation).parameters):
             raise RuntimeError("unsupported Hermes policy or turn identity API")
+        use_modern_persistence = "persistence" in agent_params
+        if use_modern_persistence:
+            from persistence_assembly import open_persistence, profile_scope
+            if not callable(open_persistence) or not callable(profile_scope):
+                raise RuntimeError("unsupported Hermes persistence assembly API")
+        elif "session_db" in agent_params:
+            from hermes_state import SessionDB
+        else:
+            raise RuntimeError("unsupported Hermes persistence API")
         raw_provider = payload.get("provider")
         if raw_provider is None:
             requested_provider = "openai-codex"
@@ -236,7 +244,14 @@ def main():
         )
         if overrides is not None:
             extra_agent_kwargs["request_overrides"] = overrides
-        db = SessionDB(Path.cwd() / "session.db")
+        if use_modern_persistence:
+            db = open_persistence(profile_scope(home=Path.cwd()), eager=True)
+            extra_agent_kwargs["persistence"] = db
+            if "session_db" in agent_params:
+                extra_agent_kwargs["session_db"] = db
+        else:
+            db = SessionDB(Path.cwd() / "state.db")
+            extra_agent_kwargs["session_db"] = db
         agent = None
         try:
             agent = AIAgent(
@@ -247,7 +262,7 @@ def main():
                 reasoning_config=reasoning_cfg,
                 quiet_mode=True, save_trajectories=False, verbose_logging=False,
                 skip_context_files=True, skip_memory=True, skip_background_review=True,
-                session_db=db, session_id=invocation_id, side_agent=True, platform="subagent", cwd=os.getcwd(),
+                session_id=invocation_id, side_agent=True, platform="subagent", cwd=os.getcwd(),
                 ephemeral_system_prompt=ephemeral_policy, **extra_agent_kwargs)
             for attribute in ("compression_enabled", "codex_responses_native_compaction", "_skip_mcp_refresh"):
                 if not hasattr(agent, attribute):
@@ -292,9 +307,11 @@ def main():
             validate_turn(agent, result, invocation_id, payload["prompt"], output)
             envelope = {**REPORTED, "output": output}
         finally:
-            if agent is not None:
-                agent.close()
-            db.close()
+            try:
+                if agent is not None:
+                    agent.close()
+            finally:
+                db.close()
     print(json.dumps(envelope, ensure_ascii=True))
 
 

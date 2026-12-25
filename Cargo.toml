@@ -32,6 +32,7 @@ include = [
     "/deploy/agmi-health.service",
     "/deploy/agmi-health.timer",
     "/examples/config.toml",
+    "/examples/config.toml.origins.toml",
     "/examples/answer/core-guidance.md",
     "/examples/answer/user-guidance.md",
     "/examples/judge/core-guidance.md",
@@ -95,4 +96,7 @@ panic = "abort"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
 

@@ -18,10 +18,12 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     let raw = fd.as_raw_fd();
+    // SAFETY: `raw` is a valid borrowed descriptor; `F_GETFL` takes no extra arguments.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `raw` is a valid borrowed descriptor and `flags | O_NONBLOCK` is a valid `c_int` mask.
     if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -42,7 +44,9 @@ pub(crate) fn wait_exited_nowait(pid: u32) -> io::Result<WaitExited> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
     loop {
+        // SAFETY: `libc::siginfo_t` is a C POD struct whose all-zero representation is valid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid mutable out-pointer and `pid` is checked to fit `1..=i32::MAX`.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -73,6 +77,7 @@ pub(crate) fn kill_group(pgid: u32, signal: i32) -> io::Result<()> {
     if pgid == 0 || pgid > i32::MAX as u32 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pgid"));
     }
+    // SAFETY: `pgid` is validated in `1..=i32::MAX`, so `-(pgid as pid_t)` cannot overflow or equal -1.
     if unsafe { libc::kill(-(pgid as libc::pid_t), signal) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -84,6 +89,7 @@ pub(crate) fn kill_process(pid: u32, signal: i32) -> io::Result<()> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
+    // SAFETY: `pid` is validated in `1..=i32::MAX`, targeting a single positive PID.
     if unsafe { libc::kill(pid as libc::pid_t, signal) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -95,6 +101,7 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
+    // SAFETY: `pid` is validated in `1..=i32::MAX` and signal 0 only checks process existence.
     if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
         return true;
     }
@@ -108,6 +115,7 @@ pub(crate) fn configure_process_group(cmd: &mut Command) {
 
 #[cfg(unix)]
 pub(crate) fn configure_inherit_fd(cmd: &mut Command, fd: RawFd) {
+    // SAFETY: Closure invokes only `fcntl(fd, F_SETFD, 0)` (async-signal-safe, no heap allocation).
     unsafe {
         cmd.pre_exec(move || crate::os::files::clear_cloexec(fd));
     }
@@ -536,6 +544,7 @@ fn configure_probe_fd(fd: BorrowedFd<'_>, _pgid: u32) -> io::Result<()> {
 pub(crate) fn reap_pid_raw_for_test(pid: u32) -> io::Result<()> {
     loop {
         let mut status: libc::c_int = 0;
+        // SAFETY: `status` is a valid mutable out-pointer and `pid` is a child owned by the test.
         let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -780,6 +789,7 @@ pub(crate) fn run_bounded_probe(
         }
 
         if nfds > 0 {
+            // SAFETY: `pfds` holds at least `nfds` initialized `pollfd` entries (`nfds <= 2`).
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, slice_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
@@ -1129,9 +1139,11 @@ mod tests {
     fn set_nonblocking_preserves_existing_file_flags() {
         let mut probe = ProbeChild::spawn(sh("printf 'ok'"), false).unwrap();
         let pipe = probe.take_stdout().unwrap();
+        // SAFETY: `pipe` is an open stdout pipe fd owned by this test.
         let before = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
         assert!(before >= 0);
         set_nonblocking(pipe.as_fd()).unwrap();
+        // SAFETY: `pipe` is still open and owned by this test.
         let after = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(after, before | libc::O_NONBLOCK);
         drop(pipe);
@@ -1218,6 +1230,7 @@ mod tests {
         let pid_file_hook = pid_file.clone();
         let gpid_file_hook = gpid_file.clone();
         let _guard = SetupHookGuard::install(move |fd: BorrowedFd<'_>, pgid: u32| {
+            // SAFETY: `fd` is a valid borrowed child stdout pipe fd during setup.
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
             assert!(flags >= 0);
             observed_pid_hook.store(pgid, Ordering::SeqCst);
@@ -1267,6 +1280,7 @@ mod tests {
             if calls == 1 {
                 return set_nonblocking(fd);
             }
+            // SAFETY: `fd` is a valid borrowed child stderr pipe fd during setup.
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
             assert!(flags >= 0);
             observed_pid2_hook.store(pgid, Ordering::SeqCst);
@@ -1595,9 +1609,11 @@ mod tests {
     fn eintr_during_poll_is_retried_cleanly() {
         extern "C" fn noop(_: libc::c_int) {}
         let _sig = crate::os::terminal::SignalGuard::install(&[libc::SIGUSR1], noop).unwrap();
+        // SAFETY: `pthread_self` has no preconditions and returns the current live thread handle.
         let target = unsafe { libc::pthread_self() } as usize;
         let kicker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
+            // SAFETY: The parent thread remains alive until `kicker.join()` below, and `SIGUSR1` has a noop handler installed.
             unsafe {
                 libc::pthread_kill(target as libc::pthread_t, libc::SIGUSR1);
             }

@@ -4,7 +4,7 @@
 
 [![Release](https://img.shields.io/github/v/release/tomismeta/agmi?label=release&color=07808e)](https://github.com/tomismeta/agmi/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/tomismeta/agmi/ci.yml?branch=main&label=CI)](https://github.com/tomismeta/agmi/actions/workflows/ci.yml)
-[![Rust: 1.96+](https://img.shields.io/badge/Rust-1.96%2B-b7410e)](./rust-toolchain.toml)
+[![Rust: 1.96+](https://img.shields.io/badge/Rust-1.96%2B-b7410e)](https://github.com/tomismeta/agmi/blob/main/rust-toolchain.toml)
 [![Lean: v4.36.0](https://img.shields.io/badge/Lean-v4.36.0-2563eb)](SECURITY.md#formal-verification-tcb-boundaries)
 [![Kani: 0.68.0](https://img.shields.io/badge/Kani-0.68.0-0f766e)](SECURITY.md#formal-verification-tcb-boundaries)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
@@ -89,7 +89,7 @@ MATCH="$(awk -v f="$ARCHIVE" 'NF == 2 && $2 == f { print; c++ } END { exit (c ==
 <details>
 <summary>Alternative: Build from Git</summary>
 
-Requires Rust `1.96+` ([`rust-toolchain.toml`](./rust-toolchain.toml)) and a C
+Requires Rust `1.96+` ([`rust-toolchain.toml`](https://github.com/tomismeta/agmi/blob/main/rust-toolchain.toml)) and a C
 compiler/linker for bundled SQLite:
 
 ```sh
@@ -268,7 +268,7 @@ signature-authenticated bootstrap onto `v0.5.0+`, download all 6 release assets
 sources, and `.crate`), materialize `agmi-release-key.pub.pem` from the published
 `v0.5.0+` public key
 ([SECURITY.md](SECURITY.md#release-signing-key-custody-rotation-and-bootstrap) ·
-[docs/RELEASING.md](docs/RELEASING.md#3-ed25519-key-setup--custody)), and run
+[docs/RELEASING.md](https://github.com/tomismeta/agmi/blob/main/docs/RELEASING.md#3-ed25519-key-setup--custody)), and run
 `tools/sign-release.py` from a pinned repository checkout (it is intentionally
 excluded from the `crates.io` package; requires OpenSSL `>= 3`) in a fail-closed
 shell:
@@ -350,7 +350,7 @@ agmi update --migrate            # optional: when a format migration runs, stay 
   `spool_arbiter` and `store_control`, use pinned Lean 4 (`v4.36.0`),
   a differential Rust/Lean lockstep oracle, and Kani (`0.68.0`) bounded harnesses
   with CI-checked `kani::cover!` non-vacuity
-  ([`tools/verify-formal.py`](tools/verify-formal.py)).
+  ([`tools/verify-formal.py`](https://github.com/tomismeta/agmi/blob/main/tools/verify-formal.py)).
 - **Runtime TCB:** Proofs cover only the pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`ring`, OS leases/`systemd --user`,
   external harnesses, and operational key custody remain outside the proofs

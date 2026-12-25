@@ -3160,28 +3160,8 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
         .unwrap();
     assert!(init_pause.status.success(), "{init_pause:?}");
 
-    // W5C-15: resolve real OS passwd home (never `$HOME`) via libc::getpwuid_r.
-    let home = {
-        use std::ffi::CStr;
-        use std::os::unix::ffi::OsStrExt;
-        let uid = unsafe { libc::geteuid() };
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut buf = vec![0u8; 4096];
-        let mut res: *mut libc::passwd = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut res,
-            )
-        };
-        assert_eq!(rc, 0, "getpwuid_r failed");
-        assert!(!res.is_null(), "passwd entry missing for euid {uid}");
-        let pw_dir = unsafe { CStr::from_ptr((*res).pw_dir) };
-        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(pw_dir.to_bytes()))
-    };
+    // W5C-15: resolve real OS passwd home (never `$HOME`) via checked helper.
+    let home = real_passwd_home();
     let lock_dir = home.join(".agmi-account-locks");
     let key = {
         use sha2::{Digest, Sha256};
@@ -3676,28 +3656,7 @@ fn w5e_portable_root_flag_end_to_end_config_spool_rebind_and_guards() {
     assert!(!root.join(".agmi-account-locks").exists());
 
     // Resolve real passwd home for lock cleanup.
-    let home = {
-        use std::ffi::CStr;
-        use std::os::unix::ffi::OsStrExt;
-        let uid = unsafe { libc::geteuid() };
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut buf = vec![0u8; 4096];
-        let mut res: *mut libc::passwd = std::ptr::null_mut();
-        assert_eq!(
-            unsafe {
-                libc::getpwuid_r(
-                    uid,
-                    pwd.as_mut_ptr(),
-                    buf.as_mut_ptr().cast::<libc::c_char>(),
-                    buf.len(),
-                    &mut res,
-                )
-            },
-            0
-        );
-        let pw_dir = unsafe { CStr::from_ptr((*res).pw_dir) };
-        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(pw_dir.to_bytes()))
-    };
+    let home = real_passwd_home();
     let lock_dir = home.join(".agmi-account-locks");
     let key = {
         use sha2::{Digest, Sha256};
@@ -3916,4 +3875,157 @@ fn w5e_r1_selector_exclusivity_symlink_root_ephemeral_utf8_and_parser_diagnostic
         odve["error"]["details"]["expected_subcommands"],
         serde_json::json!(["list"])
     );
+}
+
+fn real_passwd_home() -> std::path::PathBuf {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: `geteuid` takes no pointers and has no failure modes.
+    let uid = unsafe { libc::geteuid() };
+    let mut cap = 16_384_usize;
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0_u8; cap];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf` (with its exact byte length), and `res` are valid writable pointers.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE {
+            assert!(cap < 1_048_576, "getpwuid_r buffer exceeded 1 MiB");
+            cap *= 2;
+            continue;
+        }
+        assert_eq!(rc, 0, "getpwuid_r failed with errno {rc}");
+        assert!(!res.is_null(), "passwd entry missing for euid {uid}");
+        // SAFETY: `getpwuid_r` succeeded with non-null `res`, initializing `pwd`.
+        let record = unsafe { pwd.assume_init() };
+        assert!(
+            !record.pw_dir.is_null(),
+            "passwd entry for euid {uid} has null pw_dir"
+        );
+        // SAFETY: `record.pw_dir` is non-null and points to a NUL-terminated string inside live `buf`.
+        let pw_dir = unsafe { CStr::from_ptr(record.pw_dir) };
+        return std::path::PathBuf::from(std::ffi::OsStr::from_bytes(pw_dir.to_bytes()));
+    }
+}
+
+#[test]
+fn credential_sentinel_never_leaks_across_cli_sinks() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    const SENTINEL: &str = "pk_test_sentinel_9f3a7c2e4b8d1065_never_emit";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("box");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let key_path = root.join("credential.key");
+    fs::write(&key_path, format!("{SENTINEL}\n")).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let cfg_path = root.join("config.toml");
+    let state_dir = root.join("state");
+    let chain = format!("sentinel-chain-{}", std::process::id());
+    let address = format!("poa1{}", "b".repeat(32));
+    let mut cfg = agmi::config::Config::default();
+    cfg.state_dir = state_dir.clone();
+    cfg.network.base_url = "https://minepoa.com".into();
+    cfg.network.trusted_origins = vec!["https://minepoa.com".into()];
+    cfg.network.chain = chain.clone();
+    cfg.network.address = address.clone();
+    cfg.network.credential_file = key_path.clone();
+    let cfg_toml = toml::to_string(&cfg).unwrap();
+    fs::write(&cfg_path, cfg_toml).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let lock_dir = real_passwd_home().join(".agmi-account-locks");
+    let lock_key = {
+        let mut h = Sha256::new();
+        h.update(format!("{chain}\n{address}").as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let cleanup_locks = || {
+        if let Ok(entries) = fs::read_dir(&lock_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&lock_key) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    };
+
+    let commands: &[&[&str]] = &[
+        &["config", "check"],
+        &["--json", "config", "check"],
+        &["config", "show"],
+        &["--json", "config", "show"],
+        &["pause"],
+        &["--json", "pause"],
+        &["status"],
+        &["--json", "status"],
+        &["--json", "status", "--verbose"],
+        &["health"],
+        &["health", "--summary"],
+        &["--json", "health"],
+        &["doctor"],
+        &["--json", "doctor"],
+        &["reads"],
+        &["--json", "reads"],
+        &["logs"],
+        &["--json", "logs"],
+        &["epoch"],
+        &["--json", "epoch"],
+        &["recover", "triage"],
+        &["--json", "recover", "triage"],
+        &["resume"],
+        &["--json", "pause"],
+    ];
+
+    for args in commands {
+        let out = binary()
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(*args)
+            .output()
+            .unwrap();
+        let needle = SENTINEL.as_bytes();
+        assert!(
+            !out.stdout.windows(needle.len()).any(|w| w == needle),
+            "credential sentinel leaked on stdout for {args:?}"
+        );
+        assert!(
+            !out.stderr.windows(needle.len()).any(|w| w == needle),
+            "credential sentinel leaked on stderr for {args:?}"
+        );
+    }
+
+    if state_dir.is_dir() {
+        let needle = SENTINEL.as_bytes();
+        let mut stack = vec![state_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        !bytes.windows(needle.len()).any(|w| w == needle),
+                        "credential sentinel leaked into state artifact {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    cleanup_locks();
 }

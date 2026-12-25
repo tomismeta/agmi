@@ -340,10 +340,10 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
     }
 )
 
-# Exact number of Kani harnesses containing `kani::cover!` statements (all kernels except
-# `origin_routing` and `rebind`). Kani 0.68.0 `--output-format terse` emits one
+# Exact number of Kani harnesses containing `kani::cover!` statements (all 83 harnesses across
+# all 13 kernels). Kani 0.68.0 `--output-format terse` emits one
 # `** X of Y cover properties satisfied` line per harness that declares cover properties.
-EXPECTED_KANI_COVER_SUMMARIES = 71
+EXPECTED_KANI_COVER_SUMMARIES = 83
 KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 

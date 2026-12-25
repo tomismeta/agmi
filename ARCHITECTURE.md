@@ -143,7 +143,7 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 
 - **Security model, trust boundaries & formal TCB:** [SECURITY.md](SECURITY.md)
 - **Operating guide, configuration & recovery:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
-- **Release signing, qualification & key rotation:** [docs/RELEASING.md](docs/RELEASING.md)
-- **Authoritative Lean 4 & Kani inventory:** [tools/verify-formal.py](tools/verify-formal.py)
+- **Release signing, qualification & key rotation:** [docs/RELEASING.md](https://github.com/tomismeta/agmi/blob/main/docs/RELEASING.md)
+- **Authoritative Lean 4 & Kani inventory:** [tools/verify-formal.py](https://github.com/tomismeta/agmi/blob/main/tools/verify-formal.py)
 - **Reference protocol:** `https://minepoa.com/go.md` and `https://minepoa.com/openapi.yaml`
   (live responses are classified conservatively wherever prose, schemas, and server behavior diverge).

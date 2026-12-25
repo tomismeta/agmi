@@ -49,11 +49,34 @@ def resolve_runtime_provider(**kwargs):
     runtime.update(SETTINGS.get('runtime', {}))
     return runtime
 '''
+HERMES_PERSISTENCE = '''from pathlib import Path
+from fixture_support import record
+
+class ProfileScope:
+    def __init__(self, home):
+        self.home = Path(home)
+
+class PersistenceHandle:
+    def __init__(self, path):
+        self.path = str(path)
+    def close(self):
+        record('db_close')
+
+def profile_scope(*, home):
+    return ProfileScope(home=home)
+
+def open_persistence(scope, *, eager=False):
+    if not isinstance(scope, ProfileScope):
+        raise TypeError('expected ProfileScope')
+    path = scope.home / 'state.db'
+    record('db_open', path=str(path), eager=eager, api='persistence_assembly')
+    return PersistenceHandle(path)
+'''
 HERMES_DB = '''from fixture_support import record
 class SessionDB:
     def __init__(self, path):
         self.path = str(path)
-        record('db_open', path=self.path)
+        record('db_open', path=self.path, api='hermes_state')
     def close(self):
         record('db_close')
 '''
@@ -63,12 +86,14 @@ from fixture_support import ROOT, SETTINGS, record
 
 class AIAgent:
     def __init__(self, *, skip_context_files, skip_memory, skip_background_review,
-                 fallback_model, enabled_toolsets, run_budget_seconds, session_db,
-                 side_agent, cwd, requested_provider, session_id, **kwargs):
+                 fallback_model, enabled_toolsets, run_budget_seconds, session_db=None,
+                 persistence=None, side_agent, cwd, requested_provider, session_id, **kwargs):
         record('construct', skip_context_files=skip_context_files, skip_memory=skip_memory,
                skip_background_review=skip_background_review, fallback_model=fallback_model,
                enabled_toolsets=enabled_toolsets, run_budget_seconds=run_budget_seconds,
-               session_db=session_db.path, side_agent=side_agent, cwd=cwd,
+               session_db=None if session_db is None else session_db.path,
+               persistence=None if persistence is None else persistence.path,
+               side_agent=side_agent, cwd=cwd,
                requested_provider=requested_provider, session_id=session_id, **kwargs)
         if SETTINGS['case'] == 'constructor_exception':
             raise RuntimeError(SETTINGS['secret'])
@@ -185,7 +210,29 @@ class AIAgent:
 
     def close(self):
         record('agent_close')
+        if SETTINGS['case'] == 'agent_close_exception':
+            raise RuntimeError(SETTINGS['secret'])
 '''
+
+HERMES_LEGACY_AGENT = HERMES_AGENT.replace(
+    '                 fallback_model, enabled_toolsets, run_budget_seconds, session_db=None,\n'
+    '                 persistence=None, side_agent, cwd, requested_provider, session_id, **kwargs):',
+    '                 fallback_model, enabled_toolsets, run_budget_seconds, session_db,\n'
+    '                 side_agent, cwd, requested_provider, session_id, **kwargs):'
+).replace(
+    "               persistence=None if persistence is None else persistence.path,\n",
+    ""
+)
+
+HERMES_PERSISTENCE_ONLY_AGENT = HERMES_AGENT.replace(
+    '                 fallback_model, enabled_toolsets, run_budget_seconds, session_db=None,\n'
+    '                 persistence=None, side_agent, cwd, requested_provider, session_id, **kwargs):',
+    '                 fallback_model, enabled_toolsets, run_budget_seconds,\n'
+    '                 persistence, side_agent, cwd, requested_provider, session_id, **kwargs):'
+).replace(
+    "               session_db=None if session_db is None else session_db.path,\n",
+    ""
+)
 
 GATEWAY = '''import { readFileSync, appendFileSync } from 'node:fs';
 const root = new URL('../../', import.meta.url);
@@ -193,6 +240,10 @@ Date.now = () => Number(process.env.FIXTURE_GATEWAY_NOW_MS);
 export async function callGatewayFromCli(...args) {
   const expected = JSON.parse(readFileSync(new URL('expected.json', root), 'utf8'));
   appendFileSync(new URL('trace.jsonl', root), JSON.stringify(args) + '\\n');
+  if (args[2]?.sessionEffects === 'internal'
+      && (args[3]?.mode !== 'backend' || args[3]?.clientName !== 'gateway-client')) {
+    throw new Error('INVALID_REQUEST: internal session-effect controls are reserved for backend callers');
+  }
   if (args[2].message !== (expected.expected_message ?? expected.prompt)) throw new Error('message changed');
   if (args[2].idempotencyKey !== expected.invocation_id) throw new Error('invocation changed');
   console.log('native diagnostic stays off stdout');
@@ -232,7 +283,7 @@ class HermesContract(unittest.TestCase):
             "from fixture_support import record\nrecord('bootstrap')\n"
             "print('native diagnostic stays off stdout')\n")
         (self.native / 'hermes_cli/runtime_provider.py').write_text(HERMES_PROVIDER)
-        (self.native / 'hermes_state.py').write_text(HERMES_DB)
+        (self.native / 'persistence_assembly.py').write_text(HERMES_PERSISTENCE)
         (self.native / 'run_agent.py').write_text(HERMES_AGENT)
         self.payload = dict(model='fixture-model', reasoning='high', timeout_seconds=13,
                             hermes_api_url='https://native.invalid/codex',
@@ -270,6 +321,8 @@ class HermesContract(unittest.TestCase):
         self.assertEqual([e['event'] for e in events],
                          ['bootstrap', 'resolve', 'db_open', 'construct', 'run', 'agent_close', 'db_close'])
         self.assertEqual(events[1], dict(event='resolve', requested='openai-codex', target_model='fixture-model'))
+        self.assertEqual(events[2], dict(
+            event='db_open', path=str(self.cwd / 'state.db'), eager=True, api='persistence_assembly'))
         self.assertEqual(events[3], dict(
             event='construct', model='fixture-model', provider='openai-codex',
             requested_provider='openai-codex', api_mode='codex_responses',
@@ -278,11 +331,13 @@ class HermesContract(unittest.TestCase):
             max_iterations=1, run_budget_seconds=13, reasoning_config={'enabled': True, 'effort': 'high'},
             quiet_mode=True, save_trajectories=False, verbose_logging=False,
             skip_context_files=True, skip_memory=True, skip_background_review=True,
-            session_db=str(self.cwd / 'session.db'), side_agent=True, platform='subagent',
+            session_db=str(self.cwd / 'state.db'), persistence=str(self.cwd / 'state.db'),
+            side_agent=True, platform='subagent',
             cwd=str(self.cwd), session_id=INVOCATION_A,
             ephemeral_system_prompt=(
                 'No tools or external actions. Return only the requested JSON artifact.\n\n'
                 + self.payload['policy'])))
+        self.assertFalse((self.root / 'state.db').exists())
         self.assertEqual(events[4], dict(
             event='run', message=self.payload['prompt'], system_message=self.payload['policy'],
             task_id=INVOCATION_A,
@@ -417,6 +472,8 @@ class HermesContract(unittest.TestCase):
     def test_hermes_bootstrap_reexec_preserves_stdin_and_failure_refuses_cleanly(self):
         orig_bootstrap = (self.native / 'hermes_bootstrap.py').read_text()
         marker = self.root / 'reexec-once'
+        bridge_copy = self.root / 'bridge-under-test.py'
+        bridge_copy.write_text(SOURCES['hermes'])
         try:
             # Simulate hermes_cli/venv_sync.py calling os.execv() inside hermes_bootstrap
             # before main() reads stdin. Re-exec'd child must still receive full JSON stdin.
@@ -426,7 +483,7 @@ class HermesContract(unittest.TestCase):
                 f"if not marker.exists():\n"
                 f"    marker.write_text('1')\n"
                 f"    record('reexec')\n"
-                f"    os.execv(sys.executable, [sys.executable, '-I', '-c', open({str(REPO / 'adapters/hermes.py')!r}).read(), sys.argv[1]])\n"
+                f"    os.execv(sys.executable, [sys.executable, '-I', '-c', open({str(bridge_copy)!r}).read(), sys.argv[1]])\n"
                 f"record('bootstrap')\n"
             )
             result, events = self.invoke()
@@ -463,11 +520,58 @@ class HermesContract(unittest.TestCase):
                 self.assert_prelaunch_refusal(result, code)
                 self.assertEqual([e['event'] for e in events], ['bootstrap', 'resolve'])
 
+    def test_legacy_session_db_fallback_and_modern_persistence_boundaries(self):
+        # 1. Legacy Hermes (no `persistence` parameter) falls back to isolated SessionDB under cwd.
+        shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
+        (self.native / 'persistence_assembly.py').unlink()
+        (self.native / 'hermes_state.py').write_text(HERMES_DB)
+        (self.native / 'run_agent.py').write_text(HERMES_LEGACY_AGENT)
+        legacy_res, legacy_events = self.invoke()
+        self.assertEqual(legacy_res.returncode, 0, legacy_res.stderr)
+        self.assertEqual(json.loads(legacy_res.stdout)['output'], FINAL)
+        self.assertEqual([e['event'] for e in legacy_events],
+                         ['bootstrap', 'resolve', 'db_open', 'construct', 'run', 'agent_close', 'db_close'])
+        self.assertEqual(legacy_events[2], dict(
+            event='db_open', path=str(self.cwd / 'state.db'), api='hermes_state'))
+        self.assertEqual(legacy_events[3]['session_db'], str(self.cwd / 'state.db'))
+        self.assertNotIn('persistence', legacy_events[3])
+        self.assertFalse((self.root / 'state.db').exists())
+
+        # 2. Modern Hermes advertising `persistence` WITHOUT `persistence_assembly` fails closed before auth/run.
+        shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
+        (self.native / 'run_agent.py').write_text(HERMES_AGENT)
+        fail_res, fail_events = self.invoke()
+        self.assert_prelaunch_refusal(fail_res, 78)
+        self.assertEqual([e['event'] for e in fail_events], ['bootstrap'])
+
+        # 3. Modern Hermes advertising `persistence` WITHOUT legacy `session_db` succeeds cleanly
+        # even when `hermes_state.py` is present and raises on import (proving modern path never imports it).
+        shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
+        (self.native / 'hermes_state.py').write_text("raise RuntimeError('must not import legacy hermes_state')\n")
+        (self.native / 'persistence_assembly.py').write_text(HERMES_PERSISTENCE)
+        (self.native / 'run_agent.py').write_text(HERMES_PERSISTENCE_ONLY_AGENT)
+        modern_only_res, modern_only_events = self.invoke()
+        self.assertEqual(modern_only_res.returncode, 0, modern_only_res.stderr)
+        self.assertEqual([e['event'] for e in modern_only_events],
+                         ['bootstrap', 'resolve', 'db_open', 'construct', 'run', 'agent_close', 'db_close'])
+        self.assertEqual(modern_only_events[3]['persistence'], str(self.cwd / 'state.db'))
+        self.assertNotIn('session_db', modern_only_events[3])
+        (self.native / 'hermes_state.py').unlink()
+
+        # 4. If agent.close() raises, db.close() still runs once.
+        shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
+        (self.native / 'run_agent.py').write_text(HERMES_AGENT)
+        close_res, close_events = self.invoke('agent_close_exception')
+        self.assertEqual(close_res.returncode, 1)
+        self.assertEqual([e['event'] for e in close_events],
+                         ['bootstrap', 'resolve', 'db_open', 'construct', 'run', 'agent_close', 'db_close'])
+
     def test_required_embedding_signatures(self):
         for source in (HERMES_AGENT.replace('skip_context_files', 'unsupported_flag'),
                        HERMES_AGENT.replace('system_message', 'ordinary_policy'),
                        HERMES_AGENT.replace('session_id', 'unsupported_session_id'),
-                       HERMES_AGENT.replace('task_id', 'unsupported_task_id')):
+                       HERMES_AGENT.replace('task_id', 'unsupported_task_id'),
+                       HERMES_AGENT.replace('session_db=None,', 'unsupported_db=None,').replace('persistence=None,', 'unsupported_p=None,')):
             with self.subTest(source=source):
                 # Avoid stale bytecode when replacing a same-sized module in one second.
                 shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
@@ -603,7 +707,9 @@ class OpenclawContract(unittest.TestCase):
             message=payload['prompt'], model=payload['model'], thinking='high', deliver=False,
             timeout=13, modelRun=True, promptMode='none', suppressPromptPersistence=True,
             sessionEffects='internal', disableMessageTool=True))
-        self.assertEqual(transport, dict(mode='backend', scopes=['operator.admin'], expectFinal=True, progress=False))
+        self.assertEqual(transport, dict(
+            mode='backend', clientName='gateway-client',
+            scopes=['operator.admin'], expectFinal=True, progress=False))
         self.assertEqual(json.loads(result.stdout), dict(
             ok=True, status='ok', provider='openai', model='fixture-model',
             runId=run_id, reasoning='high', aborted=False,
