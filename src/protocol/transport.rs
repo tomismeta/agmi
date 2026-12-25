@@ -173,6 +173,8 @@ impl HeaderRestrictionsSlot {
     }
 
     // No await between receipt and commit: aborting the body must not lose a floor.
+    // Leave evidence in the slot and leave the retry fence pending until authoritative
+    // assembled settlement or confirmed producer-stop drain completes.
     pub(super) fn persist_header(&self) -> Result<()> {
         let Some(ingest) = self
             .inner
@@ -189,11 +191,7 @@ impl HeaderRestrictionsSlot {
             .lock()
             .map_err(|_| anyhow::anyhow!("restriction evidence poisoned"))?;
         if !evidence.is_empty() {
-            if let Err(error) = ingest(&evidence) {
-                self.poison_fence_on_ingest_failure();
-                return Err(error);
-            }
-            self.acknowledge_fence();
+            ingest(&evidence)?;
         }
         Ok(())
     }

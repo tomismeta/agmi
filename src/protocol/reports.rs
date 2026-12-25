@@ -137,7 +137,7 @@ failure_reasons! {
     LengthMismatch=>"length_mismatch", TemporaryFile=>"temporary_file", TemporaryWrite=>"temporary_write",
     HashOrLengthMismatch=>"hash_or_length_mismatch", TemporaryRead=>"temporary_read", InvalidRawReport=>"invalid_raw_report",
     TrailingRawData=>"trailing_raw_data", RawBindingOrSchema=>"raw_binding_or_schema", RetryAfter=>"retry_after",
-    UnsupportedSource=>"unsupported_report_source", UnsupportedContentEncoding=>"unsupported_content_encoding"
+    UnsupportedSource=>"unsupported_report_source"
 }
 impl std::fmt::Display for FailureReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -241,7 +241,9 @@ async fn response_from_origin(
         return Err((failure, false));
     }
     if !crate::net::content_encoding_is_identity(response.headers()) {
-        return Err((Failure::new("unsupported_content_encoding"), false));
+        // Persist an N-1 recognized FailureReason so rolling back to v0.7.1
+        // keeps the epoch report cache valid and available.
+        return Err((Failure::new("body_read"), false));
     }
     Ok(response)
 }

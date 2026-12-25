@@ -796,6 +796,25 @@ impl Installation {
     }
 }
 
+fn repair_prereq_fallback(
+    installation_exists: bool,
+    systemctl_ready: bool,
+) -> Result<Option<&'static str>> {
+    if !installation_exists {
+        return Ok(Some(if systemctl_ready {
+            "installation_absent"
+        } else {
+            "unsupported_host"
+        }));
+    }
+    if !systemctl_ready {
+        return Err(repair_unavailable(anyhow::anyhow!(
+            "trusted systemctl executable unavailable for canonical installation"
+        )));
+    }
+    Ok(None)
+}
+
 pub(in super::super) fn with_repair_runtime(
     config_path: &Path,
     repair: impl FnOnce() -> Result<Value>,
@@ -822,11 +841,10 @@ pub(in super::super) fn with_repair_runtime(
     )
     .map_err(repair_unavailable)?;
     installation.account_context().map_err(repair_unavailable)?;
-    if !prerequisite(&mut installation.systemctl) {
-        return caller_managed_repair("unsupported_host", repair);
-    }
-    if !exists(&installation.root).map_err(repair_unavailable)? {
-        return caller_managed_repair("installation_absent", repair);
+    let installation_exists = exists(&installation.root).map_err(repair_unavailable)?;
+    let systemctl_ready = prerequisite(&mut installation.systemctl);
+    if let Some(reason) = repair_prereq_fallback(installation_exists, systemctl_ready)? {
+        return caller_managed_repair(reason, repair);
     }
     let cancellation = InstallerCancellation::acquire().map_err(repair_unavailable)?;
     let pending_nonce = (|| {
@@ -886,5 +904,44 @@ impl Drop for Installation {
         if self.stop_on_failure {
             let _ = self.stop_units(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod repair_prereq_tests {
+    use super::*;
+
+    #[test]
+    fn existing_canonical_install_refuses_untrusted_systemctl_without_running_repair() {
+        assert_eq!(
+            repair_prereq_fallback(false, false).unwrap(),
+            Some("unsupported_host")
+        );
+        assert_eq!(
+            repair_prereq_fallback(false, true).unwrap(),
+            Some("installation_absent")
+        );
+        assert_eq!(repair_prereq_fallback(true, true).unwrap(), None);
+
+        let mut closure_called = false;
+        let result: Result<Value> = (|| {
+            if let Some(reason) = repair_prereq_fallback(true, false)? {
+                return caller_managed_repair(reason, || {
+                    closure_called = true;
+                    Ok(json!({}))
+                });
+            }
+            closure_called = true;
+            Ok(json!({}))
+        })();
+        assert!(
+            !closure_called,
+            "repair closure must never execute when canonical install lacks trusted systemctl"
+        );
+        let err = result.unwrap_err();
+        let runtime_err = err
+            .downcast_ref::<crate::installer::RepairRuntimeError>()
+            .expect("must fail with RepairRuntimeError");
+        assert_eq!(runtime_err.code, "repair_runtime_unavailable");
     }
 }

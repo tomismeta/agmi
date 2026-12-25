@@ -156,13 +156,15 @@ async fn stale_job_minima_ingest_before_binding_cas_and_split_queued_headers_sta
             if shared { 429 } else { 202 }, body.len()).as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(flight.take().is_none(), "headers are not a completion");
-        assert!(
+        assert_eq!(
             runtime
                 .ctx
                 .store
                 .request_not_before(&runtime.ctx.config, Endpoint::Answer, None)
                 .unwrap()
-                <= now()
+                > now(),
+            shared,
+            "unambiguous 429 must be durable pre-body while 202 queued header stays unmerged"
         );
         original.txid = Some("d".repeat(64));
         original.state = "included_pending".into();
@@ -1691,4 +1693,75 @@ async fn seeded_stateful_crash_and_dispatch_permit_corpus() {
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn transient_header_ingest_failure_recovers_and_unblocks_run_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Active;
+    config.capabilities.mine.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let db =
+        rusqlite::Connection::open(runtime.ctx.config.state_dir.join("state.sqlite3")).unwrap();
+    let before = now();
+    // Inject a transient restriction-ingest failure BEFORE 429 headers arrive so eager
+    // persist_header fails deterministically before the controller drains evidence.
+    db.execute_batch(
+        "CREATE TRIGGER transient_reject_restriction BEFORE INSERT ON request_restrictions
+         BEGIN SELECT RAISE(ABORT, 'transient lock'); END;",
+    )
+    .unwrap();
+    runtime.ctx.store.defer_until(LaneId::Answer, 0).unwrap();
+    runtime.plan().unwrap();
+    assert_eq!(runtime.ctx.physical_challenges.len(), 1);
+    let slot = runtime.ctx.physical_challenges[0]
+        .header_restrictions
+        .clone();
+    let (mut stream, _) = accept(&listener).await;
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), slot.wait_recorded())
+        .await
+        .expect("header restriction recorded");
+    // Wait for the transport task to terminate from the injected persist_header failure.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !runtime.ctx.physical_challenges[0].task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("eager persist_header failure must abort transport task");
+    assert!(
+        !slot.ingest_failed(),
+        "transient eager persist_header failure must not permanently poison ingest_failed"
+    );
+    // Transient contention clears before the controller's authoritative drain runs.
+    db.execute_batch("DROP TRIGGER transient_reject_restriction;")
+        .unwrap();
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), runtime.run_loop(true))
+        .await
+        .expect("run_loop(true) must complete without stranding physical challenge flight")
+        .unwrap();
+    assert!(
+        runtime.ctx.physical_challenges.is_empty(),
+        "reaped physical challenge flight must not strand any_handles()"
+    );
+    assert!(
+        runtime
+            .ctx
+            .store
+            .request_not_before(&runtime.ctx.config, Endpoint::Challenge, None)
+            .unwrap()
+            >= before + 40,
+        "authoritative drain must persist the 429 cooldown after transient early failure clears"
+    );
 }

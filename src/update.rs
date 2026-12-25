@@ -815,6 +815,10 @@ async fn response(client: &Client, initial: &str, asset: bool) -> Result<reqwest
             failure("update_origin_refused")
         );
     }
+    // Bind archive vs metadata policy to the validated initial asset URL so
+    // opaque CDN redirect paths cannot flip Content-Encoding enforcement.
+    let is_archive_asset =
+        asset && (url.path().ends_with(".tar.gz") || url.path().ends_with(".crate"));
     for redirects in 0..=3 {
         advisory::request_guard()?;
         let response = client
@@ -867,8 +871,6 @@ async fn response(client: &Client, initial: &str, asset: bool) -> Result<reqwest
         );
         // Reject compressed HTTP Content-Encoding on JSON API / text metadata responses.
         // Release archive bytes (.tar.gz / .crate) are verified end-to-end by SHA-256 + Ed25519.
-        let is_archive_asset =
-            asset && (url.path().ends_with(".tar.gz") || url.path().ends_with(".crate"));
         ensure!(
             is_archive_asset || crate::net::content_encoding_is_identity(response.headers()),
             failure("update_metadata_invalid")

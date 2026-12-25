@@ -2121,6 +2121,31 @@ ROUTES = {
         "https://release-assets.githubusercontent.com/github-production-release-asset/1/hop3",
         b"",
     ),
+    "/tomismeta/agmi/releases/download/fixture-rel/agmi-fixture.tar.gz": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/opaque-archive",
+        b"",
+    ),
+    "/github-production-release-asset/1/opaque-archive": (
+        200,
+        None,
+        b"archive-raw-bytes",
+    ),
+    "/tomismeta/agmi/releases/download/fixture-rel/SHA256SUMS": (
+        302,
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/spoofed.tar.gz",
+        b"",
+    ),
+    "/github-production-release-asset/1/spoofed.tar.gz": (
+        200,
+        None,
+        b"compressed-sums",
+    ),
+}
+
+GZIP_PATHS = {
+    "/github-production-release-asset/1/opaque-archive",
+    "/github-production-release-asset/1/spoofed.tar.gz",
 }
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -2138,6 +2163,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         if location is not None:
             self.send_header("Location", location)
+        if self.path in GZIP_PATHS:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -2205,6 +2232,35 @@ server.serve_forever()
     .await
     .unwrap();
     assert_eq!(ok_bytes, b"fixture-release-bytes");
+
+    // Archive vs metadata Content-Encoding policy must follow the validated original URL
+    // rather than the final redirected CDN path.
+    let archive_bytes = fetch(
+        &test_client,
+        "https://github.com/tomismeta/agmi/releases/download/fixture-rel/agmi-fixture.tar.gz",
+        true,
+        1024,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(archive_bytes, b"archive-raw-bytes");
+
+    let metadata_err = response(
+        &test_client,
+        "https://github.com/tomismeta/agmi/releases/download/fixture-rel/SHA256SUMS",
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        metadata_err
+            .downcast_ref::<lifecycle::LifecycleError>()
+            .unwrap()
+            .code,
+        "update_metadata_invalid",
+        "SHA256SUMS redirected to a .tar.gz-looking CDN path must still refuse non-identity encoding"
+    );
 
     for (url, asset) in [
         (

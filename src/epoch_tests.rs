@@ -1181,4 +1181,37 @@ mod summary_tests {
             "expected unsafe_report_cache refusal without blocking on FIFO, got: {err}"
         );
     }
+
+    #[tokio::test]
+    async fn non_identity_report_encoding_persists_n_minus_1_compatible_cache() {
+        let (_dir, config) = super::fixture();
+        let mut replies = super::compact_replies();
+        replies[0] = (503, "Retry-After: 120\r\n".into(), Vec::new());
+        replies[1].1 = "Content-Encoding: gzip\r\n".into();
+        let (source, task) = reports::fixture_server(replies).await;
+        let out = refresh_with_source(&config, super::query(), false, source)
+            .await
+            .unwrap();
+        task.await.unwrap();
+        assert_eq!(out["refresh_ok"], false);
+        let cache = read_cache(&config, 9)
+            .unwrap()
+            .expect("cache must remain readable after gzip rejection");
+        assert!(
+            cache.components["settled"]
+                .last_attempt
+                .as_ref()
+                .and_then(|a| a.retry_not_before)
+                .is_some(),
+            "unrelated settled Retry-After floor must be retained"
+        );
+        assert_eq!(
+            cache.components["close-report"]
+                .last_attempt
+                .as_ref()
+                .and_then(|a| a.reason.as_deref()),
+            Some("body_read"),
+            "persisted cache reason must stay within v0.7.1 closed FailureReason enum"
+        );
+    }
 }

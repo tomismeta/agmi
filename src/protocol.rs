@@ -1394,10 +1394,23 @@ impl Protocol {
             let has_header_evidence = !header_restrictions.is_empty();
             if let Some(slot) = &header_slot {
                 slot.record_with_fence(header_restrictions, router.fence(), has_header_restriction);
-                if has_header_evidence
-                    && ((context.endpoint == Endpoint::ExplorerTx && header_delay.is_some())
-                        || context.authenticated)
-                {
+                // Persist before body read only when restriction scope is already final from
+                // headers alone: ExplorerTx delays (always resource-scoped), authenticated 429
+                // (always account-scoped), and authenticated 503 with Retry-After outside
+                // Answer/Grade submits (which may narrow to AnswerJudgeEffects via ExactHalt).
+                // Statuses like 202 (queued job resource scope) and 408 (atomic reconciliation
+                // expiry dispute) settle once the body is validated.
+                let eager_scope_final = (context.endpoint == Endpoint::ExplorerTx
+                    && header_delay.is_some())
+                    || (context.authenticated
+                        && (status == 429
+                            || (status == 503
+                                && !matches!(
+                                    context.endpoint,
+                                    Endpoint::Answer | Endpoint::Grade
+                                )
+                                && header_delay.is_some())));
+                if has_header_evidence && eager_scope_final {
                     slot.persist_header()?;
                 }
             } else if has_header_restriction {
