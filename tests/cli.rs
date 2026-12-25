@@ -4156,26 +4156,63 @@ fn notify_socket_only_fires_from_run_and_never_from_passive_commands_or_omp_env(
     while let Ok(n) = listener.recv(&mut buf) {
         messages.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
+    assert_eq!(
+        messages,
+        vec!["READY=1".to_owned(), "STOPPING=1".to_owned()],
+        "agmi run --once must emit READY=1 before STOPPING=1 in strict order"
+    );
+    // Runtime authority epoch and instance must be durably published before READY=1 fires.
+    let db = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();
+    let (pub_epoch, pub_instance): (Option<i64>, Option<String>) = db
+        .query_row(
+            "SELECT json_extract(policy, '$.process.authority_epoch'),
+                    json_extract(policy, '$.process.runtime_instance')
+             FROM runtime_policy WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     assert!(
-        messages.iter().any(|m| m == "READY=1"),
-        "expected READY=1 from agmi run, got: {messages:?}"
+        pub_epoch.is_some_and(|e| e > 0),
+        "authority_epoch must be published in runtime_policy"
     );
     assert!(
-        messages.iter().any(|m| m == "STOPPING=1"),
-        "expected STOPPING=1 from agmi run, got: {messages:?}"
+        pub_instance.as_deref().is_some_and(|s| !s.is_empty()),
+        "runtime_instance must be published in runtime_policy"
     );
+    drop(db);
 
-    // OmpConfig must forbid forwarding NOTIFY_SOCKET, CREDENTIALS_DIRECTORY, and AGMI_PROFILE.
-    for forbidden in ["NOTIFY_SOCKET", "CREDENTIALS_DIRECTORY", "AGMI_PROFILE"] {
-        let omp = agmi::config::OmpConfig {
-            env: vec![forbidden.to_owned()],
-            ..Default::default()
-        };
-        assert!(
-            cfg_with_omp_env(&cfg, omp).validate().is_err(),
-            "omp.env must reject {forbidden}"
-        );
-    }
+    // W3-01: v0.7.1-compatible config carrying CREDENTIALS_DIRECTORY / NOTIFY_SOCKET on a
+    // disabled OMP route must still pass `config check` (refusal happens at omp::spawn time).
+    let legacy_omp_cfg = dir.path().join("legacy-omp.toml");
+    let mut legacy = cfg.clone();
+    legacy.capabilities.answer.mode = agmi::config::Mode::Off;
+    legacy.capabilities.answer.model.harness = agmi::config::Harness::Omp;
+    legacy.capabilities.answer.model.model = "openai/gpt-5".into();
+    legacy.capabilities.answer.model.reasoning = "medium".into();
+    legacy.capabilities.answer.model.omp = Some(agmi::config::OmpConfig {
+        env: vec!["CREDENTIALS_DIRECTORY".into(), "NOTIFY_SOCKET".into()],
+        ..Default::default()
+    });
+    fs::write(&legacy_omp_cfg, toml::to_string(&legacy).unwrap()).unwrap();
+    fs::set_permissions(&legacy_omp_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let check_out = binary()
+        .arg("--config")
+        .arg(&legacy_omp_cfg)
+        .args(["--json", "config", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "v0.7.1 config with legacy OMP env entries must remain checkable/patchable: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    // AGMI_PROFILE remains forbidden in OmpConfig validation (existing AGMI_* rule).
+    let omp_agmi = agmi::config::OmpConfig {
+        env: vec!["AGMI_PROFILE".into()],
+        ..Default::default()
+    };
+    assert!(cfg_with_omp_env(&cfg, omp_agmi).validate().is_err());
 
     cleanup_locks();
 }

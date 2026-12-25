@@ -1308,6 +1308,7 @@ pub fn compact_diagnostics(data: &mut Value) {
                         | "repairs"
                         | "linger"
                         | "service_autostart"
+                        | "credential_custody"
                         | "origin_delivery"
                         | "origin_delivery_windows"
                 )

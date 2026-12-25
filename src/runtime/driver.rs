@@ -90,6 +90,7 @@ impl HostAccess {
                 deferred_identity_lanes: 0,
             },
             lanes: NativeLanes::default(),
+            ready_pending: false,
         })
     }
 }
@@ -924,6 +925,12 @@ impl HostAccess {
                 self.collect().await?;
                 self.reload()?;
                 self.refresh_runtime_state(once)?;
+                if self.ready_pending {
+                    self.ready_pending = false;
+                    // Notify systemd only after the current runtime authority instance and
+                    // local state refresh are durably published, and before network planning.
+                    crate::os::process::sd_notify("READY=1");
+                }
                 if self.stopping() {
                     break;
                 }

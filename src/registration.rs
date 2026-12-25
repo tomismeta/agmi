@@ -1852,6 +1852,7 @@ async fn fetch_registration_challenge(
             Err(err) => {
                 let failure = protocol::request_failure(&err);
                 let transport_eligible = k > 1
+                    && !crate::net::is_destination_policy_error(&err)
                     && matches!(
                         failure,
                         protocol::ReadFailure::Connect | protocol::ReadFailure::Timeout

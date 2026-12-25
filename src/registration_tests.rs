@@ -1205,3 +1205,83 @@ async fn w5e_r1_portable_root_registration_normalizes_state_and_preserves_root_c
         "registration_conflict"
     );
 }
+
+#[tokio::test]
+async fn registration_challenge_does_not_failover_on_destination_policy_refusal() {
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let secondary_hits = Arc::new(AtomicUsize::new(0));
+    let secondary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secondary_addr = secondary_listener.local_addr().unwrap();
+    let hits_clone = Arc::clone(&secondary_hits);
+    let _server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = secondary_listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    struct PrimaryPoisonedResolver {
+        secondary: std::net::SocketAddr,
+    }
+    impl Resolve for PrimaryPoisonedResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let host = name.as_str().to_owned();
+            let secondary = self.secondary;
+            Box::pin(async move {
+                let addrs = if host.eq_ignore_ascii_case("minepoa.com") {
+                    crate::net::filter_resolved_addrs(
+                        &host,
+                        crate::net::DnsPinMode::OfficialHostsOnly,
+                        vec!["127.0.0.1:443".parse().unwrap()],
+                    )
+                    .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                } else {
+                    vec![secondary]
+                };
+                Ok(Box::new(addrs.into_iter()) as Addrs)
+            })
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .dns_resolver(Arc::new(PrimaryPoisonedResolver {
+            secondary: secondary_addr,
+        }))
+        .build()
+        .unwrap();
+    let urls = vec![
+        reqwest::Url::parse("https://minepoa.com/api/join/pow").unwrap(),
+        reqwest::Url::parse(&format!(
+            "http://secondary.test:{}/api/join/pow",
+            secondary_addr.port()
+        ))
+        .unwrap(),
+    ];
+    let err = fetch_registration_challenge(
+        &client,
+        &urls,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    )
+    .await
+    .err()
+    .expect("primary destination-policy refusal must fail closed without mirror failover");
+    assert_eq!(
+        error_details(&err).unwrap().0,
+        "registration_challenge_unavailable"
+    );
+    assert_eq!(
+        secondary_hits.load(Ordering::SeqCst),
+        0,
+        "registration must not advance to secondary origin after DestinationPolicyError"
+    );
+}

@@ -178,7 +178,12 @@ pub(crate) fn sd_notify_socket(socket_spec: &std::ffi::OsStr, state: &str) -> bo
     let Ok(socket) = UnixDatagram::unbound() else {
         return false;
     };
-    let _ = socket.set_nonblocking(true);
+    if socket
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .is_err()
+    {
+        return false;
+    }
     match raw[0] {
         b'/' => socket
             .send_to(state.as_bytes(), std::path::Path::new(socket_spec))
@@ -1733,6 +1738,26 @@ mod tests {
             "READY=1"
         ));
         assert!(!sd_notify_socket(sock_path.as_os_str(), ""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sd_notify_sends_datagram_to_linux_abstract_socket() {
+        use std::ffi::OsString;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let name = format!("agmi-test-notify-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixDatagram::bind_addr(&addr).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let spec = OsString::from(format!("@{name}"));
+        assert!(sd_notify_socket(&spec, "READY=1"));
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
     }
 
     #[test]

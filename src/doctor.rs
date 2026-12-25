@@ -1000,14 +1000,15 @@ fn assess_credential_custody(config: &Config) -> Value {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             std::fs::symlink_metadata(&config.network.credential_file).is_ok_and(|meta| {
                 meta.file_type().is_file()
+                    && meta.nlink() == 1
+                    && meta.len() <= 4096
                     && meta.uid() == crate::os::account::euid()
                     && meta.permissions().mode() & 0o077 == 0
             })
         }
         #[cfg(not(unix))]
         {
-            std::fs::symlink_metadata(&config.network.credential_file)
-                .is_ok_and(|meta| meta.file_type().is_file())
+            false
         }
     };
 
@@ -1042,7 +1043,9 @@ fn assess_credential_custody(config: &Config) -> Value {
     if config.capabilities.answer.mode == Mode::Active {
         if let Some(loop_cfg) = config.effective_answer_loop() {
             inspect_model(&loop_cfg.pitch_model);
-            inspect_model(&loop_cfg.sharpen_model);
+            if loop_cfg.max_sharpen_rounds > 0 {
+                inspect_model(&loop_cfg.sharpen_model);
+            }
             inspect_model(&loop_cfg.select_model);
         } else {
             inspect_model(&config.capabilities.answer.model);
@@ -1056,12 +1059,12 @@ fn assess_credential_custody(config: &Config) -> Value {
     let (status, note) = if !private_file_verified {
         (
             "unavailable",
-            "credential file metadata is missing, non-regular, wrong owner, or readable outside owner UID",
+            "credential file metadata is missing, non-regular, multi-linked, oversized, wrong owner, or readable outside owner UID",
         )
     } else if !active_native_list.is_empty() {
         (
             "single_uid_fence_only",
-            "owner-only credential file (0600) and child env/argv hygiene reduce accidental exposure, but active native harness children inherit this OS UID",
+            "owner-only private regular file and child env/argv hygiene reduce accidental exposure, but active native harness children inherit this OS UID",
         )
     } else if active_spool_unseparated {
         (
@@ -1070,13 +1073,13 @@ fn assess_credential_custody(config: &Config) -> Value {
         )
     } else if active_spool_os_enforced {
         (
-            "two_uid_enforced",
-            "credential file is owner-only (0600) and all active model lanes cross an os_enforced spool boundary without same-UID native harnesses",
+            "two_uid_configured",
+            "credential file is an owner-only private regular file and active model lanes declare an os_enforced spool boundary (checked at launch; worker UID isolation is enforced by the host OS)",
         )
     } else {
         (
             "single_uid_fence_only",
-            "credential file is owner-only (0600) with no active separate-UID model boundary",
+            "credential file is an owner-only private regular file with no active separate-UID model boundary",
         )
     };
 
@@ -2191,9 +2194,50 @@ mod tests {
             ..SpoolConfig::default()
         });
         let two_uid = assess_credential_custody(&cfg);
-        assert_eq!(two_uid["status"], "two_uid_enforced");
+        assert_eq!(two_uid["status"], "two_uid_configured");
         assert_eq!(two_uid["private_file_verified"], true);
         assert_eq!(two_uid["active_native_harnesses"], json!([]));
+
+        // W3-10: Disabled sharpen stage (max_sharpen_rounds == 0) with a native override
+        // must not count as active native exposure when pitch/select use spool.
+        let mut loop_cfg = crate::config::AnswerLoopConfig {
+            enabled: true,
+            pitch_count: 2,
+            max_sharpen_rounds: 0,
+            ..Default::default()
+        };
+        loop_cfg.sharpen_model = Some(crate::config::StageModelOverride {
+            harness: Harness::Hermes,
+            executable: std::path::PathBuf::from("hermes"),
+            provider: None,
+            model: "gpt-5".into(),
+            reasoning: "medium".into(),
+            hermes_api_url: String::new(),
+            omp: None,
+            spool: None,
+        });
+        cfg.capabilities.answer.preparation.answer_loop = Some(loop_cfg);
+        let no_sharpen = assess_credential_custody(&cfg);
+        assert_eq!(no_sharpen["status"], "two_uid_configured");
+        assert_eq!(no_sharpen["active_native_harnesses"], json!([]));
+        cfg.capabilities.answer.preparation.answer_loop = None;
+
+        // W3-09: Multi-linked or oversized (>4096B) owner-only files fail verification.
+        let hardlink = dir.path().join("api.key.link");
+        std::fs::hard_link(&key_path, &hardlink).unwrap();
+        let multi = assess_credential_custody(&cfg);
+        assert_eq!(multi["status"], "unavailable");
+        assert_eq!(multi["private_file_verified"], false);
+        std::fs::remove_file(&hardlink).unwrap();
+
+        let big_key = dir.path().join("big.key");
+        std::fs::write(&big_key, vec![b'a'; 4097]).unwrap();
+        std::fs::set_permissions(&big_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.network.credential_file = big_key;
+        let oversized = assess_credential_custody(&cfg);
+        assert_eq!(oversized["status"], "unavailable");
+        assert_eq!(oversized["private_file_verified"], false);
+        cfg.network.credential_file = key_path;
 
         // Spool with credential_separation=none stays honestly single_uid_fence_only.
         cfg.capabilities

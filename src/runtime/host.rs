@@ -1309,6 +1309,7 @@ fn hash_json_into(hasher: &mut Sha256, value: &Value) {
 pub(super) struct HostAccess {
     pub(super) ctx: HostContext,
     pub(super) lanes: NativeLanes,
+    pub(super) ready_pending: bool,
 }
 
 impl std::ops::Deref for HostAccess {
@@ -1415,6 +1416,7 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     }
     let (stop_tx, stop) = watch::channel(false);
     let mut runtime = HostAccess::new(config_path.to_owned(), config, protocol, store, stop, true)?;
+    runtime.ready_pending = true;
     let signal_stop = stop_tx.clone();
     let signal = tokio::spawn(async move {
         #[cfg(unix)]
@@ -1440,9 +1442,6 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     } else {
         None
     };
-    // Notify systemd only from `agmi run` after local config, credential, account-lock,
-    // and journal recovery initialization succeed, and before entering network loops.
-    crate::os::process::sd_notify("READY=1");
     let result = runtime.run_loop(once).await;
     crate::os::process::sd_notify("STOPPING=1");
     let _ = stop_tx.send(true);

@@ -246,6 +246,14 @@ pub(super) fn spawn(executable: &Path, scratch: &Path, route: &OmpConfig) -> Res
         .env("LANG", "C.UTF-8");
     let mut staged_pool: Option<PathBuf> = None;
     for name in &route.env {
+        // Never forward systemd supervisor or profile env vars to model children,
+        // even if carried over from a prior release config.
+        let upper = name.to_ascii_uppercase();
+        if matches!(upper.as_str(), "NOTIFY_SOCKET" | "CREDENTIALS_DIRECTORY")
+            || upper.starts_with("AGMI_")
+        {
+            return Err(invalid_setup());
+        }
         // Fail closed when a configured broker/provider var is missing or empty.
         let val = std::env::var_os(name)
             .filter(|v| !v.is_empty())

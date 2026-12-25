@@ -2575,20 +2575,70 @@ fn wave3_execution_deadline_reports_exact_controlling_timeout_limit() {
 async fn spawn_native_strips_notify_credentials_and_profile_env_vars() {
     use std::os::unix::fs::PermissionsExt;
 
+    if std::env::var_os("AGMI_CHILD_ENV_PROBE_INNER").is_some() {
+        let scratch = Scratch::new().unwrap();
+        let probe = scratch.0.join("env-probe");
+        std::fs::write(
+            &probe,
+            b"#!/bin/sh\nprintf '%s|%s|%s|%s' \"$NOTIFY_SOCKET\" \"$CREDENTIALS_DIRECTORY\" \"$AGMI_PROFILE\" \"$HERMES_SAFE_MODE\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let child = spawn_native(&probe, None, &[], &scratch.0).unwrap();
+        let output = collect_native(child, Vec::new(), NativeProtocol::Discovery)
+            .await
+            .unwrap();
+        // Forbidden parent vars stripped; explicit allowed control var preserved.
+        assert_eq!(output, b"|||1");
+        return;
+    }
+
+    // Re-exec this single test inside an isolated child process with all three forbidden
+    // environment variables populated, so env_clear() is genuinely exercised without
+    // mutating the parallel test runner's global environment.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "solver::tests::spawn_native_strips_notify_credentials_and_profile_env_vars",
+            "--nocapture",
+        ])
+        .env("AGMI_CHILD_ENV_PROBE_INNER", "1")
+        .env("NOTIFY_SOCKET", "/tmp/agmi-sentinel-notify.sock")
+        .env("CREDENTIALS_DIRECTORY", "/tmp/agmi-sentinel-creds")
+        .env("AGMI_PROFILE", "sentinel-profile")
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated child env probe failed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_spawn_refuses_forbidden_supervisor_env_vars_without_launching_child() {
+    use std::os::unix::fs::PermissionsExt;
+
     let scratch = Scratch::new().unwrap();
-    let probe = scratch.0.join("env-probe");
+    let marker = scratch.0.join("omp-ran");
+    let fake_omp = scratch.0.join("fake-omp");
     std::fs::write(
-        &probe,
-        b"#!/bin/sh\nprintf '%s|%s|%s' \"$NOTIFY_SOCKET\" \"$CREDENTIALS_DIRECTORY\" \"$AGMI_PROFILE\"\n",
+        &fake_omp,
+        format!("#!/bin/sh\n: > '{}'\n", marker.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Even if ambient variables were present in the parent, spawn_native calls env_clear()
-    // and must never forward NOTIFY_SOCKET, CREDENTIALS_DIRECTORY, or AGMI_PROFILE.
-    let child = spawn_native(&probe, None, &[], &scratch.0).unwrap();
-    let output = collect_native(child, Vec::new(), NativeProtocol::Discovery)
-        .await
-        .unwrap();
-    assert_eq!(output, b"||");
+    for forbidden in ["NOTIFY_SOCKET", "CREDENTIALS_DIRECTORY", "AGMI_PROFILE"] {
+        let route = crate::config::OmpConfig {
+            env: vec![forbidden.to_owned()],
+            ..Default::default()
+        };
+        let err = omp::spawn(&fake_omp, &scratch.0, &route)
+            .err()
+            .expect("omp::spawn must refuse forbidden supervisor/profile env vars");
+        assert!(!execution_may_have_started(&err));
+        assert_eq!(failure_code(&err), "invalid_solver_setup");
+        assert!(
+            !marker.exists(),
+            "fake omp must never be spawned when {forbidden} is requested"
+        );
+    }
 }

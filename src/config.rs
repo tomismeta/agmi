@@ -476,8 +476,6 @@ impl OmpConfig {
                         | "CURL_CA_BUNDLE"
                         | "SSLKEYLOGFILE"
                         | "REQUESTS_CA_BUNDLE"
-                        | "NOTIFY_SOCKET"
-                        | "CREDENTIALS_DIRECTORY"
                 )
                 && !(upper.starts_with("LD_")
                     || upper.starts_with("DYLD_")

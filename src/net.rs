@@ -69,6 +69,7 @@ pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local() // 169.254.0.0/16 (incl. cloud metadata 169.254.169.254)
                 || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
                 || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+                || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay anycast
                 || v4.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
                 || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking / fake-IP
                 || v4.is_multicast() // 224.0.0.0/4
@@ -79,8 +80,12 @@ pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
             let is_ula = (seg[0] & 0xfe00) == 0xfc00; // fc00::/7
             let is_link_local = (seg[0] & 0xffc0) == 0xfe80; // fe80::/10
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0; // fec0::/10 deprecated
-            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+            let is_doc = (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0); // 3fff::/20 RFC 9637
+            let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0; // 2001:2::/48
             let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0; // 100::/64
+            let is_dummy = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 1; // 100:0:0:1::/64
+            let is_srv6 = seg[0] == 0x5f00; // 5f00::/16 RFC 9602
             let is_v4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0]; // ::/96 (also covers :: and ::1)
             let is_local_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001; // 64:ff9b:1::/48
             let is_non_public_wk_nat64 =
@@ -95,7 +100,10 @@ pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
                 || is_link_local
                 || is_site_local
                 || is_doc
+                || is_benchmark
                 || is_discard
+                || is_dummy
+                || is_srv6
                 || is_v4_compat
                 || is_local_nat64
                 || is_non_public_wk_nat64

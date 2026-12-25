@@ -443,7 +443,9 @@ pub(super) fn observation_properties(
         .filter(|d| !d.is_zero())
         .context("observation deadline")?
         .min(Duration::from_secs(5));
-    let mut command = Command::new("systemctl");
+    let systemctl = crate::solver::resolve_trusted_executable(Path::new("systemctl"))
+        .map_err(|_| anyhow::anyhow!("manager unavailable"))?;
+    let mut command = Command::new(systemctl);
     command
         .args([
             "--user",
