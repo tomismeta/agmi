@@ -20,6 +20,7 @@ DEFAULT_CI_WORKFLOW = (
 JOB_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?$")
 FULL_TIER_IF_EXPR = "needs.plan.outputs.full == 'true'"
+FULL_NON_PR_IF_EXPR = "needs.plan.outputs.full == 'true' && github.event_name != 'pull_request'"
 
 EXPECTED_CORE_TEST_TARGETS: frozenset[str] = frozenset(
     {
@@ -158,9 +159,10 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
         (p for p in cargo_lock.get("package", []) if "source" in p),
         key=lambda p: (p["name"], p["version"]),
     )
+    created = _resolve_sbom_created(args.created, args.commit)
     ns_hasher = hashlib.sha256()
     ns_hasher.update(
-        f"{root_name}\0{root_version}\0{args.commit}\0{args.target}\0{args.binary_sha256 or ''}\n".encode()
+        f"{root_name}\0{root_version}\0{args.commit}\0{created}\0{args.target}\0{args.binary_sha256 or ''}\n".encode()
     )
     for dep in lock_pkgs:
         name = dep["name"]
@@ -218,7 +220,6 @@ def cmd_generate_sbom(args: argparse.Namespace) -> int:
             )
 
     doc_hash = ns_hasher.hexdigest()[:24]
-    created = _resolve_sbom_created(args.created, args.commit)
     doc_namespace = f"https://github.com/tomismeta/agmi/spdx/{root_name}-{root_version}-{doc_hash}"
     sbom = {
         "spdxVersion": "SPDX-2.3",
@@ -721,7 +722,12 @@ REQUIRED_FULL_CI_JOBS: frozenset[str] = frozenset(
 )
 
 
-def load_ci_gate_tiers(workflow_path: pathlib.Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+REQUIRED_FULL_NON_PR_CI_JOBS: frozenset[str] = frozenset({"attest-release"})
+
+
+def load_ci_gate_tiers(
+    workflow_path: pathlib.Path,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     jobs = _parse_ci_workflow_jobs(workflow_path)
     if "ci-gate" not in jobs:
         raise SystemExit(f"workflow {workflow_path} is missing required 'ci-gate' job")
@@ -751,12 +757,15 @@ def load_ci_gate_tiers(workflow_path: pathlib.Path) -> tuple[tuple[str, ...], tu
 
     fast_jobs: list[str] = []
     full_jobs: list[str] = []
+    full_non_pr_jobs: list[str] = []
     for job_name in gate_needs:
         cond = jobs[job_name]["if"]
         if cond is None:
             fast_jobs.append(job_name)
         elif isinstance(cond, str) and _normalize_gha_expr(cond) == FULL_TIER_IF_EXPR:
             full_jobs.append(job_name)
+        elif isinstance(cond, str) and _normalize_gha_expr(cond) == FULL_NON_PR_IF_EXPR:
+            full_non_pr_jobs.append(job_name)
         else:
             raise SystemExit(
                 f"unrecognized job-level 'if:' on {job_name!r} in {workflow_path}: {cond!r}"
@@ -764,36 +773,51 @@ def load_ci_gate_tiers(workflow_path: pathlib.Path) -> tuple[tuple[str, ...], tu
 
     fast_set = set(fast_jobs)
     full_set = set(full_jobs)
+    full_non_pr_set = set(full_non_pr_jobs)
     missing_fast = sorted(REQUIRED_FAST_CI_JOBS - fast_set)
     missing_full = sorted(REQUIRED_FULL_CI_JOBS - full_set)
-    if missing_fast or missing_full:
+    missing_full_non_pr = sorted(REQUIRED_FULL_NON_PR_CI_JOBS - full_non_pr_set)
+    if missing_fast or missing_full or missing_full_non_pr:
         raise SystemExit(
             f"mandatory CI tier jobs missing or demoted in {workflow_path}: "
-            f"missing_fast={missing_fast} missing_full={missing_full}"
+            f"missing_fast={missing_fast} missing_full={missing_full} "
+            f"missing_full_non_pr={missing_full_non_pr}"
         )
 
     for job_name in fast_jobs:
         job_needs = jobs[job_name]["needs"]
         assert isinstance(job_needs, list)
-        bad_deps = sorted(set(job_needs) & full_set)
+        bad_deps = sorted(set(job_needs) & (full_set | full_non_pr_set))
         if bad_deps:
             raise SystemExit(
                 f"fast-tier job {job_name!r} in {workflow_path} depends on full-tier job(s): {bad_deps}"
             )
 
-    return tuple(fast_jobs), tuple(full_jobs)
+    for job_name in full_jobs:
+        job_needs = jobs[job_name]["needs"]
+        assert isinstance(job_needs, list)
+        bad_deps = sorted(set(job_needs) & full_non_pr_set)
+        if bad_deps:
+            raise SystemExit(
+                f"full-tier job {job_name!r} in {workflow_path} depends on non-PR-only job(s): {bad_deps}"
+            )
+
+    return tuple(fast_jobs), tuple(full_jobs), tuple(full_non_pr_jobs)
 
 
 def cmd_ci_gate(args: argparse.Namespace) -> int:
     workflow_path = pathlib.Path(args.workflow)
-    fast_jobs, full_jobs = load_ci_gate_tiers(workflow_path)
+    fast_jobs, full_jobs, full_non_pr_jobs = load_ci_gate_tiers(workflow_path)
     full = os.environ["FULL_TIER"]
+    event_name = os.environ.get("EVENT_NAME", "").strip()
+    if not event_name:
+        raise SystemExit("GATE FAILURE: EVENT_NAME must be set to github.event_name")
     needs = json.loads(os.environ["NEEDS_JSON"])
     if not isinstance(needs, dict):
         raise SystemExit(f"GATE FAILURE: NEEDS_JSON must decode to a JSON object, got {type(needs).__name__}")
 
     errors: list[str] = []
-    expected_jobs = set(fast_jobs) | set(full_jobs)
+    expected_jobs = set(fast_jobs) | set(full_jobs) | set(full_non_pr_jobs)
     actual_jobs = set(needs.keys())
     missing_needs = sorted(expected_jobs - actual_jobs)
     extra_needs = sorted(actual_jobs - expected_jobs)
@@ -815,8 +839,15 @@ def cmd_ci_gate(args: argparse.Namespace) -> int:
             res = _job_result(job)
             if res != "success":
                 errors.append(f"full job {job} result={res!r} (expected 'success')")
+        expected_non_pr = "skipped" if event_name == "pull_request" else "success"
+        for job in full_non_pr_jobs:
+            res = _job_result(job)
+            if res != expected_non_pr:
+                errors.append(
+                    f"full non-PR job {job} (event={event_name}) result={res!r} (expected {expected_non_pr!r})"
+                )
     elif full == "false":
-        for job in full_jobs:
+        for job in (*full_jobs, *full_non_pr_jobs):
             res = _job_result(job)
             if res != "skipped":
                 errors.append(
@@ -831,7 +862,10 @@ def cmd_ci_gate(args: argparse.Namespace) -> int:
         raise SystemExit(1)
 
     mode = "FULL QUALIFICATION" if full == "true" else "FAST TIER"
-    print(f"CI gate passed ({mode}; {len(fast_jobs)} fast, {len(full_jobs)} full jobs).")
+    print(
+        f"CI gate passed ({mode}; event={event_name}; {len(fast_jobs)} fast, "
+        f"{len(full_jobs)} full, {len(full_non_pr_jobs)} full-non-PR jobs)."
+    )
     return 0
 
 

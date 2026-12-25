@@ -1126,5 +1126,81 @@ class TestCheckExtractedCrate(unittest.TestCase):
             self.assertIn("## 0.8.0", proc2.stderr)
 
 
+class TestCiGateAndSbom(unittest.TestCase):
+    def setUp(self):
+        self.ci_helpers = load_module("ci_helpers", "tools/ci-helpers.py")
+
+    def test_ci_gate_splits_non_pr_attestation_job_and_enforces_event_policy(self):
+        wf = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        fast_jobs, full_jobs, full_non_pr_jobs = self.ci_helpers.load_ci_gate_tiers(wf)
+        self.assertIn("qualify-release", full_jobs)
+        self.assertEqual(full_non_pr_jobs, ("attest-release",))
+
+        def run_gate(full_tier: str, event_name: str, overrides: dict[str, str]):
+            needs = {}
+            for j in fast_jobs:
+                needs[j] = {"result": "success"}
+            for j in (*full_jobs, *full_non_pr_jobs):
+                needs[j] = {"result": "success" if full_tier == "true" else "skipped"}
+            for k, v in overrides.items():
+                needs[k] = {"result": v}
+            env = dict(os.environ)
+            env["FULL_TIER"] = full_tier
+            env["EVENT_NAME"] = event_name
+            env["NEEDS_JSON"] = json.dumps(needs)
+            return subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/ci-helpers.py"), "ci-gate"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        # Push / workflow_dispatch full qualification requires attest-release=success
+        self.assertEqual(run_gate("true", "push", {}).returncode, 0)
+        self.assertNotEqual(run_gate("true", "push", {"attest-release": "skipped"}).returncode, 0)
+        # PR full qualification requires attest-release=skipped (zero OIDC/attestation perms on PR)
+        self.assertEqual(run_gate("true", "pull_request", {"attest-release": "skipped"}).returncode, 0)
+        self.assertNotEqual(run_gate("true", "pull_request", {"attest-release": "success"}).returncode, 0)
+        # Fast tier skips all full + full-non-PR jobs
+        self.assertEqual(run_gate("false", "push", {}).returncode, 0)
+
+    def test_sbom_namespace_binds_creation_timestamp(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            out1 = root / "sbom1.json"
+            out2 = root / "sbom2.json"
+            commit = "a" * 40
+            for out, ts in ((out1, "2026-01-01T00:00:00Z"), (out2, "2026-01-02T00:00:00Z")):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(REPO_ROOT / "tools/ci-helpers.py"),
+                        "generate-sbom",
+                        "--cargo-toml",
+                        str(REPO_ROOT / "Cargo.toml"),
+                        "--cargo-lock",
+                        str(REPO_ROOT / "Cargo.lock"),
+                        "--target",
+                        "x86_64-unknown-linux-musl",
+                        "--commit",
+                        commit,
+                        "--created",
+                        ts,
+                        "--output",
+                        str(out),
+                    ],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            d1 = json.loads(out1.read_text(encoding="utf-8"))
+            d2 = json.loads(out2.read_text(encoding="utf-8"))
+            self.assertNotEqual(d1["documentNamespace"], d2["documentNamespace"])
+            self.assertEqual(d1["creationInfo"]["created"], "2026-01-01T00:00:00Z")
+            self.assertEqual(d2["creationInfo"]["created"], "2026-01-02T00:00:00Z")
+
+
 if __name__ == "__main__":
     unittest.main()
