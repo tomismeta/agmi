@@ -1146,6 +1146,11 @@ pub async fn create_in_home(home: &Path, mut opts: CreateOptions<'_>) -> Result<
 
     // Publish under the shared profile namespace lock with strict no-replace semantics (`W4-06`).
     let _ns_lock = ProfileNamespaceLock::acquire(home)?;
+    // If a prior interrupted create left an empty directory before writing config.toml,
+    // remove_dir succeeds ONLY when strictly empty; any non-empty directory is preserved.
+    if profile_dir.exists() && !config_path.exists() {
+        let _ = fs::remove_dir(&profile_dir);
+    }
     ensure!(
         !profile_dir.exists(),
         LifecycleError {
@@ -1570,24 +1575,10 @@ async fn switch_in_home_with_ops(
     );
 
     // Dry-run is strictly read-only: NEVER create directories or lock files (`W4-19`).
-    let (_switch_lock, _install_lease) = if opts.dry_run {
-        (None, None)
+    let _switch_lock = if opts.dry_run {
+        None
     } else {
-        let sw = SwitchLockGuard::acquire(home)?;
-        #[cfg(unix)]
-        let lease = {
-            let releases = home.join(".local/share/agmi/releases");
-            if releases.is_dir() {
-                Some(crate::lifecycle::update_state::Lease::acquire_or_reuse(
-                    &releases,
-                )?)
-            } else {
-                None
-            }
-        };
-        #[cfg(not(unix))]
-        let lease: Option<()> = None;
-        (Some(sw), lease)
+        Some(SwitchLockGuard::acquire(home)?)
     };
 
     let update_pending = update_state_pending_in_home(home)?;
@@ -1959,15 +1950,23 @@ async fn switch_in_home_with_ops(
         }));
     }
 
-    // Helper: detect if a newer operator control change on target superseded `--resume` (`W4-05`).
+    // Helper: detect if a newer operator control change on target superseded `--resume` (`W4-05`),
+    // including a concurrent operator initializing an initially-absent target journal.
     let check_target_supersede = |tx: &mut SwitchTransaction, live: &JournalSnapshot| -> bool {
-        if tx.explicit_resume
-            && tx.target_database_id.is_some()
-            && (live.control_generation != tx.target_control_generation
-                || live.paused != tx.target_paused_before)
-        {
+        if !tx.explicit_resume {
+            return false;
+        }
+        let changed = match tx.target_database_id.as_deref() {
+            Some(_) => {
+                live.control_generation != tx.target_control_generation
+                    || live.paused != tx.target_paused_before
+            }
+            None => live.database_id.is_some(),
+        };
+        if changed {
             tx.target_resume_superseded = true;
             tx.explicit_resume = false;
+            tx.target_database_id = live.database_id.clone();
             tx.target_control_generation = live.control_generation;
             tx.target_paused_before = live.paused;
             true
@@ -2016,12 +2015,17 @@ async fn switch_in_home_with_ops(
                 }
             }
 
-            // Execute/replay idempotent drain on source.
+            // Execute/replay idempotent drain on source without holding the installer lease
+            // (so `pause_with_drain`'s internal `guard_managed_mutation` never deadlocks, `W4-01`)
+            // and without re-incrementing `control.generation` if the pause already committed (`W4-04`).
             if let Some(src_cfg) = source_cfg.as_ref()
                 && crate::store::Store::read_only(src_cfg)?.is_some()
             {
-                let drain_report =
-                    crate::runtime::pause_with_drain(&source_cfg_path, opts.drain_seconds).await?;
+                let drain_report = if source_snap_now.paused == Some(true) {
+                    crate::runtime::wait_paused_drain(&source_cfg_path, opts.drain_seconds).await?
+                } else {
+                    crate::runtime::pause_with_drain(&source_cfg_path, opts.drain_seconds).await?
+                };
                 let drained = drain_report["drained"].as_bool().unwrap_or(false);
                 ensure!(
                     drained,
@@ -2053,6 +2057,29 @@ async fn switch_in_home_with_ops(
             }
             drain_verified = true;
         }
+
+        // Acquire the installer lease AFTER `pause_with_drain` completes (avoiding W4-01 self-deadlock)
+        // and hold it across quiesce, installed-release capability verification (`W4-08`), atomic
+        // active-target commit, and service restoration (`W4-13`).
+        #[cfg(unix)]
+        let _post_drain_install_lease = {
+            let releases = home.join(".local/share/agmi/releases");
+            if releases.is_dir() {
+                Some(crate::lifecycle::update_state::Lease::acquire_or_reuse(
+                    &releases,
+                )?)
+            } else {
+                None
+            }
+        };
+        let target_profile_aware_under_lease = ops.probe_installed_profile_aware(home, opts.target);
+        ensure!(
+            target_profile_aware_under_lease,
+            LifecycleError {
+                code: "profile_switch_fenced",
+                message: "Installed release is profile-unaware; refusing named profile switch.",
+            }
+        );
 
         // Phase 3: Draining -> Quiesced, OR replay unfinished Quiesced on retry (`W4-01`, `W4-04`).
         let phase_now = tx.kernel_phase()?;
@@ -3072,6 +3099,66 @@ mod tests {
         assert_eq!(
             show_in_home(home.path(), Some("blue")).unwrap()["paused"],
             false
+        );
+
+        // W4-05 (absent target) + W4-01 (managed releases dir no-deadlock) + W4-04 (no double pause gen):
+        let green_dir = profile_dir_in_home(home.path(), "green").unwrap();
+        fs::create_dir_all(&green_dir).unwrap();
+        let addr_c = format!("poa1{}7", "1".repeat(31));
+        let (_, green_cfg) = make_cfg(&green_dir, &chain, &addr_c);
+        write_active_target_in_home(
+            home.path(),
+            &ActiveTargetRecord {
+                schema: 1,
+                profile: "default".into(),
+                selection_generation: 30,
+                updated_at: now_unix_seconds(),
+            },
+        )
+        .unwrap();
+        let _ = remove_switch_transaction_in_home(home.path());
+        fs::create_dir_all(home.path().join(".local/share/agmi/releases")).unwrap();
+        let gen_before_drain = load_journal_snapshot_detailed(&default_cfg)
+            .control_generation
+            .unwrap();
+        assert!(
+            switch_in_home_with_ops(
+                home.path(),
+                SwitchOptions {
+                    target: "green",
+                    drain_seconds: 5,
+                    explicit_resume: true,
+                    dry_run: false,
+                },
+                &ops_c,
+                Some(TestSwitchFault::DrainingWrite as usize),
+            )
+            .await
+            .is_err()
+        );
+        // Concurrent operator initializes `green` (starts paused!) while switch is in `draining`.
+        let (_, _, green_paused) = crate::runtime::init_control_store(&green_cfg).unwrap();
+        assert!(green_paused);
+        let green_done = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "green",
+                drain_seconds: 5,
+                explicit_resume: true,
+                dry_run: false,
+            },
+            &ops_c,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(green_done["status"], "switched");
+        assert_eq!(green_done["target_resumed"], false);
+        assert_eq!(green_done["target_resume_superseded"], true);
+        assert_eq!(green_done["target_paused"], true);
+        assert_eq!(
+            load_journal_snapshot_detailed(&default_cfg).control_generation,
+            Some(gen_before_drain)
         );
     }
 

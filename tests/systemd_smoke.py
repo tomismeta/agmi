@@ -1457,8 +1457,11 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
 
     def cli(executable, *words, success=True):
         result = run([str(executable), '--json', *words], success=success)
-        envelope = json.loads(result.stdout if success or words[0] == 'update' else result.stderr)
+        raw = result.stdout if result.stdout.strip() else result.stderr
+        envelope = json.loads(raw)
         assert envelope['schema'] == 'agmi.cli.v1' and envelope['ok'] is success, envelope
+        if not success and envelope.get('type') == 'error':
+            return envelope['error']
         return envelope['data'] if success or words[0] == 'update' else envelope['error']
 
     def control():

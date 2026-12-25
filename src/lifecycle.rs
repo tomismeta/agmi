@@ -2521,4 +2521,47 @@ mod repair_tests {
             PathBuf::from("sub/api.key")
         );
     }
+
+    #[tokio::test]
+    async fn w4_09_noninteractive_verify_discovers_address_without_controlling_tty() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let addr = format!("poa1{}9", "1".repeat(31));
+        let chain = "minepoa-mainnet";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_addr = addr.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = format!("{{\"address\":\"{expected_addr}\",\"chain\":\"{chain}\"}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut cfg = Config::default();
+        cfg.network.chain = chain.into();
+        cfg.network.address = String::new();
+        cfg.network.base_url = format!("http://127.0.0.1:{port}");
+        cfg.network.trusted_origins = vec![format!("http://127.0.0.1:{port}")];
+        let plan = crate::net::origins::OriginPlan::primary_only(
+            reqwest::Url::parse(&cfg.network.base_url).unwrap(),
+        );
+        // `interactive = false` must discover the address cleanly without ever opening `/dev/tty`.
+        let discovered = verify(
+            &cfg,
+            b"pk_test_noninteractive_0123456789abcdef",
+            plan,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(discovered, addr);
+        let _ = server.await;
+    }
 }

@@ -1105,6 +1105,25 @@ pub fn apply_with_guard(
     validate_patch(&patch, &patch_shape(), 0)?;
     let source_path = path;
     let path = absolute_target(path)?;
+    // Serialize concurrent registered-profile mutations so disjointness cannot race (`W4-12`).
+    let mut _profile_ns_lock = None;
+    if !dry_run {
+        if let Ok(acct_home) = crate::profile::account_home()
+            && crate::profile::registered_profile_for_config_in_home(&acct_home, &path)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            _profile_ns_lock = Some(crate::profile::ProfileNamespaceLock::acquire(&acct_home)?);
+        } else if let Some(env_home) = dirs::home_dir()
+            && crate::profile::registered_profile_for_config_in_home(&env_home, &path)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            _profile_ns_lock = Some(crate::profile::ProfileNamespaceLock::acquire(&env_home)?);
+        }
+    }
     let lock = DirectoryLock::acquire(&path, true)?;
     let old_bytes = config_bytes(&path)?;
     let old_revision = check_revision(
@@ -1855,6 +1874,25 @@ pub fn guidance_set_with_guard(
     }
     let source_path = path;
     let path = absolute_target(path)?;
+    // Serialize concurrent registered-profile mutations so disjointness cannot race (`W4-12`).
+    let mut _profile_ns_lock = None;
+    if !dry_run {
+        if let Ok(acct_home) = crate::profile::account_home()
+            && crate::profile::registered_profile_for_config_in_home(&acct_home, &path)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            _profile_ns_lock = Some(crate::profile::ProfileNamespaceLock::acquire(&acct_home)?);
+        } else if let Some(env_home) = dirs::home_dir()
+            && crate::profile::registered_profile_for_config_in_home(&env_home, &path)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            _profile_ns_lock = Some(crate::profile::ProfileNamespaceLock::acquire(&env_home)?);
+        }
+    }
     let lock = DirectoryLock::acquire(&path, true)?;
     let bytes = config_bytes(&path)?;
     let old_config_revision = check_revision(

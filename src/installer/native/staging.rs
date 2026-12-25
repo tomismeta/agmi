@@ -446,19 +446,17 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
         request.action == "stage" || bound_dispute_capable(binary, true),
         installer_preflight_error("target_replay_fence_required")
     );
-    // Hold the installer lease across downgrade check + incoming activation when releases exist (W4-13).
-    let _downgrade_lease = if request.action != "stage" {
+    // Verify downgrade allowance under the installer lease and release BEFORE spawning
+    // the incoming binary so the child installer can acquire `.install-lock` (`W4-03`, `W4-13`).
+    if request.action != "stage" {
         let home = crate::store::account_home()?;
         let releases = home.join(".local/share/agmi/releases");
-        let lease = releases
+        let _downgrade_lease = releases
             .is_dir()
             .then(|| update_state::Lease::acquire_or_reuse(&releases))
             .transpose()?;
         crate::profile::check_downgrade_allowed_in_home(&home, binary)?;
-        lease
-    } else {
-        None
-    };
+    }
     let action = match request.action {
         "stage" => "install",
         "activate" => "update",

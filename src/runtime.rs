@@ -34,7 +34,9 @@ pub use host::{
     recovery_inspect, recovery_resolve, recovery_revoke, recovery_triage_filtered, resume, run,
     run_with_managed_target, status, status_compact, test_lane_webhook,
 };
-pub(crate) use host::{init_control_store, restore_update_pause, status_evidence};
+pub(crate) use host::{
+    init_control_store, restore_update_pause, status_evidence, wait_paused_drain,
+};
 use registry::NativeLanes;
 use services::{AnswerServices, GradeServices, MineServices};
 

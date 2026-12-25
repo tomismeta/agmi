@@ -719,6 +719,43 @@ pub fn resume(config: &Config) -> Result<()> {
     AccountLock::control_store(config, &gate)?.set_paused(false, &gate)
 }
 
+/// Wait for an already-paused journal to finish draining in-flight work without bumping
+/// `control.generation` a second time (used on interrupted `profile switch` draining retry, `W4-04`).
+pub(crate) async fn wait_paused_drain(config_path: &Path, drain_seconds: u64) -> Result<Value> {
+    let config = Config::load_metadata(config_path)?;
+    let Some(store) = Store::read_only(&config)? else {
+        return Ok(json!({"paused": true, "drained": true}));
+    };
+    let snap = store.drain_snapshot(&config)?;
+    anyhow::ensure!(
+        snap.paused,
+        "source profile is no longer paused during drain recovery"
+    );
+    let expected_db_id = snap.database_id;
+    let paused_generation = snap.generation;
+    let mut seen_spools: std::collections::BTreeSet<std::path::PathBuf> =
+        snap.spool_dirs.into_iter().collect();
+    drop(store);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(drain_seconds);
+    let mut final_probe;
+    let mut decision;
+    loop {
+        final_probe = probe_drain_once(&config, &expected_db_id, &mut seen_spools);
+        decision = evaluate_phase3_probe(&final_probe, paused_generation);
+        if decision.control_changed || decision.drained || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
+    }
+    Ok(json!({
+        "paused": decision.paused,
+        "drained": decision.drained,
+        "control_changed": decision.control_changed,
+    }))
+}
+
 pub(crate) fn init_control_store(config: &Config) -> Result<(String, i64, bool)> {
     config.validate()?;
     if config.network.address.is_empty() || config.network.credential_file.as_os_str().is_empty() {
@@ -1425,10 +1462,17 @@ pub async fn run_with_managed_target(
             )
         })?,
     );
+    if let Some(target) = managed_target {
+        // Re-verify selection generation and fences immediately BEFORE acquiring writer
+        // authority so stale startups never initialize a journal or `.binding` (`W4-14`).
+        crate::profile::verify_managed_target_unchanged(target)?;
+        crate::lifecycle::guard_managed_run_for_target(target)?;
+        crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;
+    }
     let (_account, mut store) = AccountLock::acquire(&config)?;
     if let Some(target) = managed_target {
-        // Re-verify selection generation and fences AFTER acquiring writer authority
-        // and BEFORE any journal recovery or runtime_state write (W4-14).
+        // Re-verify again AFTER acquiring writer authority and BEFORE any journal recovery
+        // or runtime_state write (`W4-14`).
         crate::profile::verify_managed_target_unchanged(target)?;
         crate::lifecycle::guard_managed_run_for_target(target)?;
         crate::profile::guard_managed_active_startup_in_home(&target.home, target, false)?;

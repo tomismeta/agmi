@@ -4348,6 +4348,21 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
         .unwrap();
     assert!(!managed_env_conflict.status.success());
 
+    // 4d. AGMI_PROFILE on allowed read-only inspection scopes next-action recommendations
+    //     to that inspected profile's config path rather than default (W4-18).
+    let scoped_out = binary()
+        .env("AGMI_PROFILE", "nonexistent-scope-probe")
+        .args(["--json", "health"])
+        .output()
+        .unwrap();
+    let scoped_json: serde_json::Value =
+        serde_json::from_slice(&scoped_out.stdout).expect("json health envelope on stdout");
+    let actions_str = scoped_json["data"]["next_actions"].to_string();
+    assert!(
+        actions_str.contains("nonexistent-scope-probe/config.toml"),
+        "expected next_actions to scope to AGMI_PROFILE config path, got: {actions_str}"
+    );
+
     // 5. Fresh `init --api-key-file` without `--account` refuses custom non-official networks,
     //    while `--key-stdin` continues to require `--account` at argument parsing.
     let tmp = tempfile::tempdir().unwrap();
