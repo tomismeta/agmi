@@ -422,3 +422,173 @@ async fn outbound_clients_send_accept_encoding_identity_by_default() {
         "expected Accept-Encoding: identity on wire, got:\n{request_raw}"
     );
 }
+
+#[test]
+fn non_public_ip_classifier_blocks_private_loopback_metadata_cgnat_ula_and_v4_mapped_v6() {
+    use std::net::IpAddr;
+
+    let blocked = [
+        "0.0.0.0",
+        "0.1.2.3",
+        "127.0.0.1",
+        "127.255.255.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "169.254.169.254",
+        "192.0.0.1",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "fe80::1",
+        "fec0::1",
+        "ff02::1",
+        "2001:db8::1",
+        "100::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.5",
+        "::ffff:100.64.1.2",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::1",
+    ];
+    for raw in blocked {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(
+            is_non_public_ip(ip),
+            "expected non-public refusal for {raw}"
+        );
+    }
+
+    let allowed = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "93.184.216.34",
+        "100.63.255.255",
+        "100.128.0.1",
+        "172.15.255.255",
+        "172.32.0.1",
+        "198.17.255.255",
+        "198.20.0.1",
+        "2606:4700:4700::1111",
+        "::ffff:1.1.1.1",
+        "64:ff9b::1.1.1.1",
+    ];
+    for raw in allowed {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(
+            !is_non_public_ip(ip),
+            "expected public IP allowed for {raw}"
+        );
+    }
+}
+
+#[test]
+fn dns_pin_mode_blocks_official_hosts_while_preserving_custom_and_loopback_origins() {
+    let loopback: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let metadata_v6: SocketAddr = "[::ffff:169.254.169.254]:443".parse().unwrap();
+    let public_ip: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+    // Official MinePOA hosts under OfficialHostsOnly filter non-public IPs and refuse when none remain.
+    for host in ["minepoa.com", "MINEPOA.ORG", "minepoa.com."] {
+        let err = filter_resolved_addrs(
+            host,
+            DnsPinMode::OfficialHostsOnly,
+            vec![loopback, metadata_v6],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<DestinationPolicyError>())
+                .is_some()
+        );
+
+        // Mixed DNS responses retain only verified public IPs.
+        let kept = filter_resolved_addrs(
+            host,
+            DnsPinMode::OfficialHostsOnly,
+            vec![loopback, public_ip, metadata_v6],
+        )
+        .unwrap();
+        assert_eq!(kept, vec![public_ip]);
+    }
+
+    // Custom / loopback origins keep v0.7.1 behavior under OfficialHostsOnly.
+    assert_eq!(
+        filter_resolved_addrs(
+            "relay.internal",
+            DnsPinMode::OfficialHostsOnly,
+            vec![loopback],
+        )
+        .unwrap(),
+        vec![loopback]
+    );
+
+    // AllHosts (Release, Advisory, PublicReports) refuses non-public IPs for every host.
+    let err = filter_resolved_addrs(
+        "release-assets.githubusercontent.com",
+        DnsPinMode::AllHosts,
+        vec![metadata_v6],
+    )
+    .unwrap_err();
+    assert!(
+        err.get_ref()
+            .and_then(|e| e.downcast_ref::<DestinationPolicyError>())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn reqwest_dns_policy_refusal_is_classified_as_policy_not_outage_retry() {
+    struct PoisonedResolver;
+    impl Resolve for PoisonedResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let host = name.as_str().to_owned();
+            Box::pin(async move {
+                let allowed = filter_resolved_addrs(
+                    &host,
+                    DnsPinMode::OfficialHostsOnly,
+                    vec!["[::ffff:169.254.169.254]:443".parse().unwrap()],
+                )
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+                Ok(Box::new(allowed.into_iter()) as Addrs)
+            })
+        }
+    }
+
+    let client = base_builder()
+        .dns_resolver(Arc::new(PoisonedResolver))
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let err = client
+        .get("https://minepoa.com/api/status")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        is_destination_policy_error(&err),
+        "expected DestinationPolicyError in reqwest error chain, got: {err:?}"
+    );
+    assert!(
+        !crate::net::origins::is_effect_preconnect_failure(&err),
+        "destination policy refusal must not trigger effect preconnect failover"
+    );
+    assert!(
+        crate::net::origins::classify_read_transport_failure(&err).is_none(),
+        "destination policy refusal must not be misclassified as transient connect outage"
+    );
+}

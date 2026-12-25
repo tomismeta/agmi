@@ -2098,7 +2098,8 @@ impl OriginRouter {
 }
 
 pub(crate) fn is_effect_preconnect_failure(error: &reqwest::Error) -> bool {
-    error.is_connect()
+    !super::is_destination_policy_error(error)
+        && error.is_connect()
         && !error.is_timeout()
         && !error.is_builder()
         && !error.is_redirect()
@@ -2107,7 +2108,12 @@ pub(crate) fn is_effect_preconnect_failure(error: &reqwest::Error) -> bool {
 }
 
 pub(crate) fn classify_read_transport_failure(error: &reqwest::Error) -> Option<OriginFailure> {
-    if error.is_builder() || error.is_redirect() || error.is_body() || error.is_decode() {
+    if super::is_destination_policy_error(error)
+        || error.is_builder()
+        || error.is_redirect()
+        || error.is_body()
+        || error.is_decode()
+    {
         return None;
     }
     if error.is_connect() {

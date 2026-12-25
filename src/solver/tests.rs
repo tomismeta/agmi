@@ -2569,3 +2569,26 @@ fn wave3_execution_deadline_reports_exact_controlling_timeout_limit() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_native_strips_notify_credentials_and_profile_env_vars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new().unwrap();
+    let probe = scratch.0.join("env-probe");
+    std::fs::write(
+        &probe,
+        b"#!/bin/sh\nprintf '%s|%s|%s' \"$NOTIFY_SOCKET\" \"$CREDENTIALS_DIRECTORY\" \"$AGMI_PROFILE\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Even if ambient variables were present in the parent, spawn_native calls env_clear()
+    // and must never forward NOTIFY_SOCKET, CREDENTIALS_DIRECTORY, or AGMI_PROFILE.
+    let child = spawn_native(&probe, None, &[], &scratch.0).unwrap();
+    let output = collect_native(child, Vec::new(), NativeProtocol::Discovery)
+        .await
+        .unwrap();
+    assert_eq!(output, b"||");
+}

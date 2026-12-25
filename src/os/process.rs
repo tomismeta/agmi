@@ -122,6 +122,81 @@ pub(crate) fn configure_inherit_fd(cmd: &mut Command, fd: RawFd) {
     }
 }
 
+/// Suppress core dumps in-process via `setrlimit(RLIMIT_CORE, 0)` without calling
+/// `PR_SET_DUMPABLE=0` (which would break Linux same-user `/proc/<pid>` verification).
+pub(crate) fn disable_core_dumps() {
+    #[cfg(unix)]
+    {
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `zero` is a valid `libc::rlimit` passed by pointer to POSIX `setrlimit`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) } == 0 {
+            return;
+        }
+        // Fallback for restricted containers/sandboxes that deny lowering `rlim_max`:
+        // preserve the current hard limit while still zeroing the soft limit.
+        // SAFETY: `libc::rlimit` is a plain C POD struct initialized by `getrlimit`.
+        let mut current: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `current` is a valid mutable out-pointer for POSIX `getrlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut current) } == 0 {
+            current.rlim_cur = 0;
+            // SAFETY: `current` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &current) };
+        }
+    }
+}
+
+/// Send a `systemd` `sd_notify(3)` datagram to `$NOTIFY_SOCKET` when present.
+/// Supports both filesystem paths (`/run/...`) and Linux `@abstract` Unix sockets.
+/// Best-effort and non-blocking: never blocks or panics if the socket is absent or unavailable.
+pub(crate) fn sd_notify(state: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(socket_spec) = std::env::var_os("NOTIFY_SOCKET") else {
+            return false;
+        };
+        sd_notify_socket(&socket_spec, state)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        false
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn sd_notify_socket(socket_spec: &std::ffi::OsStr, state: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixDatagram;
+
+    let raw = socket_spec.as_bytes();
+    if state.is_empty() || raw.len() < 2 || raw.contains(&0) {
+        return false;
+    }
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return false;
+    };
+    let _ = socket.set_nonblocking(true);
+    match raw[0] {
+        b'/' => socket
+            .send_to(state.as_bytes(), std::path::Path::new(socket_spec))
+            .is_ok_and(|sent| sent == state.len()),
+        #[cfg(target_os = "linux")]
+        b'@' => {
+            use std::os::linux::net::SocketAddrExt;
+            let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(&raw[1..]) else {
+                return false;
+            };
+            socket
+                .send_to_addr(state.as_bytes(), &addr)
+                .is_ok_and(|sent| sent == state.len())
+        }
+        _ => false,
+    }
+}
+
 #[cfg(unix)]
 pub(crate) struct ProbeOutput {
     pub status: ExitStatus,
@@ -1627,5 +1702,47 @@ mod tests {
         kicker.join().unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"after-eintr");
+    }
+
+    #[test]
+    fn sd_notify_sends_datagram_to_filesystem_socket_and_ignores_invalid_specs() {
+        use std::ffi::OsStr;
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("notify.sock");
+        let listener = UnixDatagram::bind(&sock_path).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        assert!(sd_notify_socket(sock_path.as_os_str(), "READY=1"));
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+
+        assert!(sd_notify_socket(sock_path.as_os_str(), "STOPPING=1"));
+        let n = listener.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"STOPPING=1");
+
+        // Relative, empty, or NUL-containing socket paths must return false without panicking.
+        assert!(!sd_notify_socket(OsStr::new(""), "READY=1"));
+        assert!(!sd_notify_socket(OsStr::new("relative.sock"), "READY=1"));
+        assert!(!sd_notify_socket(
+            OsStr::new("/nonexistent/agmi-notify.sock"),
+            "READY=1"
+        ));
+        assert!(!sd_notify_socket(sock_path.as_os_str(), ""));
+    }
+
+    #[test]
+    fn disable_core_dumps_zeroes_rlimit_core_soft_limit() {
+        disable_core_dumps();
+        // SAFETY: `libc::rlimit` is a plain C POD struct populated by POSIX `getrlimit`.
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `limit` is a valid mutable out-pointer for POSIX `getrlimit`.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) };
+        assert_eq!(rc, 0);
+        assert_eq!(limit.rlim_cur, 0);
     }
 }

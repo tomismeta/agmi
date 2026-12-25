@@ -7,7 +7,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
-Type=simple
+Type=notify
 ExecStart="%h/.local/share/agmi/releases/@AGMI_RELEASE_ID@/agmi" --config "%h/.config/agmi/config.toml" run
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 RuntimeDirectory=agmi
@@ -21,6 +21,7 @@ KillMode=control-group
 # termination if a local bug prevents bounded graceful shutdown.
 TimeoutStopSec=infinity
 UMask=0077
+LimitCORE=0
 NoNewPrivileges=true
 PrivateTmp=true
 LockPersonality=true

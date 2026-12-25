@@ -1380,6 +1380,10 @@ fn classify_hosted_identity(config: &Config, response: &Response) -> HostedIdent
         HostedIdentityBody::Mismatch => HostedIdentityOutcome::IdentityMismatch,
     }
 }
+pub fn disable_core_dumps() {
+    crate::os::process::disable_core_dumps();
+}
+
 pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     crate::lifecycle::guard_managed_run(config_path)?;
     let config_guard = crate::admin::lock_config_directory(config_path)?;
@@ -1425,6 +1429,7 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        crate::os::process::sd_notify("STOPPING=1");
         let _ = signal_stop.send(true);
     });
     let advisory = if !once && crate::update::advisory::background_policy()["enabled"] == true {
@@ -1435,7 +1440,11 @@ pub async fn run(config_path: &Path, once: bool) -> Result<()> {
     } else {
         None
     };
+    // Notify systemd only from `agmi run` after local config, credential, account-lock,
+    // and journal recovery initialization succeed, and before entering network loops.
+    crate::os::process::sd_notify("READY=1");
     let result = runtime.run_loop(once).await;
+    crate::os::process::sd_notify("STOPPING=1");
     let _ = stop_tx.send(true);
     if let Some(task) = advisory {
         crate::update::advisory::finish_background(task).await;

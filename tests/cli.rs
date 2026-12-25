@@ -4043,3 +4043,153 @@ fn credential_sentinel_never_leaks_across_cli_sinks() {
     }
     cleanup_locks();
 }
+
+#[cfg(unix)]
+#[test]
+fn notify_socket_only_fires_from_run_and_never_from_passive_commands_or_omp_env() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let state_dir = dir.path().join("state");
+    let key_path = dir.path().join("api.key");
+    let sock_path = dir.path().join("notify.sock");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&key_path, "pk_test_notify_fixture_0123456789abcdef\n").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let chain = format!("notify-chain-{}", std::process::id());
+    let address = format!("poa1{}2", "1".repeat(31));
+    let mut cfg = agmi::config::Config::default();
+    cfg.state_dir = state_dir.clone();
+    cfg.network.chain = chain.clone();
+    cfg.network.address = address.clone();
+    cfg.network.credential_file = key_path;
+    cfg.network.base_url = "https://minepoa.com".into();
+    cfg.network.trusted_origins = vec!["https://minepoa.com".into()];
+    cfg.capabilities.answer.mode = agmi::config::Mode::Off;
+    cfg.capabilities.judge.mode = agmi::config::Mode::Off;
+    cfg.capabilities.mine.mode = agmi::config::Mode::Off;
+    cfg.validate().unwrap();
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let lock_dir = real_passwd_home().join(".agmi-account-locks");
+    let lock_key = {
+        let mut h = Sha256::new();
+        h.update(format!("{chain}\n{address}").as_bytes());
+        format!("{:x}", h.finalize())
+    };
+    let cleanup_locks = || {
+        if let Ok(entries) = fs::read_dir(&lock_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&lock_key) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    };
+    cleanup_locks();
+
+    let listener = UnixDatagram::bind(&sock_path).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+
+    // Passive commands must never emit sd_notify datagrams even when NOTIFY_SOCKET is set.
+    for args in [
+        &["--json", "status"][..],
+        &["--json", "health"][..],
+        &["--json", "doctor"][..],
+        &["--json", "reads"][..],
+    ] {
+        let out = binary()
+            .env("NOTIFY_SOCKET", &sock_path)
+            .env("CREDENTIALS_DIRECTORY", "/tmp/should-not-leak")
+            .env("AGMI_PROFILE", "ignored-for-explicit-config")
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0 | 1 | 3)),
+            "unexpected status for {args:?}: {:?}",
+            out.status
+        );
+        if args == ["--json", "doctor"] {
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                parsed["data"]["credential_custody"]["status"],
+                "single_uid_fence_only"
+            );
+            assert_eq!(
+                parsed["data"]["credential_custody"]["private_file_verified"],
+                true
+            );
+        }
+    }
+    let mut buf = [0u8; 64];
+    assert!(
+        listener.recv(&mut buf).is_err(),
+        "passive commands must never send NOTIFY_SOCKET datagrams"
+    );
+
+    // `agmi run --once` with all lanes off initializes cleanly and emits READY=1 then STOPPING=1.
+    let run_out = binary()
+        .env("NOTIFY_SOCKET", &sock_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["run", "--once"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "agmi run --once failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let mut messages = Vec::new();
+    while let Ok(n) = listener.recv(&mut buf) {
+        messages.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert!(
+        messages.iter().any(|m| m == "READY=1"),
+        "expected READY=1 from agmi run, got: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m == "STOPPING=1"),
+        "expected STOPPING=1 from agmi run, got: {messages:?}"
+    );
+
+    // OmpConfig must forbid forwarding NOTIFY_SOCKET, CREDENTIALS_DIRECTORY, and AGMI_PROFILE.
+    for forbidden in ["NOTIFY_SOCKET", "CREDENTIALS_DIRECTORY", "AGMI_PROFILE"] {
+        let omp = agmi::config::OmpConfig {
+            env: vec![forbidden.to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            cfg_with_omp_env(&cfg, omp).validate().is_err(),
+            "omp.env must reject {forbidden}"
+        );
+    }
+
+    cleanup_locks();
+}
+
+#[cfg(unix)]
+fn cfg_with_omp_env(
+    base: &agmi::config::Config,
+    omp: agmi::config::OmpConfig,
+) -> agmi::config::Config {
+    let mut cfg = base.clone();
+    cfg.capabilities.answer.mode = agmi::config::Mode::Active;
+    cfg.capabilities.answer.model.harness = agmi::config::Harness::Omp;
+    cfg.capabilities.answer.model.model = "openai/gpt-5".into();
+    cfg.capabilities.answer.model.reasoning = "medium".into();
+    cfg.capabilities.answer.model.omp = Some(omp);
+    cfg
+}

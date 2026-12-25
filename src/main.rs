@@ -3291,6 +3291,7 @@ fn install_redacted_panic_hook() {
 }
 
 fn main() {
+    runtime::disable_core_dumps();
     install_redacted_panic_hook();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

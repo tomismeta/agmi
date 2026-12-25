@@ -939,6 +939,7 @@ pub fn check(path: &Path, repair: bool) -> Value {
     report["repairs"] = repairs;
     if let Some(current) = &loaded_config {
         attach_origin_policy(path, current, &mut report);
+        report["credential_custody"] = assess_credential_custody(current);
     }
     if let Some(count) = prelaunch_storms
         .last()
@@ -988,6 +989,105 @@ fn capture_command_stdout_bounded(
     out.status.success().then_some(out.stdout)
 }
 
+fn assess_credential_custody(config: &Config) -> Value {
+    use crate::config::{Harness, Mode};
+    use crate::spool::CredentialSeparation;
+    use std::collections::BTreeSet;
+
+    let private_file_verified = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::fs::symlink_metadata(&config.network.credential_file).is_ok_and(|meta| {
+                meta.file_type().is_file()
+                    && meta.uid() == crate::os::account::euid()
+                    && meta.permissions().mode() & 0o077 == 0
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::symlink_metadata(&config.network.credential_file)
+                .is_ok_and(|meta| meta.file_type().is_file())
+        }
+    };
+
+    let mut active_native = BTreeSet::new();
+    let mut active_spool_os_enforced = false;
+    let mut active_spool_unseparated = false;
+    let mut inspect_model = |model: &crate::config::ModelConfig| match model.harness {
+        Harness::Hermes => {
+            active_native.insert("hermes");
+        }
+        Harness::Openclaw => {
+            active_native.insert("openclaw");
+        }
+        Harness::Omp => {
+            active_native.insert("omp");
+        }
+        Harness::Spool => {
+            let sep = model
+                .spool
+                .as_ref()
+                .map_or(CredentialSeparation::OsEnforced, |s| {
+                    s.credential_separation
+                });
+            if sep == CredentialSeparation::OsEnforced {
+                active_spool_os_enforced = true;
+            } else {
+                active_spool_unseparated = true;
+            }
+        }
+    };
+
+    if config.capabilities.answer.mode == Mode::Active {
+        if let Some(loop_cfg) = config.effective_answer_loop() {
+            inspect_model(&loop_cfg.pitch_model);
+            inspect_model(&loop_cfg.sharpen_model);
+            inspect_model(&loop_cfg.select_model);
+        } else {
+            inspect_model(&config.capabilities.answer.model);
+        }
+    }
+    if config.capabilities.judge.mode == Mode::Active {
+        inspect_model(&config.capabilities.judge.model);
+    }
+
+    let active_native_list: Vec<&str> = active_native.into_iter().collect();
+    let (status, note) = if !private_file_verified {
+        (
+            "unavailable",
+            "credential file metadata is missing, non-regular, wrong owner, or readable outside owner UID",
+        )
+    } else if !active_native_list.is_empty() {
+        (
+            "single_uid_fence_only",
+            "owner-only credential file (0600) and child env/argv hygiene reduce accidental exposure, but active native harness children inherit this OS UID",
+        )
+    } else if active_spool_unseparated {
+        (
+            "single_uid_fence_only",
+            "active spool lane declares credential_separation=none; same-UID spool workers share OS account privileges",
+        )
+    } else if active_spool_os_enforced {
+        (
+            "two_uid_enforced",
+            "credential file is owner-only (0600) and all active model lanes cross an os_enforced spool boundary without same-UID native harnesses",
+        )
+    } else {
+        (
+            "single_uid_fence_only",
+            "credential file is owner-only (0600) with no active separate-UID model boundary",
+        )
+    };
+
+    json!({
+        "status": status,
+        "private_file_verified": private_file_verified,
+        "active_native_harnesses": active_native_list,
+        "note": note,
+    })
+}
+
 fn check_systemd_linger() -> Option<Value> {
     #[cfg(target_os = "linux")]
     {
@@ -995,7 +1095,8 @@ fn check_systemd_linger() -> Option<Value> {
         use std::time::Duration;
 
         let uid = crate::os::account::euid();
-        let mut cmd = Command::new("loginctl");
+        let loginctl = crate::solver::resolve_trusted_executable(Path::new("loginctl")).ok()?;
+        let mut cmd = Command::new(loginctl);
         cmd.args(["show-user", &uid.to_string(), "-p", "Linger", "--value"]);
         let buf = capture_command_stdout_bounded(cmd, Duration::from_secs(3), 16 * 1024)?;
         let text = String::from_utf8_lossy(&buf).trim().to_ascii_lowercase();
@@ -1064,7 +1165,10 @@ fn parse_systemd_unit_active_state(stdout: &str) -> Option<(bool, &str)> {
         ) => s,
         _ => return None,
     };
-    Some((active == Some("active"), state))
+    Some((
+        matches!(active, Some("active" | "activating" | "reloading")),
+        state,
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1142,8 +1246,9 @@ fn check_systemd_autostart() -> Option<Value> {
         use std::process::Command;
         use std::time::Duration;
 
+        let systemctl = crate::solver::resolve_trusted_executable(Path::new("systemctl")).ok()?;
         let show_unit = |unit: &str| -> Option<String> {
-            let mut cmd = Command::new("systemctl");
+            let mut cmd = Command::new(&systemctl);
             cmd.args([
                 "--user",
                 "show",
@@ -2047,5 +2152,64 @@ mod tests {
                 "rejection": "authentication_failed"
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_custody_distinguishes_single_uid_native_from_two_uid_spool_without_reading_key() {
+        use crate::config::{Harness, Mode, SpoolConfig};
+        use crate::spool::CredentialSeparation;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("api.key");
+        // Write a sentinel that is never read; test also verifies non-0600 fails closed.
+        std::fs::write(&key_path, b"poa_custody_never_read_0123456789").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.network.credential_file = key_path.clone();
+        cfg.capabilities.answer.mode = Mode::Active;
+        cfg.capabilities.answer.model.harness = Harness::Hermes;
+        cfg.capabilities.judge.mode = Mode::Off;
+
+        let loose = assess_credential_custody(&cfg);
+        assert_eq!(loose["status"], "unavailable");
+        assert_eq!(loose["private_file_verified"], false);
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let native = assess_credential_custody(&cfg);
+        assert_eq!(native["status"], "single_uid_fence_only");
+        assert_eq!(native["private_file_verified"], true);
+        assert_eq!(native["active_native_harnesses"], json!(["hermes"]));
+
+        // Switching the active lane to an OS-enforced spool boundary elevates custody honestly.
+        cfg.capabilities.answer.model.harness = Harness::Spool;
+        cfg.capabilities.answer.model.spool = Some(SpoolConfig {
+            dir: dir.path().join("spool"),
+            credential_separation: CredentialSeparation::OsEnforced,
+            ..SpoolConfig::default()
+        });
+        let two_uid = assess_credential_custody(&cfg);
+        assert_eq!(two_uid["status"], "two_uid_enforced");
+        assert_eq!(two_uid["private_file_verified"], true);
+        assert_eq!(two_uid["active_native_harnesses"], json!([]));
+
+        // Spool with credential_separation=none stays honestly single_uid_fence_only.
+        cfg.capabilities
+            .answer
+            .model
+            .spool
+            .as_mut()
+            .unwrap()
+            .credential_separation = CredentialSeparation::None;
+        let same_uid_spool = assess_credential_custody(&cfg);
+        assert_eq!(same_uid_spool["status"], "single_uid_fence_only");
+
+        // Activating Type=notify unit also keeps autostart check active.
+        let activating =
+            parse_systemd_autostart("ActiveState=activating\nUnitFileState=linked\n").unwrap();
+        assert_eq!(activating["enabled"], false);
+        assert_eq!(activating["status"], "needs_review");
     }
 }

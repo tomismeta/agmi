@@ -744,6 +744,10 @@ pub fn compact_diagnostics(data: &mut Value) {
             "service_autostart",
             "checked,enabled,status,unit_file_state,timer_unit_file_state,timer_active,dangling_wants_links,note",
         ),
+        (
+            "credential_custody",
+            "status,private_file_verified,active_native_harnesses,note",
+        ),
     ] {
         if source[name].is_object() {
             out[name] = fields(&source[name], cols, &mut truncated);
