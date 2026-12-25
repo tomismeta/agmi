@@ -3935,7 +3935,7 @@ fn credential_sentinel_never_leaks_across_cli_sinks() {
     let cfg_path = root.join("config.toml");
     let state_dir = root.join("state");
     let chain = format!("sentinel-chain-{}", std::process::id());
-    let address = format!("poa1{}", "b".repeat(32));
+    let address = format!("poa1{}", "1".repeat(32));
     let mut cfg = agmi::config::Config::default();
     cfg.state_dir = state_dir.clone();
     cfg.network.base_url = "https://minepoa.com".into();
@@ -3943,6 +3943,8 @@ fn credential_sentinel_never_leaks_across_cli_sinks() {
     cfg.network.chain = chain.clone();
     cfg.network.address = address.clone();
     cfg.network.credential_file = key_path.clone();
+    cfg.validate()
+        .expect("sentinel fixture config must validate cleanly");
     let cfg_toml = toml::to_string(&cfg).unwrap();
     fs::write(&cfg_path, cfg_toml).unwrap();
     fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -3963,40 +3965,50 @@ fn credential_sentinel_never_leaks_across_cli_sinks() {
         }
     };
 
-    let commands: &[&[&str]] = &[
-        &["config", "check"],
-        &["--json", "config", "check"],
-        &["config", "show"],
-        &["--json", "config", "show"],
-        &["pause"],
-        &["--json", "pause"],
-        &["status"],
-        &["--json", "status"],
-        &["--json", "status", "--verbose"],
-        &["health"],
-        &["health", "--summary"],
-        &["--json", "health"],
-        &["doctor"],
-        &["--json", "doctor"],
-        &["reads"],
-        &["--json", "reads"],
-        &["logs"],
-        &["--json", "logs"],
-        &["epoch"],
-        &["--json", "epoch"],
-        &["recover", "triage"],
-        &["--json", "recover", "triage"],
-        &["resume"],
-        &["--json", "pause"],
+    let commands: &[(&[&str], &[i32])] = &[
+        (&["config", "check"], &[0]),
+        (&["--json", "config", "check"], &[0]),
+        (&["config", "show"], &[0]),
+        (&["--json", "config", "show"], &[0]),
+        (&["pause"], &[0]),
+        (&["--json", "pause"], &[0]),
+        (&["status"], &[0]),
+        (&["--json", "status"], &[0]),
+        (&["--json", "status", "--verbose"], &[0]),
+        (&["health"], &[0, 1, 3]),
+        (&["health", "--summary"], &[0, 1, 3]),
+        (&["--json", "health"], &[0, 1, 3]),
+        (&["doctor"], &[0, 1]),
+        (&["--json", "doctor"], &[0, 1]),
+        (&["reads"], &[0]),
+        (&["--json", "reads"], &[0]),
+        (&["logs"], &[0]),
+        (&["--json", "logs"], &[0]),
+        (&["epoch"], &[0]),
+        (&["--json", "epoch"], &[0]),
+        (&["recover", "triage"], &[0]),
+        (&["--json", "recover", "triage"], &[0]),
+        (&["resume"], &[0]),
+        (&["--json", "pause"], &[0]),
     ];
 
-    for args in commands {
+    for (args, expected_codes) in commands {
         let out = binary()
             .arg("--config")
             .arg(&cfg_path)
             .args(*args)
             .output()
             .unwrap();
+        let code = out.status.code().unwrap_or(-1);
+        assert!(
+            expected_codes.contains(&code),
+            "unexpected exit code {code} for {args:?}; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.stdout.is_empty(),
+            "expected non-empty output for {args:?}"
+        );
         let needle = SENTINEL.as_bytes();
         assert!(
             !out.stdout.windows(needle.len()).any(|w| w == needle),
@@ -4008,22 +4020,24 @@ fn credential_sentinel_never_leaks_across_cli_sinks() {
         );
     }
 
-    if state_dir.is_dir() {
-        let needle = SENTINEL.as_bytes();
-        let mut stack = vec![state_dir];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir).unwrap().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    let bytes = fs::read(&path).unwrap();
-                    assert!(
-                        !bytes.windows(needle.len()).any(|w| w == needle),
-                        "credential sentinel leaked into state artifact {}",
-                        path.display()
-                    );
-                }
+    assert!(
+        state_dir.join("state.sqlite3").is_file(),
+        "expected initialized state.sqlite3 after pause/resume sweep"
+    );
+    let needle = SENTINEL.as_bytes();
+    let mut stack = vec![state_dir];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "credential sentinel leaked into state artifact {}",
+                    path.display()
+                );
             }
         }
     }

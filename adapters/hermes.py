@@ -246,6 +246,8 @@ def main():
             extra_agent_kwargs["request_overrides"] = overrides
         if use_modern_persistence:
             db = open_persistence(profile_scope(home=Path.cwd()), eager=True)
+            if db is None or not callable(getattr(db, "close", None)):
+                raise RuntimeError("unsupported Hermes persistence handle")
             extra_agent_kwargs["persistence"] = db
             if "session_db" in agent_params:
                 extra_agent_kwargs["session_db"] = db

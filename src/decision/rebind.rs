@@ -755,8 +755,15 @@ mod kani_proofs {
         if !obs.controller_stopped || obs.pending_managed_update {
             assert!(matches!(class, Classification::Refuse(_)));
         }
-        kani::cover!(matches!(class, Classification::Refuse(_)));
-        kani::cover!(matches!(class, Classification::Relocation));
+        kani::cover!(
+            matches!(
+                obs.binding,
+                BindingState::PresentValid | BindingState::PresentLegacyUnanchored
+            ) && obs.journal_dispatch_seq < obs.binding_dispatch_seq
+        );
+        kani::cover!(obs.binding == BindingState::AbsentWithEstablishedMarker);
+        kani::cover!(obs.binding == BindingState::PresentMismatchedIdentityOrDb);
+        kani::cover!(!obs.controller_stopped || obs.pending_managed_update);
     }
 
     #[kani::proof]

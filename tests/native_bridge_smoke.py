@@ -558,8 +558,18 @@ class HermesContract(unittest.TestCase):
         self.assertNotIn('session_db', modern_only_events[3])
         (self.native / 'hermes_state.py').unlink()
 
-        # 4. If agent.close() raises, db.close() still runs once.
+        # 4. Modern Hermes whose open_persistence() returns None refuses before inference.
         shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
+        (self.native / 'persistence_assembly.py').write_text(
+            HERMES_PERSISTENCE.replace('return PersistenceHandle(path)', 'return None'))
+        (self.native / 'run_agent.py').write_text(HERMES_AGENT)
+        none_res, none_events = self.invoke()
+        self.assert_prelaunch_refusal(none_res, 78)
+        self.assertNotIn('run', [e['event'] for e in none_events])
+
+        # 5. If agent.close() raises, db.close() still runs once.
+        shutil.rmtree(self.native / '__pycache__', ignore_errors=True)
+        (self.native / 'persistence_assembly.py').write_text(HERMES_PERSISTENCE)
         (self.native / 'run_agent.py').write_text(HERMES_AGENT)
         close_res, close_events = self.invoke('agent_close_exception')
         self.assertEqual(close_res.returncode, 1)

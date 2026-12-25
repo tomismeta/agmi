@@ -158,12 +158,17 @@ def cmd_check_extracted_crate(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.extracted_dir).resolve()
     if not root.is_dir():
         raise SystemExit(f"extracted crate directory not found: {root}")
+    image_re = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     broken: list[str] = []
     for doc in sorted(root.rglob("*.md")):
         text = doc.read_text(encoding="utf-8")
-        for match in link_re.finditer(text):
-            target = match.group(1).strip()
+        # Check inline image destinations first, then replace inline image syntax so
+        # enclosing linked-badge destinations like `[![alt](img)](dest)` are also checked.
+        targets = [m.group(1).strip() for m in image_re.finditer(text)]
+        unwrapped = image_re.sub("IMG", text)
+        targets.extend(m.group(1).strip() for m in link_re.finditer(unwrapped))
+        for target in targets:
             if target.startswith(("http://", "https://", "mailto:", "#")):
                 continue
             rel = target.split("#", 1)[0]

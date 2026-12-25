@@ -74,10 +74,11 @@ pub(crate) fn wait_exited_nowait(pid: u32) -> io::Result<WaitExited> {
 
 #[cfg(unix)]
 pub(crate) fn kill_group(pgid: u32, signal: i32) -> io::Result<()> {
-    if pgid == 0 || pgid > i32::MAX as u32 {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pgid"));
     }
-    // SAFETY: `pgid` is validated in `1..=i32::MAX`, so `-(pgid as pid_t)` cannot overflow or equal -1.
+    // SAFETY: `pgid` is validated in `2..=i32::MAX`, so `-(pgid as pid_t)` cannot overflow,
+    // equal `0`, or equal `-1` (which would broadcast to all reachable processes).
     if unsafe { libc::kill(-(pgid as libc::pid_t), signal) } != 0 {
         return Err(io::Error::last_os_error());
     }

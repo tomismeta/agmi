@@ -84,12 +84,20 @@ def main():
                         # Wire-only mock: signal the test driver and wait for release
                         # without ever opening or mutating agmi's SQLite journal directly.
                         page0_arrived.set()
-                        allow_page0.wait(timeout=10)
+                        if not allow_page0.wait(timeout=10):
+                            with guard:
+                                shared['barrier_timeout'] = 'allow_page0'
+                            self.send_error(504)
+                            return
                         body['has_more'] = True
                     else:
                         body['assignments'][0]['answer_txid'] = 'b' * 64
                         shared['second_page'] = True
-                        release_page.wait(timeout=10)
+                        if not release_page.wait(timeout=10):
+                            with guard:
+                                shared['barrier_timeout'] = 'release_page'
+                            self.send_error(504)
+                            return
             elif route.endswith('/api/job/fixture-job'):
                 body = ({'state': 'done', 'ok': True, 'id': 'b' * 64}
                         if shared['complete'] else {'state': 'queued'})
@@ -335,10 +343,13 @@ mode = "off"
                 # Simulate elapsed wall time in the test driver (never inside the wire mock)
                 # before releasing page 0 so request progress must refresh controller liveness.
                 with sqlite3.connect(shared['database']) as connection:
-                    connection.execute('UPDATE runtime_state SET observed_at=?',
-                                       (int(time.time()) - 1000,))
+                    cur = connection.execute('UPDATE runtime_state SET observed_at=?',
+                                             (int(time.time()) - 1000,))
+                    assert cur.rowcount == 1, f'expected 1 runtime_state row aged, got {cur.rowcount}'
                 allow_page0.set()
                 wait_until(lambda: shared.get('second_page', False))
+                with guard:
+                    assert 'barrier_timeout' not in shared, f"mock barrier timed out: {shared['barrier_timeout']}"
                 health = invoke('health')['data']
                 stale = 'controller_stale' in health['issues']
                 assert stale == args.baseline, 'request progress did not refresh controller liveness'

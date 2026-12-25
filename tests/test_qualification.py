@@ -1104,6 +1104,14 @@ class TestCheckExtractedCrate(unittest.TestCase):
             self.assertNotEqual(proc2.returncode, 0)
             self.assertIn("escapes crate root", proc2.stderr)
 
+            (root / "README.md").write_text(
+                "[![Rust](https://example.invalid/rust.svg)](./rust-toolchain.toml)\n",
+                encoding="utf-8",
+            )
+            proc3 = self.run_helper(str(root))
+            self.assertNotEqual(proc3.returncode, 0)
+            self.assertIn("missing in crate", proc3.stderr)
+
     def test_rejects_unreleased_or_mismatched_changelog_on_tag(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

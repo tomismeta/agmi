@@ -457,7 +457,8 @@ mod kani_proofs {
             decide_step(kind, AttemptOutcome::PostSendOrBodyFailure, guard, budget),
             Disposition::Stop
         );
-        kani::cover!(kind == RequestKind::Read);
+        kani::cover!(kind == RequestKind::ReadGet);
+        kani::cover!(kind == RequestKind::ReadNonGet);
         kani::cover!(kind == RequestKind::Effect);
     }
 
