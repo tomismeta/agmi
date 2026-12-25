@@ -173,7 +173,8 @@ pub(crate) fn with_advisory_owner<T>(work: impl FnOnce() -> Result<T>) -> Result
     #[cfg(not(target_os = "linux"))]
     {
         let home = crate::store::account_home()?;
-        let selected = observe_selected(&home.join(".config/agmi/config.toml"));
+        let canonical = crate::profile::active_config_path_in_home(&home)?;
+        let selected = observe_selected(&canonical);
         ensure!(
             selected.ownership == "unmanaged",
             "advisory_adoption_deferred"

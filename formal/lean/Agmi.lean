@@ -5,6 +5,7 @@ import Agmi.Lifecycle
 import Agmi.OriginRouting
 import Agmi.Outcome
 import Agmi.Pacing
+import Agmi.ProfileSwitch
 import Agmi.ReadDemand
 import Agmi.Rebind
 import Agmi.Reconciliation

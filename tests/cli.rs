@@ -4230,3 +4230,101 @@ fn cfg_with_omp_env(
     cfg.capabilities.answer.model.omp = Some(omp);
     cfg
 }
+
+#[cfg(unix)]
+#[test]
+fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_boundaries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Candidate binary advertises profile subcommands via `commands --json`, enabling
+    //    capability-based N-1 downgrade detection without modifying BUILD-INFO.txt.
+    let bin_path = std::path::Path::new(env!("CARGO_BIN_EXE_agmi"));
+    assert!(
+        agmi::profile::target_binary_profile_aware(bin_path),
+        "candidate binary must report profile awareness via commands --json"
+    );
+
+    // 2. Mutual exclusion between --profile, --config, --root, and --managed-active.
+    let conflict = binary()
+        .args(["--profile", "default", "--root", "/tmp", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let conflict_cfg = binary()
+        .args(["--profile", "default", "--config", "/tmp/c.toml", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_cfg.status.code(), Some(2));
+
+    // 3. AGMI_PROFILE is strictly refused on mutating / service-affecting commands.
+    for args in [
+        &["--json", "pause"][..],
+        &["--json", "resume"][..],
+        &["--json", "doctor", "--repair"][..],
+        &["--json", "profile", "switch", "default"][..],
+    ] {
+        let out = binary()
+            .env("AGMI_PROFILE", "muninn")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "AGMI_PROFILE must be refused on {args:?}"
+        );
+        let stderr_or_stdout = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stderr_or_stdout.contains("profile_env_refused"),
+            "expected profile_env_refused for {args:?}, got: {stderr_or_stdout}"
+        );
+    }
+
+    // 4. --profile is refused on installation-wide service/releases/update commands.
+    let svc_refused = binary()
+        .args(["--profile", "muninn", "--json", "service", "status"])
+        .output()
+        .unwrap();
+    assert!(!svc_refused.status.success());
+
+    // 5. Fresh `init --api-key-file` without `--account` refuses custom non-official networks,
+    //    while `--key-stdin` continues to require `--account` at argument parsing.
+    let tmp = tempfile::tempdir().unwrap();
+    let key = tmp.path().join("api.key");
+    fs::write(&key, "pk_test_init_discovery_0123456789abcdef\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let custom_refused = binary()
+        .args([
+            "--root",
+            tmp.path().join("box").to_str().unwrap(),
+            "--json",
+            "init",
+            "--api-key-file",
+            key.to_str().unwrap(),
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !custom_refused.status.success(),
+        "custom network must still require explicit --account for --api-key-file"
+    );
+
+    let stdin_requires_account = binary()
+        .args([
+            "--root",
+            tmp.path().join("box2").to_str().unwrap(),
+            "init",
+            "--key-stdin",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(stdin_requires_account.status.code(), Some(2));
+}

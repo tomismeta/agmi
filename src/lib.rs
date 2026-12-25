@@ -38,6 +38,8 @@ pub mod logs;
 mod net;
 pub(crate) mod os;
 #[doc(hidden)]
+pub mod profile;
+#[doc(hidden)]
 pub mod protocol;
 #[doc(hidden)]
 pub mod registration;

@@ -10,6 +10,7 @@ mod lifecycle;
 mod origin_routing;
 mod outcome;
 mod pacing;
+mod profile_switch;
 mod read_demand;
 mod rebind;
 mod reconciliation;
@@ -119,6 +120,7 @@ struct BranchCoverage {
     origin_routing: origin_routing::Coverage,
     rebind: rebind::Coverage,
     pacing: pacing::Coverage,
+    profile_switch: profile_switch::Coverage,
     read_demand: read_demand::Coverage,
     circuit_breaker: circuit_breaker::Coverage,
     spool_arbiter: spool_arbiter::Coverage,
@@ -136,6 +138,7 @@ impl BranchCoverage {
         self.origin_routing.assert_complete();
         self.rebind.assert_complete();
         self.pacing.assert_complete();
+        self.profile_switch.assert_complete();
         self.read_demand.assert_complete();
         self.circuit_breaker.assert_complete();
         self.spool_arbiter.assert_complete();
@@ -152,6 +155,7 @@ impl BranchCoverage {
             + self.origin_routing.total()
             + self.rebind.total()
             + self.pacing.total()
+            + self.profile_switch.total()
             + self.read_demand.total()
             + self.circuit_breaker.total()
             + self.spool_arbiter.total()
@@ -174,6 +178,7 @@ fn build_vectors() -> (Vec<(String, String, Value)>, BranchCoverage) {
     origin_routing::push_vectors(&mut sink, &mut rng, &mut cov.origin_routing);
     rebind::push_vectors(&mut sink, &mut rng, &mut cov.rebind);
     pacing::push_vectors(&mut sink, &mut rng, &mut cov.pacing);
+    profile_switch::push_vectors(&mut sink, &mut rng, &mut cov.profile_switch);
     read_demand::push_vectors(&mut sink, &mut rng, &mut cov.read_demand);
     circuit_breaker::push_vectors(&mut sink, &mut rng, &mut cov.circuit_breaker);
     spool_arbiter::push_vectors(&mut sink, &mut rng, &mut cov.spool_arbiter);

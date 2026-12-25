@@ -1345,7 +1345,8 @@ async fn check_path(
 pub async fn standalone_check(config_path: &Path) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut context = LocalUpdateContext::observe(config_path);
-    let canonical = crate::store::account_home()?.join(".config/agmi/config.toml");
+    let home = crate::store::account_home()?;
+    let canonical = crate::profile::active_config_path_in_home(&home)?;
     let canonical_owner = installer::observe_selected(&canonical);
     let canonical_owner = serde_json::to_value(canonical_owner)?;
     if context.selected["ownership"] == "unmanaged" && canonical_owner["ownership"] != "unmanaged" {

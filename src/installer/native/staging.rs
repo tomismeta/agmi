@@ -446,6 +446,10 @@ pub(super) fn incoming(binary: &Path, request: &Request<'_>, started: &mut bool)
         request.action == "stage" || bound_dispute_capable(binary, true),
         installer_preflight_error("target_replay_fence_required")
     );
+    if request.action != "stage" {
+        let home = crate::store::account_home()?;
+        crate::profile::check_downgrade_allowed_in_home(&home, binary)?;
+    }
     let action = match request.action {
         "stage" => "install",
         "activate" => "update",

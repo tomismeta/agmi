@@ -236,6 +236,17 @@ EXPECTED_LEAN_THEOREMS: tuple[str, ...] = (
     "Agmi.StoreControl.unreadable_seal_blocks_cleanup",
     "Agmi.StoreControl.mismatched_token_never_recovers",
     "Agmi.StoreControl.historical_seal_restricted",
+    # ProfileSwitch (10)
+    "Agmi.ProfileSwitch.commit_requires_drain_stopped_and_authority",
+    "Agmi.ProfileSwitch.startup_requires_verified_active_unfenced",
+    "Agmi.ProfileSwitch.no_implicit_target_resume",
+    "Agmi.ProfileSwitch.resume_requires_selected_target_and_authority",
+    "Agmi.ProfileSwitch.source_restore_requires_owned_and_exact_authority",
+    "Agmi.ProfileSwitch.update_pending_always_holds",
+    "Agmi.ProfileSwitch.foreign_or_corrupt_always_holds",
+    "Agmi.ProfileSwitch.cancelled_never_commits_or_resumes",
+    "Agmi.ProfileSwitch.crash_at_selected_preserves_monotonic_forward",
+    "Agmi.ProfileSwitch.downgrade_refused_when_named_active_and_unaware",
 )
 
 # Authoritative CI-enforced Kani Rust proof harness inventory (private formal/kani crate).
@@ -337,13 +348,20 @@ EXPECTED_KANI_HARNESSES: frozenset[str] = frozenset(
         "decision::store_control::kani_proofs::sc_device_shift",
         "decision::store_control::kani_proofs::sc_lane_cas",
         "decision::store_control::kani_proofs::sc_seal_admissibility",
+        # profile_switch (6)
+        "decision::profile_switch::kani_proofs::ps_commit_requires_drain_stopped_authority",
+        "decision::profile_switch::kani_proofs::ps_startup_requires_selected_verified_unfenced",
+        "decision::profile_switch::kani_proofs::ps_no_implicit_target_resume_or_stale_source_restore",
+        "decision::profile_switch::kani_proofs::ps_update_pending_or_foreign_always_holds",
+        "decision::profile_switch::kani_proofs::ps_crash_after_selection_is_monotonic",
+        "decision::profile_switch::kani_proofs::ps_downgrade_fence_requires_default_or_aware_target",
     }
 )
 
-# Exact number of Kani harnesses containing `kani::cover!` statements (all 83 harnesses across
-# all 13 kernels). Kani 0.68.0 `--output-format terse` emits one
+# Exact number of Kani harnesses containing `kani::cover!` statements (all 89 harnesses across
+# all 14 kernels). Kani 0.68.0 `--output-format terse` emits one
 # `** X of Y cover properties satisfied` line per harness that declares cover properties.
-EXPECTED_KANI_COVER_SUMMARIES = 83
+EXPECTED_KANI_COVER_SUMMARIES = 89
 KANI_COVER_SUMMARY_RE = re.compile(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
 
 

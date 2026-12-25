@@ -810,9 +810,19 @@ async fn init_inner(
         }
     }
     let interactive = options.credential_file.is_none() && !options.key_stdin;
+    // Allow address auto-discovery for fresh `--api-key-file` onboarding on the official
+    // MinePOA network only; keep `--account` mandatory for `--key-stdin`, custom networks,
+    // and any existing config/journal state.
+    let fresh_file_discovery = options.credential_file.is_some()
+        && options.account.is_none()
+        && config.network.is_shipped_minepoa()
+        && !path.exists()
+        && !config.state_dir.join("state.sqlite3").exists()
+        && !config.state_dir.join(".binding").exists();
+    let allow_discovery = interactive || fresh_file_discovery;
     ensure!(
-        interactive || options.account.is_some(),
-        "noninteractive input requires an account"
+        allow_discovery || options.account.is_some(),
+        "noninteractive input requires an account (address auto-discovery for --api-key-file requires a fresh official MinePOA configuration)"
     );
     (if options.account == Some("") {
         Err(crate::config::ConfigDiagnostic::field("network.address", "Invalid account address.").into())
@@ -869,8 +879,13 @@ async fn init_inner(
             origins.join(" and ")
         );
     }
-    let verified_address =
-        verify(&config, &bytes.0, origin_policy.plan.clone(), interactive).await?;
+    let verified_address = verify(
+        &config,
+        &bytes.0,
+        origin_policy.plan.clone(),
+        allow_discovery,
+    )
+    .await?;
     config.network.address = verified_address;
     // Check the discovered account's writer marker before offering to save.
     if options.account.is_none() {

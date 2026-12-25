@@ -7,7 +7,7 @@ use agmi::{
     admin,
     capability::LaneId,
     config::{Config, NetworkConfig},
-    doctor, epoch, health, lifecycle, logs, registration, runtime, update,
+    doctor, epoch, health, lifecycle, logs, profile, registration, runtime, update,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -32,13 +32,20 @@ const BATCH_EXIT: &str = "With --epochs --confirm, partial=true can exit 0. Insp
 )]
 struct Cli {
     #[arg(help = "Local TOML configuration. Credentials are referenced, never embedded")]
-    #[arg(long, global = true, conflicts_with = "root")]
+    #[arg(long, global = true, conflicts_with_all = ["root", "profile", "managed_active"])]
     config: Option<PathBuf>,
     #[arg(
-        help = "Portable single-directory root (<DIR>/config.toml, <DIR>/state, <DIR>/spool). Mutually exclusive with --config; account locks remain pinned to OS passwd home"
+        help = "Portable single-directory root (<DIR>/config.toml, <DIR>/state, <DIR>/spool). Mutually exclusive with --config and --profile; account locks remain pinned to OS passwd home"
     )]
-    #[arg(long, global = true, conflicts_with = "config", value_name = "DIR")]
+    #[arg(long, global = true, conflicts_with_all = ["config", "profile", "managed_active"], value_name = "DIR")]
     root: Option<PathBuf>,
+    #[arg(
+        help = "Named profile under ~/.local/share/agmi-profiles/<NAME> (or 'default' for ~/.config/agmi/config.toml). Mutually exclusive with --config and --root"
+    )]
+    #[arg(long, global = true, conflicts_with_all = ["config", "root", "managed_active"], value_name = "NAME")]
+    profile: Option<String>,
+    #[arg(long, global = true, hide = true, conflicts_with_all = ["config", "root", "profile"])]
+    managed_active: bool,
     #[arg(help = "Emit a versioned JSON envelope")]
     #[arg(long, global = true)]
     json: bool,
@@ -90,7 +97,7 @@ enum Command {
     )]
     Init {
         #[arg(
-            help = "Expected public address. Required for noninteractive input; otherwise discovered from MinePOA"
+            help = "Expected public address. Required for --key-stdin and custom networks; auto-discovered from MinePOA for fresh --api-key-file or interactive prompt"
         )]
         #[arg(long)]
         account: Option<String>,
@@ -104,7 +111,7 @@ enum Command {
         #[arg(long)]
         network_config: Option<PathBuf>,
         #[arg(help = "Reference an existing private credential; never copy or replace it")]
-        #[arg(long, conflicts_with_all = ["key_stdin", "key_prompt"], requires = "account")]
+        #[arg(long, conflicts_with_all = ["key_stdin", "key_prompt"])]
         api_key_file: Option<PathBuf>,
         #[arg(help = "Read a key from stdin, never from a command argument")]
         #[arg(long, requires = "account")]
@@ -260,6 +267,13 @@ there is no automatic risk approval or older-journal rollback."#)]
     Releases {
         #[command(subcommand)]
         command: ReleasesCommand,
+    },
+    #[command(
+        about = "Manage single-active named profiles under ~/.local/share/agmi-profiles/<name>"
+    )]
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
     },
     #[command(about = "Inspect private recovery evidence or reconcile an already-bound request")]
     Recover {
@@ -859,6 +873,69 @@ enum ReleasesCommand {
 }
 
 #[derive(Subcommand)]
+enum ProfileCommand {
+    #[command(about = "List default and named profiles along with the active service target")]
+    List,
+    #[command(about = "Inspect one profile (or the active profile if omitted)")]
+    Show {
+        #[arg(help = "Profile name (or 'default'); defaults to the active profile")]
+        name: Option<String>,
+    },
+    #[command(
+        about = "Create a new paused named profile under ~/.local/share/agmi-profiles/<name>"
+    )]
+    Create {
+        #[arg(
+            help = "New profile name (lowercase ASCII alphanumeric, '-', '_'; 'default' is reserved)"
+        )]
+        name: String,
+        #[arg(
+            help = "Clone capability settings and configured guidance roles only (never state, credentials, or webhook secrets)"
+        )]
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(
+            help = "Expected public address (required for --key-stdin or custom networks; auto-discovered for fresh --api-key-file on official MinePOA)"
+        )]
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        chain: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        network_config: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["key_stdin", "key_prompt"])]
+        api_key_file: Option<PathBuf>,
+        #[arg(long, requires = "account")]
+        key_stdin: bool,
+        #[arg(long, conflicts_with = "key_stdin")]
+        key_prompt: bool,
+        #[arg(long)]
+        no_mirror: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(
+        about = "Drain the active profile, switch single-active target atomically, and preserve target pause unless --resume is passed"
+    )]
+    Switch {
+        #[arg(help = "Target profile name (or 'default')")]
+        target: String,
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        drain_seconds: u64,
+        #[arg(
+            help = "Explicitly resume the target profile after switching (default preserves target's paused state)"
+        )]
+        #[arg(long)]
+        resume: bool,
+        #[arg(help = "Preview the switch preflight without modifying selection or service state")]
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum OperationsCommand {
     #[command(about = "Newest-first stable pagination; next_before continues the filtered list")]
     List {
@@ -1384,10 +1461,15 @@ fn explicit_action_config(cli: &Cli) -> Option<PathBuf> {
     if let Some(path) = cli.config.as_deref() {
         return Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     }
-    cli.root
-        .as_deref()
-        .and_then(|root| resolve_root_dir(root).ok())
-        .map(|root| root.join("config.toml"))
+    if let Some(root) = cli.root.as_deref() {
+        return resolve_root_dir(root)
+            .ok()
+            .map(|root| root.join("config.toml"));
+    }
+    if let Some(name) = cli.profile.as_deref() {
+        return dirs::home_dir().and_then(|home| profile::profile_config_in_home(&home, name).ok());
+    }
+    None
 }
 
 fn compact_status_or_health(data: &mut Value) {
@@ -1400,6 +1482,35 @@ fn compact_status_or_health(data: &mut Value) {
     }
 }
 
+fn allows_agmi_profile_env(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Status { .. }
+            | Command::Health { .. }
+            | Command::Doctor { repair: false, .. }
+            | Command::Reads { .. }
+            | Command::Logs { .. }
+            | Command::Epoch { refresh: false, .. }
+            | Command::Operations { .. }
+            | Command::Agents
+            | Command::Update { check: true, .. }
+            | Command::Config {
+                command: ConfigCommand::Show | ConfigCommand::Check | ConfigCommand::StatePath
+            }
+            | Command::Guidance {
+                command: GuidanceCommand::Show { .. }
+            }
+            | Command::Lane {
+                command: LaneCommand::Show { .. }
+            }
+            | Command::Recover {
+                command: RecoveryCommand::Triage { .. }
+                    | RecoveryCommand::Grants { .. }
+                    | RecoveryCommand::Inspect { .. }
+            }
+    )
+}
+
 fn config_path(cli: &Cli) -> Result<PathBuf> {
     if let Some(path) = &cli.config {
         validate_config_selector(path).map_err(anyhow::Error::msg)?;
@@ -1409,11 +1520,53 @@ fn config_path(cli: &Cli) -> Result<PathBuf> {
         let resolved = resolve_root_dir(root).map_err(anyhow::Error::msg)?;
         return Ok(resolved.join("config.toml"));
     }
-    Ok(std::path::absolute(
-        dirs::home_dir()
-            .context("cannot locate home directory; use --config or --root")?
-            .join(".config/agmi/config.toml"),
-    )?)
+    if cli.managed_active {
+        let home = profile::account_home()?;
+        return Ok(std::path::absolute(profile::active_config_path_in_home(
+            &home,
+        )?)?);
+    }
+    if let Some(name) = cli.profile.as_deref() {
+        anyhow::ensure!(
+            profile::is_valid_profile_selector(name),
+            cli_error::BoundaryError(
+                "profile_invalid_name",
+                "Invalid --profile name; expected 'default' or 1..=32 lowercase ASCII alphanumeric/'-'/'_' characters."
+            )
+        );
+        let home =
+            dirs::home_dir().context("cannot locate home directory; use --config or --root")?;
+        return Ok(std::path::absolute(profile::profile_config_in_home(
+            &home, name,
+        )?)?);
+    }
+    if let Some(env_profile) = std::env::var_os("AGMI_PROFILE").filter(|v| !v.is_empty()) {
+        let name = env_profile.to_str().ok_or(cli_error::BoundaryError(
+            "profile_env_refused",
+            "AGMI_PROFILE must be valid UTF-8.",
+        ))?;
+        anyhow::ensure!(
+            allows_agmi_profile_env(&cli.command),
+            cli_error::BoundaryError(
+                "profile_env_refused",
+                "AGMI_PROFILE is permitted only on read-only inspection commands; pass explicit --profile or --config for mutating or service-affecting commands."
+            )
+        );
+        anyhow::ensure!(
+            profile::is_valid_profile_selector(name),
+            cli_error::BoundaryError("profile_invalid_name", "Invalid AGMI_PROFILE name.")
+        );
+        let home =
+            dirs::home_dir().context("cannot locate home directory; use --config or --root")?;
+        return Ok(std::path::absolute(profile::profile_config_in_home(
+            &home, name,
+        )?)?);
+    }
+    let home = dirs::home_dir()
+        .context("cannot locate home directory; use --config, --root, or --profile")?;
+    Ok(std::path::absolute(profile::active_config_path_in_home(
+        &home,
+    )?)?)
 }
 
 fn diagnostic_prerequisite(code: &'static str, repair: Option<bool>) -> Value {
@@ -1679,6 +1832,10 @@ fn discovery() -> Value {
         json!({"name":"spool repair","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"reconcile requests, responses, claims and orphaned entries"}),
         json!({"name":"spool gc","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":true,"purpose":"prune expired tombstones, associated artifacts and old staging files"}),
         json!({"name":"spool health","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"inspect spool capacity, claims, corruption and webhook status"}),
+        json!({"name":"profile list","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"list default and named profiles under ~/.local/share/agmi-profiles with active selection"}),
+        json!({"name":"profile show","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":false,"purpose":"inspect one profile or the currently active profile"}),
+        json!({"name":"profile create","network_reads":"verifies hosted identity","network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"create a paused named profile with optional role-aware --from capability cloning"}),
+        json!({"name":"profile switch","network_reads":false,"network_writes":false,"model_calls":false,"local_writes":"unless --dry-run","purpose":"drain source profile, atomically switch the single-active managed target, and preserve target pause unless --resume is explicitly passed"}),
         json!({"name":"commands","network_writes":false,"local_writes":false}),
     ];
     for command in &mut commands {
@@ -1773,10 +1930,13 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
     }
     if let Command::Releases { command } = &cli.command {
         anyhow::ensure!(
-            cli.config.is_none() && cli.root.is_none(),
+            cli.config.is_none()
+                && cli.root.is_none()
+                && cli.profile.is_none()
+                && !cli.managed_active,
             cli_error::BoundaryError(
                 "service_config_unsupported",
-                "Managed releases use only ~/.local/share/agmi/releases; --config and --root are unsupported."
+                "Managed releases use only ~/.local/share/agmi/releases; --config, --root, and --profile are unsupported."
             )
         );
         return match command {
@@ -1787,29 +1947,136 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             )),
         };
     }
+    if let Command::Profile { command } = &cli.command {
+        anyhow::ensure!(
+            cli.config.is_none()
+                && cli.root.is_none()
+                && cli.profile.is_none()
+                && !cli.managed_active,
+            cli_error::BoundaryError(
+                "service_config_unsupported",
+                "Profile management operates on the account-wide profile namespace; --config, --root, and --profile are unsupported."
+            )
+        );
+        if matches!(
+            command,
+            ProfileCommand::Create { .. } | ProfileCommand::Switch { .. }
+        ) {
+            anyhow::ensure!(
+                std::env::var_os("AGMI_PROFILE").is_none_or(|v| v.is_empty()),
+                cli_error::BoundaryError(
+                    "profile_env_refused",
+                    "AGMI_PROFILE is forbidden on `agmi profile create` and `agmi profile switch`."
+                )
+            );
+        }
+        let home = dirs::home_dir().context("cannot locate home directory")?;
+        return match command {
+            ProfileCommand::List => Ok(("profile_list", profile::list_in_home(&home)?)),
+            ProfileCommand::Show { name } => Ok((
+                "profile_show",
+                profile::show_in_home(&home, name.as_deref())?,
+            )),
+            ProfileCommand::Create {
+                name,
+                from,
+                account,
+                chain,
+                base_url,
+                network_config,
+                api_key_file,
+                key_stdin,
+                no_mirror,
+                dry_run,
+                ..
+            } => {
+                let mut network = network_options(
+                    network_config.as_deref(),
+                    chain.as_deref(),
+                    base_url.as_deref(),
+                )
+                .context(lifecycle::LifecycleError {
+                    code: "initialization_invalid",
+                    message: "Initialization inputs are invalid; no identity verification was requested and no profile files were written.",
+                })?;
+                if !*no_mirror && network_config.is_none() && network.is_shipped_minepoa() {
+                    network.trusted_origins = vec![
+                        admin::MINEPOA_PRIMARY_ORIGIN.into(),
+                        admin::MINEPOA_MIRROR_ORIGIN.into(),
+                    ];
+                }
+                Ok((
+                    "profile_create",
+                    profile::create_in_home(
+                        &home,
+                        profile::CreateOptions {
+                            name,
+                            from: from.as_deref(),
+                            init: lifecycle::InitOptions {
+                                account: account.as_deref(),
+                                network,
+                                credential_file: api_key_file.as_deref(),
+                                key_stdin: *key_stdin,
+                                state_dir: None,
+                                portable_root: true,
+                                no_mirror: *no_mirror,
+                                dry_run: *dry_run,
+                            },
+                        },
+                    )
+                    .await?,
+                ))
+            }
+            ProfileCommand::Switch {
+                target,
+                drain_seconds,
+                resume,
+                dry_run,
+            } => Ok((
+                "profile_switch",
+                profile::switch_in_home(
+                    &home,
+                    profile::SwitchOptions {
+                        target,
+                        drain_seconds: *drain_seconds,
+                        explicit_resume: *resume,
+                        dry_run: *dry_run,
+                    },
+                )
+                .await?,
+            )),
+        };
+    }
     let path = match config_path(cli) {
         Ok(path) => path,
-        Err(_) => match cli.command {
-            Command::Health { .. } => {
-                return Ok((
-                    "health",
-                    diagnostic_prerequisite("config_location_unavailable", None),
-                ));
+        Err(err) => {
+            if err.downcast_ref::<cli_error::BoundaryError>().is_some()
+                || err.downcast_ref::<lifecycle::LifecycleError>().is_some()
+            {
+                return Err(err);
             }
-            Command::Doctor { repair, .. } => {
-                return Ok((
-                    "doctor",
-                    diagnostic_prerequisite("config_location_unavailable", Some(repair)),
-                ));
+            match cli.command {
+                Command::Health { .. } => {
+                    return Ok((
+                        "health",
+                        diagnostic_prerequisite("config_location_unavailable", None),
+                    ));
+                }
+                Command::Doctor { repair, .. } => {
+                    return Ok((
+                        "doctor",
+                        diagnostic_prerequisite("config_location_unavailable", Some(repair)),
+                    ));
+                }
+                _ => {
+                    return Err(cli_error::BoundaryError(
+                        "config_location_unavailable",
+                        "Cannot locate configuration; select its path explicitly with --config.",
+                    )
+                    .into());
+                }
             }
-            _ => {
-                return Err(cli_error::BoundaryError(
-                    "config_location_unavailable",
-                    "Cannot locate configuration; select its path explicitly with --config.",
-                )
-                .into());
-            }
-        },
+        }
     };
     let mut managed_control = if matches!(
         cli.command,
@@ -1990,10 +2257,13 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             );
             let binary = std::path::absolute(binary).context("cannot resolve local binary path")?;
             anyhow::ensure!(
-                cli.config.is_none() && cli.root.is_none(),
+                cli.config.is_none()
+                    && cli.root.is_none()
+                    && cli.profile.is_none()
+                    && !cli.managed_active,
                 cli_error::BoundaryError(
                     "service_config_unsupported",
-                    "Installer uses only ~/.config/agmi/config.toml; --config and --root are unsupported. No installer was started."
+                    "Installer operates on the active managed installation; --config, --root, and --profile are unsupported. No installer was started."
                 )
             );
             let mut arguments = vec![
@@ -2026,10 +2296,14 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             force,
         } => {
             anyhow::ensure!(
-                (cli.config.is_none() && cli.root.is_none()) || *check,
+                (cli.config.is_none()
+                    && cli.root.is_none()
+                    && cli.profile.is_none()
+                    && !cli.managed_active)
+                    || *check,
                 cli_error::BoundaryError(
                     "service_config_unsupported",
-                    "Managed updates use only ~/.config/agmi/config.toml; --config and --root are unsupported. No update was started."
+                    "Managed updates operate on the active managed installation; --config, --root, and --profile are unsupported. No update was started."
                 )
             );
             let approval = approval_file
@@ -2081,10 +2355,13 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         }
         Command::Service { action, dry_run } => {
             anyhow::ensure!(
-                cli.config.is_none() && cli.root.is_none(),
+                cli.config.is_none()
+                    && cli.root.is_none()
+                    && cli.profile.is_none()
+                    && !cli.managed_active,
                 cli_error::BoundaryError(
                     "service_config_unsupported",
-                    "Service uses only ~/.config/agmi/config.toml; --config and --root are unsupported. No installer was started."
+                    "Service operates on the active managed installation; --config, --root, and --profile are unsupported. No installer was started."
                 )
             );
             return Ok((
@@ -2164,6 +2441,11 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
             };
         }
         Command::Run { once } => {
+            if cli.managed_active {
+                let home = profile::account_home()?;
+                let active = profile::active_target_in_home(&home)?;
+                profile::guard_managed_active_startup_in_home(&home, &active.profile)?;
+            }
             runtime::run(&path, *once).await?;
             return Ok((
                 "run",
@@ -2770,6 +3052,7 @@ async fn execute(cli: &Cli) -> Result<(&'static str, Value)> {
         | Command::Update { .. }
         | Command::Service { .. }
         | Command::Releases { .. }
+        | Command::Profile { .. }
         | Command::Run { .. }
         | Command::Spool { .. }
         | Command::Commands
@@ -3616,6 +3899,9 @@ async fn async_main() {
                     }
                     | Command::Releases {
                         command: ReleasesCommand::Prune { .. }
+                    }
+                    | Command::Profile {
+                        command: ProfileCommand::Create { .. } | ProfileCommand::Switch { .. }
                     }
             ) || matches!(&cli.command, Command::Service { action, .. } if action != "status")
             {

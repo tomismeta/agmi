@@ -1731,8 +1731,10 @@ fn inspect_all_with_created(
 }
 
 fn selected_command(config_path: &Path) -> String {
-    let is_default = dirs::home_dir()
-        .map(|h| h.join(".config/agmi/config.toml"))
+    let is_default = crate::store::account_home()
+        .ok()
+        .and_then(|h| crate::profile::active_config_path_in_home(&h).ok())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config/agmi/config.toml")))
         .and_then(|p| std::path::absolute(p).ok())
         .is_some_and(|default_path| {
             std::path::absolute(config_path)

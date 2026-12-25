@@ -2176,7 +2176,11 @@ fn install(
     arguments: &[String],
     dry_run: bool,
     private_preparation: bool,
+    expected_selection: &(String, u64),
 ) -> Result<bool> {
+    if !dry_run {
+        crate::profile::ensure_selection_generation_unchanged(expected_selection)?;
+    }
     match lifecycle::installer(arguments, dry_run) {
         Ok(result) => installer_outcome(report, &result, true, dry_run, private_preparation),
         Err(error) => {
@@ -2363,6 +2367,7 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
     if options.check {
         return advisory::standalone_check(config_path).await;
     }
+    let initial_selection = crate::profile::active_selection_generation()?;
     // Recovery routing is deliberately before release discovery, no-op handling,
     // or any interpretation of configuration/journal data by this executable.
     let pending_state = if options.dry_run {
@@ -2461,6 +2466,7 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
             &arguments,
             options.dry_run,
             options.proposal.is_some() && options.expected_token.is_none() && !options.dry_run,
+            &initial_selection,
         )? && !options.dry_run
             && options.expected_release.is_none()
             && !options.migration_only
@@ -2506,7 +2512,16 @@ pub async fn run(config_path: &Path, options: Options<'_>) -> Result<Value> {
     let publication = discover_publication(&client, false)
         .await
         .map_err(map_source_failure)?;
-    complete_discovery(config_path, options, report, current, &client, publication).await
+    complete_discovery(
+        config_path,
+        options,
+        report,
+        current,
+        &client,
+        publication,
+        &initial_selection,
+    )
+    .await
 }
 
 async fn discover_publication(client: &Client, bounded: bool) -> Result<Publication> {
@@ -2614,6 +2629,7 @@ async fn complete_discovery(
     current: Result<(installer::InstalledIdentity, Identity)>,
     client: &Client,
     publication: Publication,
+    initial_selection: &(String, u64),
 ) -> Result<Value> {
     report["update"]["published"] = publication.published.report();
     report["update"]["published"]["tag"] = json!(publication.release.tag_name);
@@ -2681,6 +2697,7 @@ async fn complete_discovery(
                     &arguments,
                     false,
                     options.proposal.is_some() && options.expected_token.is_none(),
+                    initial_selection,
                 )? && !options.migrate
                     && report["installation"]["operation_mode"] != "maintenance"
                 {
@@ -2789,6 +2806,7 @@ async fn complete_discovery(
         &arguments,
         false,
         options.proposal.is_some() && options.expected_token.is_none(),
+        initial_selection,
     )? && !options.migrate
         && report["installation"]["operation_mode"] != "maintenance"
     {

@@ -4,7 +4,7 @@ use super::*;
 #[cfg(target_os = "linux")]
 pub(in super::super) fn with_advisory_owner<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     let home = crate::store::account_home()?;
-    let config = home.join(".config/agmi/config.toml");
+    let config = crate::profile::active_config_path_in_home(&home)?;
     let selected = super::observe_selected(&config);
     if selected.ownership == "unmanaged" {
         return work();
@@ -109,7 +109,8 @@ pub(in super::super) fn managed_root(config_path: &Path) -> Result<Option<PathBu
     } else {
         std::env::current_dir()?.join(config_path)
     };
-    if resolve_missing(&selected)? != resolve_missing(&home.join(".config/agmi/config.toml"))? {
+    let canonical = crate::profile::active_config_path_in_home(&home)?;
+    if resolve_missing(&selected)? != resolve_missing(&canonical)? {
         return Ok(None);
     }
     let root = home.join(".local/share/agmi/releases");
@@ -245,7 +246,7 @@ pub(in super::super) fn managed_overlap_config_path(
         return Ok(Some(config_path.to_path_buf()));
     }
     let home = crate::store::account_home()?;
-    let canonical_cfg = home.join(".config/agmi/config.toml");
+    let canonical_cfg = crate::profile::active_config_path_in_home(&home)?;
     if managed_root(&canonical_cfg)?.is_none() {
         return Ok(None);
     }
@@ -827,7 +828,8 @@ pub(in super::super) fn with_repair_runtime(
             .map_err(|error| repair_unavailable(error.into()))?
             .join(config_path)
     };
-    let canonical = account_home.join(".config/agmi/config.toml");
+    let canonical =
+        crate::profile::active_config_path_in_home(&account_home).map_err(repair_unavailable)?;
     if resolve_missing(&selected).map_err(repair_unavailable)?
         != resolve_missing(&canonical).map_err(repair_unavailable)?
     {

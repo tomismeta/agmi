@@ -1468,6 +1468,71 @@ private def encodeSeal (a : Agmi.StoreControl.SealAdmissibility) : Json :=
   Json.arr #[encodeU8 code, encodeOption Json.bool complete, encodeOption encodeI64 target,
     Json.bool (Agmi.StoreControl.blocksCleanup a)]
 
+private def parsePsPhase (j : Json) : Except String Agmi.ProfileSwitch.Phase := do
+  match (← parseU8 j).val with
+  | 0 => pure .none
+  | 1 => pure .prepared
+  | 2 => pure .draining
+  | 3 => pure .quiesced
+  | 4 => pure .selected
+  | 5 => pure .restoring
+  | 6 => pure .complete
+  | n => throw s!"invalid ProfileSwitch.Phase {n}"
+
+private def parsePsSelected (j : Json) : Except String Agmi.ProfileSwitch.SelectedProfile := do
+  match (← parseU8 j).val with
+  | 0 => pure .source
+  | 1 => pure .target
+  | 2 => pure .foreign
+  | 3 => pure .corrupt
+  | n => throw s!"invalid ProfileSwitch.SelectedProfile {n}"
+
+private def parsePsState (j : Json) : Except String Agmi.ProfileSwitch.SwitchState := do
+  match j with
+  | Json.arr a =>
+    if a.size != 6 then
+      throw "SwitchState expects 6 elements"
+    pure {
+      phase := ← parsePsPhase a[0]!
+      selected := ← parsePsSelected a[1]!
+      cancelled := ← parseBool a[2]!
+      targetOriginallyPaused := ← parseBool a[3]!
+      explicitResume := ← parseBool a[4]!
+      updatePending := ← parseBool a[5]!
+    }
+  | _ => throw "expected array for SwitchState"
+
+private def parsePsEvidence (j : Json) : Except String Agmi.ProfileSwitch.SwitchEvidence := do
+  match j with
+  | Json.arr a =>
+    if a.size != 10 then
+      throw "SwitchEvidence expects 10 elements"
+    pure {
+      leaseHeld := ← parseBool a[0]!
+      sourceAuthorityMatches := ← parseBool a[1]!
+      targetAuthorityMatches := ← parseBool a[2]!
+      targetValid := ← parseBool a[3]!
+      drainVerified := ← parseBool a[4]!
+      stoppedVerified := ← parseBool a[5]!
+      sourcePauseMatches := ← parseBool a[6]!
+      targetIntentMatches := ← parseBool a[7]!
+      targetRunningVerified := ← parseBool a[8]!
+      targetProfileAware := ← parseBool a[9]!
+    }
+  | _ => throw "expected array for SwitchEvidence"
+
+private def encodePsAction (a : Agmi.ProfileSwitch.SwitchAction) : Json :=
+  let code : Fin 256 := match a with
+    | .prepare => 0
+    | .drainSource => 1
+    | .quiesceSource => 2
+    | .commitSelection => 3
+    | .restoreSourceAndTarget => 4
+    | .verifyAndFinish => 5
+    | .recoverSource => 6
+    | .hold => 7
+  encodeU8 code
+
 private def checkVersionOne (j : Json) : Except String Unit := do
   match j with
   | Json.num n =>
@@ -2033,6 +2098,41 @@ private def dispatch (op : String) (args : Array Json) : Except String Json := d
       throw "SC.seal expects 1 argument"
     let obs ← parseSeal args[0]!
     pure (encodeSeal (Agmi.StoreControl.classifySealAdmissibility obs))
+  | "PS.next" =>
+    if args.size != 2 then
+      throw "PS.next expects 2 arguments"
+    let s ← parsePsState args[0]!
+    let e ← parsePsEvidence args[1]!
+    pure (encodePsAction (Agmi.ProfileSwitch.nextAction s e))
+  | "PS.startup" =>
+    if args.size != 5 then
+      throw "PS.startup expects 5 arguments"
+    let sm ← parseBool args[0]!
+    let rv ← parseBool args[1]!
+    let ph ← parsePsPhase args[2]!
+    let up ← parseBool args[3]!
+    let am ← parseBool args[4]!
+    pure (Json.bool (Agmi.ProfileSwitch.startupAllowed sm rv ph up am))
+  | "PS.restore_source" =>
+    if args.size != 3 then
+      throw "PS.restore_source expects 3 arguments"
+    let s ← parsePsState args[0]!
+    let e ← parsePsEvidence args[1]!
+    let owned ← parseBool args[2]!
+    pure (Json.bool (Agmi.ProfileSwitch.mayRestoreSourcePause s e owned))
+  | "PS.resume_target" =>
+    if args.size != 2 then
+      throw "PS.resume_target expects 2 arguments"
+    let s ← parsePsState args[0]!
+    let e ← parsePsEvidence args[1]!
+    pure (Json.bool (Agmi.ProfileSwitch.mayResumeTarget s e))
+  | "PS.downgrade" =>
+    if args.size != 3 then
+      throw "PS.downgrade expects 3 arguments"
+    let na ← parseBool args[0]!
+    let ta ← parseBool args[1]!
+    let sp ← parseBool args[2]!
+    pure (Json.bool (Agmi.ProfileSwitch.downgradeAllowed na ta sp))
   | _ => throw s!"unknown op {op}"
 
 private def handleLine (line : String) : Except String String := do

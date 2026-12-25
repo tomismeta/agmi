@@ -341,11 +341,12 @@ struct Installation {
 impl Installation {
     fn new(home: PathBuf) -> Result<Self> {
         ensure!(home.is_absolute(), "HOME must be absolute");
+        let config = crate::profile::active_config_path_in_home(&home)?;
         Ok(Self {
             root: home.join(".local/share/agmi/releases"),
             bin: home.join(".local/bin"),
             units: home.join(".config/systemd/user"),
-            config: home.join(".config/agmi/config.toml"),
+            config,
             state_dir: None,
             home,
             systemctl: "systemctl".into(),

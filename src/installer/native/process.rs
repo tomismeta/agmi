@@ -24,7 +24,8 @@ pub(super) fn bounded_bytes(path: &Path) -> Result<Vec<u8>> {
 pub(in super::super) fn observe_selected_into(path: &Path, result: &mut SelectedObservation) {
     let inspected = (|| -> Result<()> {
         let home = crate::store::account_home()?;
-        if resolve_missing(path)? != resolve_missing(&home.join(".config/agmi/config.toml"))? {
+        let canonical = crate::profile::active_config_path_in_home(&home)?;
+        if resolve_missing(path)? != resolve_missing(&canonical)? {
             result.ownership = "unmanaged";
             result.state = "not_assessed";
             result.reason = "noncanonical_config";
@@ -197,13 +198,20 @@ pub(in super::super) fn self_start_ticks() -> Option<u64> {
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn managed_argv(command: &[u8], binary: &Path, config: &Path) -> bool {
-    command.split(|byte| *byte == 0).eq([
+    let legacy = command.split(|byte| *byte == 0).eq([
         binary.as_os_str().as_bytes(),
         b"--config",
         config.as_os_str().as_bytes(),
         b"run",
         b"",
-    ])
+    ]);
+    let managed_active = command.split(|byte| *byte == 0).eq([
+        binary.as_os_str().as_bytes(),
+        b"--managed-active",
+        b"run",
+        b"",
+    ]);
+    legacy || managed_active
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -687,7 +695,7 @@ pub(in super::super) fn observe_process_into(
         let binary = root
             .join(selected.release.as_ref().context("missing release")?)
             .join("agmi");
-        let canonical_config = home.join(".config/agmi/config.toml");
+        let canonical_config = crate::profile::active_config_path_in_home(&home)?;
         let argv_matches = managed_argv(&command, &binary, &canonical_config);
         let policy = &status["effective_runtime"]["policy"]["process"];
         ensure!(

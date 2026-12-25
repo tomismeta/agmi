@@ -2853,6 +2853,7 @@ async fn compare_throttling_maps_to_typed_update_source_throttled_without_activa
                             release: format!("r-{}", cur.digest),
                             digest: cur.digest.clone(),
                         };
+                        let sel = ("default".to_owned(), 0u64);
                         let err = complete_discovery(
                             Path::new("/unused/config.toml"),
                             opts,
@@ -2860,6 +2861,7 @@ async fn compare_throttling_maps_to_typed_update_source_throttled_without_activa
                             Ok((installed_stub, cur.clone())),
                             &client,
                             publication,
+                            &sel,
                         )
                         .await
                         .err()
