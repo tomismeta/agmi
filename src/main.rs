@@ -3722,6 +3722,7 @@ fn install_redacted_panic_hook() {
 fn main() {
     runtime::disable_core_dumps();
     install_redacted_panic_hook();
+    agmi::ensure_crypto_provider();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(512 * 1024)

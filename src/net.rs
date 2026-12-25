@@ -204,7 +204,17 @@ pub(crate) enum ClientKind {
     SpoolWebhook,
 }
 
+/// Install the `aws-lc-rs` rustls `CryptoProvider` once per process (enabling hybrid
+/// post-quantum `X25519MLKEM768` TLS 1.3 key exchange with classical `X25519` fallback).
+pub fn ensure_crypto_provider() {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 fn base_builder() -> ClientBuilder {
+    ensure_crypto_provider();
     let mut default_headers = HeaderMap::new();
     default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     Client::builder()

@@ -15,7 +15,7 @@ use crate::spool::{
     now_unix_ms,
 };
 use anyhow::{Result, ensure};
-use ring::hmac;
+use aws_lc_rs::hmac;
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;

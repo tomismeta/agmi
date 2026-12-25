@@ -3,6 +3,7 @@
 use crate::answerloop::{SelectChoice, SelectReasonCode};
 use crate::capability::LaneId;
 use crate::config::{Harness, MAX_ANSWERLOOP_GUIDANCE_BYTES, MAX_GUIDANCE_BYTES, ModelConfig};
+use crate::fs_util::Sha256;
 use crate::protocol::{
     AuthorHistory, EvidenceCoverage, GRADE_REASONING_LENGTH, canonical_txid,
     grade_reasoning_length, has_required_words, valid_txid,
@@ -10,7 +11,6 @@ use crate::protocol::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};

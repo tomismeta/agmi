@@ -1,8 +1,8 @@
 //! Paths are configuration; authentication and effect permissions are code contracts.
+use crate::fs_util::Sha256;
 use anyhow::{Result, ensure};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Deserializer, Serialize};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 // Frozen provenance for journals created before routing profiles were recorded.

@@ -1,5 +1,6 @@
 //! Explicit hosted registration. Immutable intent fences replay, not key loss:
 //! remote creation can precede durable local capture and permanently lose access.
+use crate::fs_util::Sha256;
 use crate::{
     admin,
     config::{Config, NetworkConfig, safe_segment, valid_address, validate_origin_with_trust},
@@ -9,7 +10,6 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 #[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{

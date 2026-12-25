@@ -1,10 +1,10 @@
 use super::{canonical_txid, valid_txid};
 use crate::config::Config;
+use crate::fs_util::Sha256;
 use crate::net::origins::{OriginPlan, classify_read_transport_failure};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 use std::sync::{

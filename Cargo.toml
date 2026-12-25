@@ -61,6 +61,7 @@ targets = []
 [dependencies]
 anstyle = "1"
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
 clap_complete = "4"
 dirs = "6"
@@ -68,13 +69,12 @@ flate2 = "1"
 httpdate = "1"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 semver = "1"
 serde_json = "1"
-sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }

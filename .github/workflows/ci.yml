@@ -171,7 +171,7 @@ jobs:
               exit 1
             fi
           done
-          python3 -B tools/ci-helpers.py ring-single-version
+          python3 -B tools/ci-helpers.py crypto-single-provider
       - name: Lints
         run: cargo +1.96.0 clippy --locked --all-targets -- -D warnings
       - name: Behavior tests (single build, parallel prebuilt binaries)
@@ -231,6 +231,10 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       artifact_id: ${{ steps.upload-fixture.outputs.artifact-id }}
       tar_sha256: ${{ steps.build-fixture.outputs.tar_sha256 }}
@@ -714,6 +718,10 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       final_sums_sha256: ${{ steps.verify.outputs.final_sums_sha256 }}
     defaults:
@@ -1162,6 +1170,10 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -1311,6 +1323,10 @@ jobs:
     if: ${{ needs.plan.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: bash
@@ -1388,6 +1404,18 @@ jobs:
           printf '%s  %s\n' "$FINAL_SUMS_SHA256" "$out/assets/SHA256SUMS" | sha256sum --strict --check
           python3 -B tools/ci-helpers.py check-qualify-sums "$out/assets" "$archive" "$sources" "$crate"
           (cd "$out/assets" && sha256sum --strict --check SHA256SUMS)
+          # Generate deterministic SPDX 2.3 SBOM in evidence/ only (never assets/, preserving 6 release assets / 4-line SHA256SUMS).
+          python3 -B tools/ci-helpers.py generate-sbom \
+            --cargo-toml Cargo.toml \
+            --cargo-lock Cargo.lock \
+            --commit "$EXPECTED_COMMIT" \
+            --binary-sha256 "$BINARY_SHA256" \
+            --output "$out/evidence/SBOM.spdx.json"
+      - name: Generate build provenance attestations for qualified assets
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/qualified/assets/SHA256SUMS
       - name: Upload qualified Linux x64 candidate and link evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

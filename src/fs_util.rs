@@ -1,11 +1,81 @@
 //! Shared bounded, symlink-safe regular-file and atomic-write primitives.
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{Context as AwsSha256Context, SHA256 as AWS_SHA256};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
+
+/// Fixed 32-byte SHA-256 digest backed by `aws-lc-rs`, with lowercase hex formatting
+/// and slice deref so callers share one unified cryptographic backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sha256Digest([u8; 32]);
+
+impl Deref for Sha256Digest {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for Sha256Digest {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Sha256Digest> for [u8; 32] {
+    fn from(digest: Sha256Digest) -> Self {
+        digest.0
+    }
+}
+
+impl fmt::LowerHex for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Incremental SHA-256 hasher unified on `aws-lc-rs::digest::SHA256`.
+#[derive(Clone)]
+pub struct Sha256(AwsSha256Context);
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self(AwsSha256Context::new(&AWS_SHA256))
+    }
+
+    pub fn update(&mut self, data: impl AsRef<[u8]>) {
+        self.0.update(data.as_ref());
+    }
+
+    pub fn finalize(self) -> Sha256Digest {
+        let out = self.0.finish();
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(out.as_ref());
+        Sha256Digest(bytes)
+    }
+
+    pub fn digest(data: impl AsRef<[u8]>) -> Sha256Digest {
+        let out = aws_lc_rs::digest::digest(&AWS_SHA256, data.as_ref());
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(out.as_ref());
+        Sha256Digest(bytes)
+    }
+}
 
 /// Lowercase hexadecimal SHA-256 digest of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

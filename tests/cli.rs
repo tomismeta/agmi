@@ -86,7 +86,7 @@ fn expected_release_requires_one_explicit_source_and_no_preview_or_repair() {
 #[cfg(unix)]
 #[test]
 fn update_repair_dry_run_preserves_user_files_and_never_executes_candidate() {
-    use sha2::Digest;
+    use agmi::fs_util::Sha256;
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -113,7 +113,7 @@ fn update_repair_dry_run_preserves_user_files_and_never_executes_candidate() {
     let contents = b"#!/bin/sh\n: > \"$AGMI_PREVIEW_MARKER\"\nexit 1\n";
     fs::write(&candidate, contents).unwrap();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
-    let digest = format!("{:x}", sha2::Sha256::digest(contents));
+    let digest = format!("{:x}", Sha256::digest(contents));
     let output = binary()
         .env("HOME", &home)
         .env("PATH", root.path())
@@ -245,7 +245,7 @@ fn update_private_proposals_are_bounded_objects_and_errors_never_echo_inputs() {
 #[cfg(unix)]
 #[test]
 fn update_dry_run_never_executes_or_transports_private_proposal() {
-    use sha2::Digest;
+    use agmi::fs_util::Sha256;
     use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -257,7 +257,7 @@ fn update_dry_run_never_executes_or_transports_private_proposal() {
     let script = b"#!/bin/sh\n: > \"$AGMI_PREVIEW_MARKER\"\nexit 1\n";
     fs::write(&candidate, script).unwrap();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
-    let digest = format!("{:x}", sha2::Sha256::digest(script));
+    let digest = format!("{:x}", Sha256::digest(script));
     let secret = "private-proposal-body";
     let input = serde_json::json!({"candidate_toml":secret}).to_string();
     let proposal = root.path().join("proposal.json");
@@ -754,7 +754,7 @@ fn installer_preflight_failure_reports_known_nonactivation_without_raw_values() 
 #[cfg(unix)]
 #[test]
 fn staging_preview_never_executes_candidate_or_creates_installation_state() {
-    use sha2::Digest;
+    use agmi::fs_util::Sha256;
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
@@ -765,7 +765,7 @@ fn staging_preview_never_executes_candidate_or_creates_installation_state() {
     fs::write(&candidate, contents).unwrap();
     fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
     let marker = root.path().join("executed");
-    let digest = format!("{:x}", sha2::Sha256::digest(contents));
+    let digest = format!("{:x}", Sha256::digest(contents));
     let output = binary()
         .env("HOME", &home)
         .env("PATH", root.path())
@@ -2378,8 +2378,8 @@ fn reads_cli_keeps_unclassified_judge_404s_visible_when_inventory_unavailable() 
 
 #[test]
 fn update_production_binary_ignores_all_test_trust_environment_variables() {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    use sha2::Digest;
+    use agmi::fs_util::Sha256;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     let encode_hex = |bytes: &[u8]| {
         use std::fmt::Write;
@@ -2399,7 +2399,7 @@ fn update_production_binary_ignores_all_test_trust_environment_variables() {
     let kp = Ed25519KeyPair::from_seed_unchecked(&[0x77; 32]).unwrap();
     let pubkey_bytes = kp.public_key().as_ref();
     let pubkey_hex = encode_hex(pubkey_bytes);
-    let key_id_hex = format!("{:x}", sha2::Sha256::digest(pubkey_bytes));
+    let key_id_hex = format!("{:x}", Sha256::digest(pubkey_bytes));
 
     let synthetic_version = semver::Version::new(99, 0, 0);
     let synthetic_commit = "9".repeat(40);
@@ -2413,7 +2413,7 @@ fn update_production_binary_ignores_all_test_trust_environment_variables() {
     let crate_name = format!("agmi-{synthetic_version}.crate");
     let sums = format!(
         "{:x}  BUILD-INFO.txt\n{d}  {archive_name}\n{d}  {sources_name}\n{d}  {crate_name}\n",
-        sha2::Sha256::digest(manifest.as_bytes()),
+        Sha256::digest(manifest.as_bytes()),
         d = "b".repeat(64),
     );
     let sig_hex = encode_hex(kp.sign(sums.as_bytes()).as_ref());
@@ -2426,7 +2426,7 @@ fn update_production_binary_ignores_all_test_trust_environment_variables() {
     let local_candidate = root.path().join("local-candidate");
     let local_script = b"#!/bin/sh\n: > \"$AGMI_FIXTURE_TRAP\"\nexit 1\n";
     fs::write(&local_candidate, local_script).unwrap();
-    let local_digest = format!("{:x}", sha2::Sha256::digest(local_script));
+    let local_digest = format!("{:x}", Sha256::digest(local_script));
     let before_assets = (
         fs::read(assets_dir.join("BUILD-INFO.txt")).unwrap(),
         fs::read(assets_dir.join("SHA256SUMS")).unwrap(),
@@ -3164,7 +3164,7 @@ fn w5c_recover_rebind_cli_human_json_and_discovery() {
     let home = real_passwd_home();
     let lock_dir = home.join(".agmi-account-locks");
     let key = {
-        use sha2::{Digest, Sha256};
+        use agmi::fs_util::Sha256;
         let mut h = Sha256::new();
         h.update(format!("{}\n{}", cfg.network.chain, cfg.network.address).as_bytes());
         format!("{:x}", h.finalize())
@@ -3659,7 +3659,7 @@ fn w5e_portable_root_flag_end_to_end_config_spool_rebind_and_guards() {
     let home = real_passwd_home();
     let lock_dir = home.join(".agmi-account-locks");
     let key = {
-        use sha2::{Digest, Sha256};
+        use agmi::fs_util::Sha256;
         let mut h = Sha256::new();
         h.update(format!("{}\n{}", cfg.network.chain, cfg.network.address).as_bytes());
         format!("{:x}", h.finalize())
@@ -3919,7 +3919,7 @@ fn real_passwd_home() -> std::path::PathBuf {
 
 #[test]
 fn credential_sentinel_never_leaks_across_cli_sinks() {
-    use sha2::{Digest, Sha256};
+    use agmi::fs_util::Sha256;
     use std::os::unix::fs::PermissionsExt;
 
     const SENTINEL: &str = "pk_test_sentinel_9f3a7c2e4b8d1065_never_emit";
@@ -4047,7 +4047,7 @@ fn credential_sentinel_never_leaks_across_cli_sinks() {
 #[cfg(unix)]
 #[test]
 fn notify_socket_only_fires_from_run_and_never_from_passive_commands_or_omp_env() {
-    use sha2::{Digest, Sha256};
+    use agmi::fs_util::Sha256;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixDatagram;
     use std::time::Duration;

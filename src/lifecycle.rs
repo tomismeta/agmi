@@ -1942,7 +1942,7 @@ mod repair_tests {
 
     #[cfg(unix)]
     fn unique_test_account(tag: &str) -> (String, AccountLockCleanup) {
-        use sha2::{Digest, Sha256};
+        use crate::fs_util::Sha256;
         let mut h = Sha256::new();
         h.update(format!(
             "{}:{}:{:?}",
@@ -2028,9 +2028,7 @@ mod repair_tests {
             if let Ok(home) = crate::store::account_home() {
                 let key_hex = format!(
                     "{:x}",
-                    <sha2::Sha256 as sha2::Digest>::digest(
-                        format!("test-chain\n{address}").as_bytes()
-                    )
+                    crate::fs_util::Sha256::digest(format!("test-chain\n{address}").as_bytes())
                 );
                 let dir = home.join(".agmi-account-locks");
                 for lane in crate::capability::LaneId::ALL {
@@ -2042,7 +2040,7 @@ mod repair_tests {
         let home = crate::store::account_home().unwrap();
         let admission_path = home.join(".agmi-account-locks").join(format!(
             "{:x}.admission",
-            <sha2::Sha256 as sha2::Digest>::digest(format!("test-chain\n{address}").as_bytes())
+            crate::fs_util::Sha256::digest(format!("test-chain\n{address}").as_bytes())
         ));
         let before_meta = fs::symlink_metadata(&admission_path).unwrap();
         config.network.credential_file = admission_path.clone();
@@ -2085,9 +2083,7 @@ mod repair_tests {
             if let Ok(home) = crate::store::account_home() {
                 let key_hex = format!(
                     "{:x}",
-                    <sha2::Sha256 as sha2::Digest>::digest(
-                        format!("test-chain\n{address}").as_bytes()
-                    )
+                    crate::fs_util::Sha256::digest(format!("test-chain\n{address}").as_bytes())
                 );
                 let dir = home.join(".agmi-account-locks");
                 for lane in crate::capability::LaneId::ALL {
@@ -2099,7 +2095,7 @@ mod repair_tests {
         let home = crate::store::account_home().unwrap();
         let binding_path = home.join(".agmi-account-locks").join(format!(
             "{:x}.binding",
-            <sha2::Sha256 as sha2::Digest>::digest(format!("test-chain\n{address}").as_bytes())
+            crate::fs_util::Sha256::digest(format!("test-chain\n{address}").as_bytes())
         ));
         let binding_before = fs::symlink_metadata(&binding_path).unwrap();
 

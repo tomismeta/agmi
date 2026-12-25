@@ -36,6 +36,7 @@ pub mod lifecycle;
 #[doc(hidden)]
 pub mod logs;
 mod net;
+pub use net::ensure_crypto_provider;
 pub(crate) mod os;
 #[doc(hidden)]
 pub mod profile;

@@ -2338,8 +2338,8 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn test_ed25519_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+fn test_ed25519_keypair(seed_byte: u8) -> (aws_lc_rs::signature::Ed25519KeyPair, [u8; 32]) {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     let kp = Ed25519KeyPair::from_seed_unchecked(&[seed_byte; 32]).unwrap();
     let mut pk = [0u8; 32];
     pk.copy_from_slice(kp.public_key().as_ref());
@@ -2348,7 +2348,7 @@ fn test_ed25519_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, [u8;
 
 fn sign_test_envelope(
     message: &[u8],
-    signers: &[(&ring::signature::Ed25519KeyPair, [u8; 32])],
+    signers: &[(&aws_lc_rs::signature::Ed25519KeyPair, [u8; 32])],
 ) -> Vec<u8> {
     let mut rows: Vec<([u8; 32], Vec<u8>)> = signers
         .iter()
@@ -2375,7 +2375,7 @@ fn signed_release_fixture(
     version: &Version,
     target: &str,
     commit_char: char,
-    kp: &ring::signature::Ed25519KeyPair,
+    kp: &aws_lc_rs::signature::Ed25519KeyPair,
     pk: [u8; 32],
 ) -> (String, Vec<u8>, Vec<u8>, BTreeMap<String, Vec<u8>>) {
     let tag = format!("v{version}");
@@ -2490,6 +2490,52 @@ fn ed25519_rfc8032_vectors_and_noncanonical_signature_enforcement() {
     verify_sums_with_keys(b"\x72", env2.as_bytes(), &[pk2]).unwrap();
     assert_eq!(
         lifecycle_code(&verify_sums_with_keys(b"\x72", env2.as_bytes(), &[pk1]).unwrap_err()),
+        "update_signature_invalid"
+    );
+
+    // Small-order Ed25519 identity point (0x01, 0x00*31) must be rejected under aws-lc-rs.
+    let mut small_order_pk = [0u8; 32];
+    small_order_pk[0] = 0x01;
+    let small_id = encode_lower_hex(&release_key_id(&small_order_pk));
+    let small_sig = "00".repeat(64);
+    let small_env = format!("agmi-ed25519-v1\n{small_id} {small_sig}\n");
+    assert_eq!(
+        lifecycle_code(
+            &verify_sums_with_keys(b"payload", small_env.as_bytes(), &[small_order_pk])
+                .unwrap_err()
+        ),
+        "update_signature_invalid"
+    );
+
+    // Real OpenSSL-signed historical release SHA256SUMS + SHA256SUMS.sig verifies cleanly under
+    // aws-lc-rs against the pinned production RELEASE_KEYS (confirming OpenSSL <-> aws-lc-rs interop).
+    let historical_sums = concat!(
+        "50a727470bd829a3f02c223811fab3d2361f8b530f6e96fb899021688c05a896  BUILD-INFO.txt\n",
+        "17c95ae865cdb87d6fbe8c836b3d712b1b66262d7d9ed2ad2a860a0631fe82b3  agmi-v0.7.1-x86_64-unknown-linux-musl.tar.gz\n",
+        "79b56e2e1a9f167baba4488adb49969ab56be1e080d371395a3825a7d7031736  agmi-0.7.1-third-party-sources.tar.gz\n",
+        "af33160b5989ac5260b8594d74815cb3395da7244928501683d5ea0f0404fce0  agmi-0.7.1.crate\n",
+    );
+    let historical_sig = concat!(
+        "agmi-ed25519-v1\n",
+        "ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 ",
+        "2f5d5d8074a11b50ffcdb680f31ee17764bf585b7727ed7b2d29d85f57af7301",
+        "eddcdb7f5ae80f7fb836e8c083164514bc1cfc591b63420300f4b5f613379e00\n",
+    );
+    verify_sums_with_keys(
+        historical_sums.as_bytes(),
+        historical_sig.as_bytes(),
+        RELEASE_KEYS,
+    )
+    .expect("published OpenSSL-signed SHA256SUMS.sig must verify under aws-lc-rs");
+    assert_eq!(
+        lifecycle_code(
+            &verify_sums_with_keys(
+                format!("{historical_sums}extra\n").as_bytes(),
+                historical_sig.as_bytes(),
+                RELEASE_KEYS,
+            )
+            .unwrap_err()
+        ),
         "update_signature_invalid"
     );
 }

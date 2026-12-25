@@ -2,7 +2,7 @@ use super::*;
 use crate::lifecycle::update_state::{self, Header, Record};
 use crate::store::migration::{self, UpgradeKind};
 type InstallLock = update_state::Lease;
-use sha2::{Digest, Sha256};
+use crate::fs_util::Sha256;
 use std::os::fd::AsRawFd;
 use std::{
     fs::{self, File, OpenOptions},

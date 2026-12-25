@@ -53,7 +53,7 @@ for forbidden in native-tls default-tls http2 system-proxy; do
     exit 1
   fi
 done
-python3 -B "$REPO_ROOT/tools/ci-helpers.py" ring-single-version >/dev/null
+python3 -B "$REPO_ROOT/tools/ci-helpers.py" crypto-single-provider >/dev/null
 python3 -B "$REPO_ROOT/tools/ci-helpers.py" check-crate-list --allow-dirty >/dev/null
 
 echo "==> cargo test --locked --lib --bin agmi"

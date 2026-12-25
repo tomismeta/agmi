@@ -1,8 +1,8 @@
 use crate::capability::LaneId;
 use crate::endpoints::{ApiEndpoints, network_defaults};
+use crate::fs_util::Sha256;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 

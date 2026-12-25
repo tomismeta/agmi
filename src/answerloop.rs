@@ -5,8 +5,8 @@
 //! Never accesses SQLite, spawns processes, reads credentials, or submits work.
 
 use crate::decision::answer_loop as kernel;
+use crate::fs_util::Sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub(crate) const BUNDLED_RUBRIC: &str = include_str!("../defaults/answerloop_rubric.md");
 pub(crate) const BUNDLED_SHARPEN_GUIDANCE: &str = include_str!("../defaults/answerloop_sharpen.md");

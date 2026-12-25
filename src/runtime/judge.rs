@@ -127,7 +127,7 @@ struct Selected {
     observation: Observation,
 }
 fn sweep_id_digest(id: &str) -> [u8; 16] {
-    use sha2::{Digest, Sha256};
+    use crate::fs_util::Sha256;
     let hash = Sha256::digest(id.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&hash[..16]);

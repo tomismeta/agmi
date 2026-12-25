@@ -62,6 +62,7 @@ impl ActivityKind {
         }
     }
 }
+use crate::fs_util::Sha256;
 use anyhow::{Result, ensure};
 use reqwest::{
     Client, Url,
@@ -69,7 +70,6 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::Path,

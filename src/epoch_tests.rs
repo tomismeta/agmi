@@ -102,7 +102,7 @@ async fn refresh_failure_retains_last_good_stamps_and_obeys_source_floor() {
 }
 #[tokio::test]
 async fn cache_write_failure_still_returns_new_verified_account_reward() {
-    use sha2::{Digest, Sha256};
+    use crate::fs_util::Sha256;
     let (_dir, config) = fixture();
     fs::create_dir(directory(&config)).unwrap();
     #[cfg(unix)]

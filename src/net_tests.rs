@@ -603,3 +603,212 @@ async fn reqwest_dns_policy_refusal_is_classified_as_policy_not_outage_retry() {
         "destination policy refusal must not be misclassified as transient connect outage"
     );
 }
+
+#[test]
+fn aws_lc_rs_tls13_negotiates_x25519mlkem768_and_falls_back_to_x25519() {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::{
+        ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConfig, ServerConnection,
+    };
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(bytes.len() + 1);
+        body.push(0x00);
+        body.extend_from_slice(bytes);
+        der_tlv(0x03, &body)
+    }
+
+    // Minimal Ed25519 CA + end-entity X.509 v3 leaf certificate for DNS "localhost" (zero extra dev-deps).
+    let rng = SystemRandom::new();
+    let ed25519_alg = der_seq(&[vec![0x06, 0x03, 0x2b, 0x65, 0x70]]); // OID 1.3.101.112
+    let make_cn = |name: &[u8]| {
+        der_seq(&[der_tlv(
+            0x31,
+            &der_seq(&[vec![0x06, 0x03, 0x55, 0x04, 0x03], der_tlv(0x0c, name)]),
+        )])
+    };
+    let validity = der_seq(&[
+        der_tlv(0x17, b"250101000000Z"),
+        der_tlv(0x17, b"491231235959Z"),
+    ]);
+    let ca_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ca_kp = Ed25519KeyPair::from_pkcs8(ca_pkcs8.as_ref()).unwrap();
+    let ca_name = make_cn(b"agmi-test-ca");
+    let ca_spki = der_seq(&[
+        ed25519_alg.clone(),
+        der_bit_string(ca_kp.public_key().as_ref()),
+    ]);
+    let ca_bc = der_seq(&[
+        vec![0x06, 0x03, 0x55, 0x1d, 0x13],
+        vec![0x01, 0x01, 0xff],
+        der_tlv(0x04, &der_seq(&[vec![0x01, 0x01, 0xff]])),
+    ]);
+    let ca_tbs = der_seq(&[
+        der_tlv(0xa0, &[0x02, 0x01, 0x02]),
+        vec![0x02, 0x01, 0x01],
+        ed25519_alg.clone(),
+        ca_name.clone(),
+        validity.clone(),
+        ca_name.clone(),
+        ca_spki,
+        der_tlv(0xa3, &der_seq(&[ca_bc])),
+    ]);
+    let ca_sig = ca_kp.sign(&ca_tbs);
+    let ca_cert_der = der_seq(&[ca_tbs, ed25519_alg.clone(), der_bit_string(ca_sig.as_ref())]);
+
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let leaf_name = make_cn(b"localhost");
+    let leaf_spki = der_seq(&[
+        ed25519_alg.clone(),
+        der_bit_string(kp.public_key().as_ref()),
+    ]);
+    let ext_bc_leaf = der_seq(&[
+        vec![0x06, 0x03, 0x55, 0x1d, 0x13],
+        vec![0x01, 0x01, 0xff],
+        der_tlv(0x04, &der_seq(&[])),
+    ]);
+    let ext_san = der_seq(&[
+        vec![0x06, 0x03, 0x55, 0x1d, 0x11],
+        der_tlv(0x04, &der_seq(&[der_tlv(0x82, b"localhost")])),
+    ]);
+    let extensions = der_tlv(0xa3, &der_seq(&[ext_bc_leaf, ext_san]));
+    let tbs = der_seq(&[
+        der_tlv(0xa0, &[0x02, 0x01, 0x02]), // v3
+        vec![0x02, 0x01, 0x02],             // serial 2
+        ed25519_alg.clone(),
+        ca_name,
+        validity,
+        leaf_name,
+        leaf_spki,
+        extensions,
+    ]);
+    let sig = ca_kp.sign(&tbs);
+    let cert_der = der_seq(&[tbs, ed25519_alg, der_bit_string(sig.as_ref())]);
+
+    ensure_crypto_provider();
+    let default_provider = rustls::crypto::aws_lc_rs::default_provider();
+    assert!(
+        default_provider
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == NamedGroup::X25519MLKEM768),
+        "default aws-lc-rs provider must advertise X25519MLKEM768 hybrid PQ key exchange"
+    );
+    assert!(
+        default_provider
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == NamedGroup::X25519),
+        "default aws-lc-rs provider must retain X25519 classical fallback"
+    );
+
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_cert_der)).unwrap();
+    let client_cfg = Arc::new(
+        ClientConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    let run_handshake = |server_cfg: Arc<ServerConfig>| -> NamedGroup {
+        let mut client = ClientConnection::new(
+            client_cfg.clone(),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..32 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            buf.clear();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                let mut cursor = std::io::Cursor::new(&buf);
+                server.read_tls(&mut cursor).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            buf.clear();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                let mut cursor = std::io::Cursor::new(&buf);
+                client.read_tls(&mut cursor).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let client_kx = client.negotiated_key_exchange_group().unwrap().name();
+        let server_kx = server.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(client_kx, server_kx);
+        client_kx
+    };
+
+    // 1. Both peers on default aws-lc-rs provider -> negotiates hybrid PQ X25519MLKEM768.
+    let pq_server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())),
+        )
+        .unwrap(),
+    );
+    assert_eq!(run_handshake(pq_server_cfg), NamedGroup::X25519MLKEM768);
+
+    // 2. Classical-only server (X25519 only) -> client gracefully falls back to X25519.
+    let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
+    classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let classical_server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(classical_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())),
+            )
+            .unwrap(),
+    );
+    assert_eq!(run_handshake(classical_server_cfg), NamedGroup::X25519);
+}

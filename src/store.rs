@@ -2,11 +2,11 @@ use crate::capability::LaneId;
 use crate::config::{
     Config, CountLimit, HistoricalAnswerCapacity, Mode, Participation, ParticipationMode,
 };
+use crate::fs_util::Sha256;
 use crate::journal::CURRENT_JOURNAL_FORMAT;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};

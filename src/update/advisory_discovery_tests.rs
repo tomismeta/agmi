@@ -9,15 +9,15 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn fixture_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+fn fixture_keypair(seed_byte: u8) -> (aws_lc_rs::signature::Ed25519KeyPair, [u8; 32]) {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     let kp = Ed25519KeyPair::from_seed_unchecked(&[seed_byte; 32]).unwrap();
     let mut pk = [0u8; 32];
     pk.copy_from_slice(kp.public_key().as_ref());
     (kp, pk)
 }
 
-fn sign_sums(sums: &[u8], kp: &ring::signature::Ed25519KeyPair, pk: [u8; 32]) -> Vec<u8> {
+fn sign_sums(sums: &[u8], kp: &aws_lc_rs::signature::Ed25519KeyPair, pk: [u8; 32]) -> Vec<u8> {
     let id = encode_hex(&release_key_id(&pk));
     let sig = encode_hex(kp.sign(sums).as_ref());
     format!("agmi-ed25519-v1\n{id} {sig}\n").into_bytes()

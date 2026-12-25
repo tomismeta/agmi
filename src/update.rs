@@ -1,12 +1,12 @@
 use crate::decision::update_policy as policy;
+use crate::fs_util::Sha256;
 use crate::{doctor, installer, lifecycle};
 use anyhow::{Context, Result, ensure};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use reqwest::{Client, Url};
-use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,

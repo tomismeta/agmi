@@ -1,6 +1,7 @@
 use crate::capability::LaneId;
 use crate::config::{Config, Mode};
 use crate::endpoints::Endpoint;
+use crate::fs_util::Sha256;
 use crate::protocol::{
     Assignment, Challenge, EffectDeadline, HostedIdentityBody, HostedResponse, Outcome, Protocol,
     ReadDeadline, RequestMeta, Response, ResponseSource, classify_source, has_required_words,
@@ -13,7 +14,6 @@ use crate::store::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

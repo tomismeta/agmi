@@ -49,15 +49,140 @@ def _verify_sums_lines(sums_path: pathlib.Path, expected_names: list[str]) -> No
         raise SystemExit(f"Unexpected SHA256SUMS inventory: {names!r} != {expected_names!r}")
 
 
-def cmd_ring_single_version(_args: argparse.Namespace) -> int:
-    ring_tree = subprocess.check_output(
-        ["cargo", "+1.96.0", "tree", "--locked", "-i", "ring"],
+def cmd_crypto_single_provider(_args: argparse.Namespace) -> int:
+    ring_proc = subprocess.run(
+        ["cargo", "+1.96.0", "tree", "--locked", "--target", "all", "-i", "ring"],
+        capture_output=True,
         text=True,
     )
-    print(ring_tree)
-    versions = sorted(set(re.findall(r"(?m)^ring v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", ring_tree)))
-    if len(versions) != 1:
-        raise SystemExit(f"expected single locked ring version, got {versions}")
+    ring_versions = sorted(
+        set(re.findall(r"(?m)^ring v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", ring_proc.stdout))
+    )
+    if ring_versions:
+        print(ring_proc.stdout)
+        raise SystemExit(f"forbidden ring crate present in dependency graph: {ring_versions}")
+
+    aws_tree = subprocess.check_output(
+        ["cargo", "+1.96.0", "tree", "--locked", "-i", "aws-lc-rs"],
+        text=True,
+    )
+    print(aws_tree)
+    aws_versions = sorted(
+        set(re.findall(r"(?m)^aws-lc-rs v([0-9]+\.[0-9]+\.[0-9]+[^\s]*)", aws_tree))
+    )
+    if len(aws_versions) != 1:
+        raise SystemExit(f"expected single locked aws-lc-rs version, got {aws_versions}")
+    return 0
+
+
+def _spdx_id_sanitize(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9.-]", "-", raw)
+
+
+def cmd_generate_sbom(args: argparse.Namespace) -> int:
+    import tomllib
+
+    cargo_toml = tomllib.loads(pathlib.Path(args.cargo_toml).read_text(encoding="utf-8"))
+    cargo_lock = tomllib.loads(pathlib.Path(args.cargo_lock).read_text(encoding="utf-8"))
+    pkg_meta = cargo_toml["package"]
+    root_name = pkg_meta["name"]
+    root_version = pkg_meta["version"]
+    root_license = pkg_meta.get("license", "NOASSERTION")
+    root_spdx_id = f"SPDXRef-Package-{_spdx_id_sanitize(root_name)}-{_spdx_id_sanitize(root_version)}"
+
+    packages: list[dict[str, object]] = []
+    relationships: list[dict[str, str]] = [
+        {
+            "spdxElementId": "SPDXRef-DOCUMENT",
+            "relationshipType": "DESCRIBES",
+            "relatedSpdxElement": root_spdx_id,
+        }
+    ]
+
+    root_pkg: dict[str, object] = {
+        "SPDXID": root_spdx_id,
+        "name": root_name,
+        "versionInfo": root_version,
+        "downloadLocation": pkg_meta.get("repository", "NOASSERTION"),
+        "filesAnalyzed": False,
+        "licenseConcluded": root_license,
+        "licenseDeclared": root_license,
+        "copyrightText": "NOASSERTION",
+        "externalRefs": [
+            {
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceType": "purl",
+                "referenceLocator": f"pkg:cargo/{root_name}@{root_version}",
+            }
+        ],
+    }
+    if args.binary_sha256:
+        if not HEX64_RE.fullmatch(args.binary_sha256):
+            raise SystemExit(f"invalid --binary-sha256: {args.binary_sha256!r}")
+        root_pkg["checksums"] = [{"algorithm": "SHA256", "checksumValue": args.binary_sha256}]
+    if args.commit:
+        root_pkg["comment"] = f"git_commit={args.commit}"
+    packages.append(root_pkg)
+
+    lock_pkgs = sorted(
+        (p for p in cargo_lock.get("package", []) if "source" in p),
+        key=lambda p: (p["name"], p["version"]),
+    )
+    for dep in lock_pkgs:
+        name = dep["name"]
+        version = dep["version"]
+        spdx_id = f"SPDXRef-Crate-{_spdx_id_sanitize(name)}-{_spdx_id_sanitize(version)}"
+        entry: dict[str, object] = {
+            "SPDXID": spdx_id,
+            "name": name,
+            "versionInfo": version,
+            "downloadLocation": f"https://crates.io/crates/{name}/{version}",
+            "filesAnalyzed": False,
+            "licenseConcluded": "NOASSERTION",
+            "licenseDeclared": "NOASSERTION",
+            "copyrightText": "NOASSERTION",
+            "externalRefs": [
+                {
+                    "referenceCategory": "PACKAGE-MANAGER",
+                    "referenceType": "purl",
+                    "referenceLocator": f"pkg:cargo/{name}@{version}",
+                }
+            ],
+        }
+        checksum = dep.get("checksum")
+        if isinstance(checksum, str) and HEX64_RE.fullmatch(checksum):
+            entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": checksum}]
+        packages.append(entry)
+        relationships.append(
+            {
+                "spdxElementId": root_spdx_id,
+                "relationshipType": "DEPENDS_ON",
+                "relatedSpdxElement": spdx_id,
+            }
+        )
+
+    doc_namespace = (
+        f"https://github.com/tomismeta/agmi/spdx/{root_name}-{root_version}"
+        + (f"-{args.commit[:12]}" if args.commit else "")
+    )
+    sbom = {
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": f"{root_name}-{root_version}",
+        "documentNamespace": doc_namespace,
+        "creationInfo": {
+            "created": "1970-01-01T00:00:00Z",
+            "creators": ["Tool: agmi-ci-helpers"],
+            "licenseListVersion": "3.25",
+        },
+        "packages": packages,
+        "relationships": relationships,
+    }
+    out_path = pathlib.Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"Generated SPDX 2.3 SBOM with {len(packages)} packages at {out_path}")
     return 0
 
 
@@ -657,11 +782,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CI verification helpers for agmi.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ring = sub.add_parser(
-        "ring-single-version",
-        help="Verify cargo +1.96.0 tree --locked -i ring resolves to a single version",
+    p_crypto = sub.add_parser(
+        "crypto-single-provider",
+        help="Verify zero ring crates and a single locked aws-lc-rs version",
     )
-    p_ring.set_defaults(func=cmd_ring_single_version)
+    p_crypto.set_defaults(func=cmd_crypto_single_provider)
+
+    p_sbom = sub.add_parser(
+        "generate-sbom",
+        help="Generate deterministic SPDX 2.3 JSON SBOM from Cargo.toml and Cargo.lock",
+    )
+    p_sbom.add_argument("--cargo-toml", default="Cargo.toml")
+    p_sbom.add_argument("--cargo-lock", default="Cargo.lock")
+    p_sbom.add_argument("--commit", default=None)
+    p_sbom.add_argument("--binary-sha256", default=None)
+    p_sbom.add_argument("--output", required=True)
+    p_sbom.set_defaults(func=cmd_generate_sbom)
 
     p_core = sub.add_parser(
         "run-core-tests",
