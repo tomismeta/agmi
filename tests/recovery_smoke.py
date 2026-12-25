@@ -348,13 +348,13 @@ mode = "off"
                     assert cur.rowcount == 1, f'expected 1 runtime_state row aged, got {cur.rowcount}'
                 allow_page0.set()
                 wait_until(lambda: shared.get('second_page', False))
-                with guard:
-                    assert 'barrier_timeout' not in shared, f"mock barrier timed out: {shared['barrier_timeout']}"
                 health = invoke('health')['data']
                 stale = 'controller_stale' in health['issues']
                 assert stale == args.baseline, 'request progress did not refresh controller liveness'
                 assert not shared['writes']
                 release_page.set()
+                with guard:
+                    assert 'barrier_timeout' not in shared, f"mock barrier timed out: {shared['barrier_timeout']}"
                 print(json.dumps({'mode': 'long-cycle-baseline' if args.baseline else 'long-cycle',
                                   'controller_stale': stale, 'wallet_mutations': 0}))
                 return
