@@ -2186,8 +2186,10 @@ impl Store {
         self.continuity()?;
         let (_, sequence) = self.database_identity()?;
         if let Some((path, binding)) = &mut self.binding {
-            binding.dispatch_sequence = sequence;
-            write_binding(path, binding)?;
+            let mut next = binding.clone();
+            next.dispatch_sequence = sequence;
+            write_binding(path, &next)?;
+            *binding = next;
         }
         self.continuity()
     }

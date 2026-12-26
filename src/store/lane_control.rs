@@ -258,7 +258,8 @@ impl LaneAdmissionGuard {
                 [self.lane.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .context(LaneControlError::MissingState)?;
+            .optional()?
+            .ok_or(LaneControlError::MissingState)?;
         let live = inode(&self.file.metadata()?)?;
         if expected != live {
             let shift_ok = expected.1 == live.1

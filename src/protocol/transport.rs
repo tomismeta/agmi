@@ -222,6 +222,14 @@ impl HeaderRestrictionsSlot {
         self.inner.notify.notify_waiters();
     }
 
+    pub(crate) fn peek_evidence(&self) -> Vec<RestrictionEvidence> {
+        self.inner
+            .slot
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn take_evidence(&self) -> Vec<RestrictionEvidence> {
         self.inner
             .slot

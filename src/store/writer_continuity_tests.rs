@@ -108,6 +108,43 @@ fn running_store_never_learns_a_rewritten_writer_anchor() {
 }
 
 #[test]
+fn failed_pre_rename_witness_publish_preserves_in_memory_binding() {
+    let fixture = Fixture::new();
+    let config = &fixture.config;
+    let (_owner, mut store) = AccountLock::acquire(config).unwrap();
+    let binding_path = lock_path(config, "binding").unwrap();
+    let next_path = binding_path.with_extension("binding-next");
+    let before = fs::read(&binding_path).unwrap();
+
+    // Advance dispatch_sequence in SQLite, then block pre-rename creation of `binding-next`.
+    store
+        .db
+        .execute(
+            "UPDATE authority SET dispatch_sequence = dispatch_sequence + 1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    fs::create_dir(&next_path).unwrap();
+
+    assert!(
+        store.publish_dispatch_witness().is_err(),
+        "pre-rename open of binding-next must fail when blocked by a directory"
+    );
+    assert_eq!(fs::read(&binding_path).unwrap(), before);
+    // In-memory self.binding must still match the on-disk witness so continuity survives.
+    store
+        .continuity()
+        .expect("failed pre-rename witness write must not poison in-memory binding");
+
+    fs::remove_dir(&next_path).unwrap();
+    store
+        .publish_dispatch_witness()
+        .expect("witness publish must succeed once pre-rename blocker clears");
+    let updated = read_binding(config).unwrap().unwrap();
+    assert_eq!(updated.dispatch_sequence, 1);
+}
+
+#[test]
 fn explicit_first_anchor_preserves_original_values_and_requires_intact_marker() {
     for intact in [true, false] {
         let fixture = Fixture::new();

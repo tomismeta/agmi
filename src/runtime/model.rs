@@ -8,6 +8,54 @@ use crate::solver::{
 };
 use crate::store::{LaneAdmissionContext, ModelAttemptRequest, ModelProducerDraft};
 
+struct PreparedModelCapture {
+    is_spool_busy: bool,
+    result_json: Option<Value>,
+    payload: Option<Value>,
+    err_code: Option<NativeReasonCode>,
+    evidence: NativeAttemptCompletion,
+    timeout_attribution: Option<TimeoutAttribution>,
+}
+
+impl PreparedModelCapture {
+    fn from_completion(work: &ModelWork, mut completion: NativeCompletion) -> Result<Self> {
+        let is_spool_busy = matches!(completion.result, Err(NativeReasonCode::SpoolBusy));
+        let mut result_json = None;
+        let mut payload = None;
+        let mut err_code = None;
+        match completion.result {
+            Ok(artifact) => {
+                let result = artifact.into_result();
+                result_json = Some(serde_json::to_value(&result)?);
+                let role = match &work.request {
+                    NativeRequest::Answer(_) => ModelRole::Answer,
+                    NativeRequest::Grade(_) => ModelRole::Judge,
+                    NativeRequest::Sharpen(_) | NativeRequest::Select(_) => {
+                        unreachable!("AnswerLoop slots use AnswerLoop executor")
+                    }
+                };
+                match model_payload(role, work.request.request(), &result) {
+                    Ok(valid) => payload = Some(valid),
+                    Err(_) => {
+                        completion.evidence.phase = NativePhase::ArtifactValidation;
+                        completion.evidence.outcome = NativeOutcome::Invalid;
+                        completion.evidence.reason_code = NativeReasonCode::NativeArtifactInvalid;
+                    }
+                }
+            }
+            Err(code) => err_code = Some(code),
+        }
+        Ok(Self {
+            is_spool_busy,
+            result_json,
+            payload,
+            err_code,
+            evidence: completion.evidence,
+            timeout_attribution: completion.diagnostics.timeout_attribution,
+        })
+    }
+}
+
 enum Stage {
     Preflight {
         task: tokio::task::JoinHandle<()>,
@@ -19,6 +67,7 @@ enum Stage {
         task: tokio::task::JoinHandle<()>,
         result: oneshot::Receiver<ReceivedInference>,
     },
+    PendingCapture(Box<PreparedModelCapture>),
 }
 struct ModelWork {
     op: Operation,
@@ -34,7 +83,7 @@ impl Drop for ModelWork {
     fn drop(&mut self) {
         match &self.stage {
             Stage::Preflight { task, .. } | Stage::Running { task, .. } => task.abort(),
-            Stage::Pending | Stage::Admitting => {}
+            Stage::Pending | Stage::Admitting | Stage::PendingCapture(_) => {}
         }
     }
 }
@@ -58,6 +107,9 @@ macro_rules! role_slot {
                     .work
                     .as_ref()
                     .is_some_and(|work| !matches!(work.stage, Stage::Pending))
+            }
+            pub(in crate::runtime) fn has_pending_capture(&self) -> bool {
+                self.0.has_pending_capture()
             }
             pub(in crate::runtime) fn pending_work(&self) -> Option<PendingWorkRef<'_, $task>> {
                 let work = self.0.work.as_ref()?;
@@ -88,6 +140,11 @@ impl AnswerModelSlot {
     }
 }
 impl ModelSlot {
+    fn has_pending_capture(&self) -> bool {
+        self.work
+            .as_ref()
+            .is_some_and(|work| matches!(work.stage, Stage::PendingCapture(_)))
+    }
     fn key(work: &ModelWork) -> PendingWorkKey {
         PendingWorkKey {
             operation: work.producer.operation.clone(),
@@ -269,12 +326,16 @@ impl ModelSlot {
             PreflightStart::Finished(completion) => {
                 drop(lane);
                 drop(account);
-                Self::capture(host, &work, completion)?;
+                self.capture_or_retain(host, work, completion)?;
             }
         }
         Ok(true)
     }
     fn collect(&mut self, host: &mut HostContext) -> Result<()> {
+        if self.has_pending_capture() {
+            let _ = self.try_flush_pending_capture(host)?;
+            return Ok(());
+        }
         if let Some(work) = self.work.as_ref()
             && matches!(work.stage, Stage::Pending)
             && Self::pending_expired(work)
@@ -330,11 +391,11 @@ impl ModelSlot {
                     Some(Self::interrupted(work, true, None))
                 }
             },
-            Stage::Pending | Stage::Admitting => None,
+            Stage::Pending | Stage::Admitting | Stage::PendingCapture(_) => None,
         };
         if let Some(completion) = completion {
             let work = self.work.take().expect("completed model work");
-            Self::capture(host, &work, completion)?;
+            self.capture_or_retain(host, work, completion)?;
         }
         Ok(())
     }
@@ -448,7 +509,8 @@ impl ModelSlot {
                 .is_some_and(PendingLaunch::has_live_preflight_child)
             {
                 let _ = work.pending.take();
-                Self::capture(host, &work, Self::interrupted(&work, true, None))?;
+                let interrupted = Self::interrupted(&work, true, None);
+                self.capture_or_retain(host, work, interrupted)?;
             } else {
                 Self::finish_not_started(host, &work, "model_launch_no_longer_current", None)?;
             }
@@ -471,7 +533,7 @@ impl ModelSlot {
             InferenceStart::Finished(completion) => {
                 drop(lane);
                 drop(account);
-                Self::capture(host, &work, *completion)?;
+                self.capture_or_retain(host, work, *completion)?;
             }
         }
         Ok(())
@@ -592,22 +654,70 @@ impl ModelSlot {
             diagnostics: Default::default(),
         }
     }
-    fn capture(
+    fn capture_or_retain(
+        &mut self,
+        host: &mut HostContext,
+        mut work: ModelWork,
+        completion: NativeCompletion,
+    ) -> Result<()> {
+        let prepared = PreparedModelCapture::from_completion(&work, completion)?;
+        work.stage = Stage::PendingCapture(Box::new(prepared));
+        self.work = Some(work);
+        let _ = self.try_flush_pending_capture(host)?;
+        Ok(())
+    }
+
+    fn try_flush_pending_capture(&mut self, host: &mut HostContext) -> Result<bool> {
+        let Some(work) = self.work.take() else {
+            return Ok(true);
+        };
+        let Stage::PendingCapture(prepared) = &work.stage else {
+            self.work = Some(work);
+            return Ok(true);
+        };
+        match Self::persist_prepared_capture(host, &work, prepared) {
+            Ok(committed_kind) => {
+                if let Some(kind) = committed_kind {
+                    if prepared.is_spool_busy {
+                        let idx = kind as usize;
+                        host.spool_busy_streak[idx] = host.spool_busy_streak[idx].saturating_add(1);
+                    } else {
+                        // Reset busy streaks once any model attempt commits and wake any sibling
+                        // lane waiting on a shared single-slot spool.
+                        host.spool_busy_streak = [0; LaneId::COUNT];
+                        if host
+                            .config
+                            .model(kind)
+                            .is_some_and(|m| m.harness == crate::config::Harness::Spool)
+                        {
+                            host.wake.notify_one();
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Err(error) if is_transient_sqlite_error(&error) => {
+                self.work = Some(work);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn persist_prepared_capture(
         host: &mut HostContext,
         work: &ModelWork,
-        mut completion: NativeCompletion,
-    ) -> Result<()> {
+        prepared: &PreparedModelCapture,
+    ) -> Result<Option<LaneId>> {
         let Some(mut op) = host.store.operation(work.op.id)? else {
-            return Ok(());
+            return Ok(None);
         };
         if op.state != "generating" || op.binding_revision != work.op.binding_revision {
-            return Ok(());
+            return Ok(None);
         }
-        let is_spool_busy = matches!(completion.result, Err(NativeReasonCode::SpoolBusy));
-        let event = match completion.result {
-            Ok(artifact) => {
-                let result = artifact.into_result();
-                op.result = Some(serde_json::to_value(&result)?);
+        let event = match prepared.err_code {
+            None => {
+                op.result = prepared.result_json.clone();
                 if op.generation != host.store.control()?.generation
                     || host.config.mode(op.kind) == Mode::Off
                     || (op.kind == LaneId::Judge
@@ -615,68 +725,42 @@ impl ModelSlot {
                 {
                     op.state = "discarded".into();
                     "late_model_result_discarded"
+                } else if let Some(payload) = &prepared.payload {
+                    op.payload = Some(payload.clone());
+                    op.state = "generated".into();
+                    "model_result_captured"
                 } else {
-                    let role = match &work.request {
-                        NativeRequest::Answer(_) => ModelRole::Answer,
-                        NativeRequest::Grade(_) => ModelRole::Judge,
-                        NativeRequest::Sharpen(_) | NativeRequest::Select(_) => {
-                            unreachable!("AnswerLoop slots use AnswerLoop executor")
-                        }
-                    };
-                    match model_payload(role, work.request.request(), &result) {
-                        Ok(payload) => {
-                            op.payload = Some(payload);
-                            op.state = "generated".into();
-                            "model_result_captured"
-                        }
-                        Err(_) => {
-                            op.state = "rejected".into();
-                            op.next_at = model_retry_deadline(host, &op)?;
-                            completion.evidence.phase = NativePhase::ArtifactValidation;
-                            completion.evidence.outcome = NativeOutcome::Invalid;
-                            completion.evidence.reason_code =
-                                NativeReasonCode::NativeArtifactInvalid;
-                            "model_result_invalid"
-                        }
-                    }
+                    op.state = "rejected".into();
+                    op.next_at = model_retry_deadline(host, &op)?;
+                    "model_result_invalid"
                 }
             }
-            Err(code) => {
-                op.state = match (completion.evidence.execution, completion.evidence.outcome) {
+            Some(code) => {
+                op.state = match (prepared.evidence.execution, prepared.evidence.outcome) {
                     (NativeExecution::NotStarted, _) => "prelaunch_failed",
                     (NativeExecution::Completed, NativeOutcome::Invalid) => "rejected",
                     _ => "model_unknown",
                 }
                 .into();
                 op.next_at = if code == NativeReasonCode::SpoolBusy {
-                    spool_busy_retry_deadline(host, op.kind)
+                    spool_busy_retry_deadline_peek(host, op.kind)
                 } else {
                     model_retry_deadline(host, &op)?
                 };
                 code.as_str()
             }
         };
-        if !is_spool_busy {
-            // Reset busy streaks once any model attempt completes and wake any sibling lane
-            // waiting on a shared single-slot spool.
-            host.spool_busy_streak = [0; LaneId::COUNT];
-            if host
-                .config
-                .model(op.kind)
-                .is_some_and(|m| m.harness == crate::config::Harness::Spool)
-            {
-                host.wake.notify_one();
-            }
-        }
         host.store.finish_model_attempt_with_diagnostics(
             &work.producer.operation,
             &op,
-            &completion.evidence,
+            &prepared.evidence,
             event,
             None,
-            completion.diagnostics.timeout_attribution,
-        )
+            prepared.timeout_attribution,
+        )?;
+        Ok(Some(op.kind))
     }
+
     async fn cancel(
         &mut self,
         host: &mut HostContext,
@@ -687,48 +771,60 @@ impl ModelSlot {
         // never detaches an active omp cleanup process.
         if !matches!(
             self.work.as_ref().map(|w| &w.stage),
-            Some(Stage::Running { .. })
+            Some(Stage::Running { .. } | Stage::PendingCapture(_))
         ) {
             self.collect(host)?;
         }
-        let Some(mut work) = self.work.take() else {
-            return Ok(());
-        };
-        let running = matches!(work.stage, Stage::Running { .. } | Stage::Admitting);
-        let cancelled = now();
-        match &mut work.stage {
-            Stage::Preflight { task, .. } | Stage::Running { task, .. } => {
-                task.abort();
-                let _ = tokio::time::timeout_at(deadline, task).await;
-            }
-            Stage::Pending | Stage::Admitting => {}
-        }
-        // Published omp evidence is checked here, on the same owner that
-        // classifies interruption. Process cleanup cannot erase that evidence.
-        let completion = match &mut work.stage {
-            Stage::Preflight { result, .. } => match result.try_recv() {
-                Ok(PreflightCompletion::Finished(completion)) => completion,
-                Ok(PreflightCompletion::Pending(pending)) => {
-                    work.preflight_started_at = Some(pending.preflight_started_at());
-                    Self::interrupted(&work, false, Some(cancelled))
+        if !self.has_pending_capture()
+            && let Some(mut work) = self.work.take()
+        {
+            let running = matches!(work.stage, Stage::Running { .. } | Stage::Admitting);
+            let cancelled = now();
+            match &mut work.stage {
+                Stage::Preflight { task, .. } | Stage::Running { task, .. } => {
+                    task.abort();
+                    let _ = tokio::time::timeout_at(deadline, task).await;
                 }
-                Err(_) => Self::interrupted(&work, false, Some(cancelled)),
-            },
-            Stage::Running { result, .. } => result
-                .try_recv()
-                .map(ReceivedInference::finish)
-                .unwrap_or_else(|_| Self::interrupted(&work, true, Some(cancelled))),
-            _ => Self::interrupted(&work, running, None),
-        };
-        Self::capture(host, &work, completion)
+                Stage::Pending | Stage::Admitting | Stage::PendingCapture(_) => {}
+            }
+            // Published omp evidence is checked here, on the same owner that
+            // classifies interruption. Process cleanup cannot erase that evidence.
+            let completion = match &mut work.stage {
+                Stage::Preflight { result, .. } => match result.try_recv() {
+                    Ok(PreflightCompletion::Finished(completion)) => completion,
+                    Ok(PreflightCompletion::Pending(pending)) => {
+                        work.preflight_started_at = Some(pending.preflight_started_at());
+                        Self::interrupted(&work, false, Some(cancelled))
+                    }
+                    Err(_) => Self::interrupted(&work, false, Some(cancelled)),
+                },
+                Stage::Running { result, .. } => result
+                    .try_recv()
+                    .map(ReceivedInference::finish)
+                    .unwrap_or_else(|_| Self::interrupted(&work, true, Some(cancelled))),
+                _ => Self::interrupted(&work, running, None),
+            };
+            let prepared = PreparedModelCapture::from_completion(&work, completion)?;
+            work.stage = Stage::PendingCapture(Box::new(prepared));
+            self.work = Some(work);
+        }
+        while self.has_pending_capture() {
+            if self.try_flush_pending_capture(host)? {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("model capture deferred until shutdown deadline");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
     }
 }
-fn spool_busy_retry_deadline(host: &mut HostContext, kind: LaneId) -> i64 {
+fn spool_busy_retry_deadline_peek(host: &mut HostContext, kind: LaneId) -> i64 {
     const SCHEDULE: [u64; 4] = [5, 10, 20, 30];
     let idx = kind as usize;
     let streak = host.spool_busy_streak[idx];
     let base = SCHEDULE[usize::try_from(streak).unwrap_or(3).min(SCHEDULE.len() - 1)];
-    host.spool_busy_streak[idx] = streak.saturating_add(1);
     let jitter = host.jitter(kind, "spool-busy").min(2);
     not_before(base.saturating_add(jitter))
 }

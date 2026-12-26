@@ -342,6 +342,10 @@ impl JudgeLane {
                 .then_some(r.flight.launch_order)
         })
     }
+
+    pub(super) fn has_pending_capture(&self) -> bool {
+        self.model.has_pending_capture()
+    }
     pub(super) fn collect(&mut self, services: &mut GradeServices<'_>) -> Result<()> {
         services.collect_reconciliation()?;
         services.collect_model(&mut self.model)?;

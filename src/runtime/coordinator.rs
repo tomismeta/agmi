@@ -28,16 +28,29 @@ pub(in crate::runtime) struct ReadyEffect {
     pub(super) due_at: i64,
     pub(super) intent: crate::protocol::EffectIntent,
 }
+struct PendingEffectResult {
+    result: Result<HostedResponse>,
+    producer_stopped: bool,
+    restrictions_settled: bool,
+    evidence_recorded: bool,
+}
+
 pub(in crate::runtime) struct EffectInFlight {
     op: Operation,
     dispatch_sequence: i64,
     pub(in crate::runtime) task: tokio::task::JoinHandle<()>,
-    completion: oneshot::Receiver<Result<HostedResponse>>,
-    header_restrictions: crate::protocol::HeaderRestrictionsSlot,
+    pub(in crate::runtime) completion: oneshot::Receiver<Result<HostedResponse>>,
+    pub(in crate::runtime) header_restrictions: crate::protocol::HeaderRestrictionsSlot,
     account_gate: AccountAdmissionGuard,
     lane_gate: crate::store::LaneAdmissionGuard,
     activity_kind: crate::protocol::ActivityKind,
     activity_generation: u64,
+    pending_result: Option<PendingEffectResult>,
+}
+impl EffectInFlight {
+    pub(in crate::runtime) fn has_pending_settlement(&self) -> bool {
+        self.pending_result.is_some()
+    }
 }
 impl Drop for EffectInFlight {
     fn drop(&mut self) {
@@ -403,6 +416,7 @@ impl HostContext {
             lane_gate,
             activity_kind,
             activity_generation,
+            pending_result: None,
         });
         Ok(())
     }
@@ -411,90 +425,149 @@ impl HostContext {
         let Some(effect) = self.effect.as_mut() else {
             return Ok(());
         };
-        let result = match effect.completion.try_recv() {
-            Ok(result) => result,
-            Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
-            Err(oneshot::error::TryRecvError::Closed) => Err(anyhow::anyhow!("effect task ended")),
-        };
-        let effect = self.effect.take().expect("ready effect handle");
-        self.finish_effect(effect, result)
+        if effect.pending_result.is_none() {
+            let result = match effect.completion.try_recv() {
+                Ok(result) => result,
+                Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    Err(anyhow::anyhow!("effect task ended"))
+                }
+            };
+            effect.pending_result = Some(PendingEffectResult {
+                result,
+                producer_stopped: true,
+                restrictions_settled: false,
+                evidence_recorded: false,
+            });
+        }
+        self.try_settle_pending_effect()
     }
 
-    pub(in crate::runtime) fn finish_effect(
-        &mut self,
-        effect: EffectInFlight,
-        result: Result<HostedResponse>,
-    ) -> Result<()> {
-        let error_category = result
+    fn try_settle_pending_effect(&mut self) -> Result<()> {
+        let Some(mut effect) = self.effect.take() else {
+            return Ok(());
+        };
+        let Some(pending) = effect.pending_result.as_mut() else {
+            self.effect = Some(effect);
+            return Ok(());
+        };
+        let error_category = pending
+            .result
             .as_ref()
             .err()
             .and_then(|error| error.downcast_ref::<crate::protocol::ReadFailure>())
             .map(|failure| failure.as_str());
         let mut deferred_error: Option<anyhow::Error> = None;
-        let mut class_settlement = None;
-        let response = match result {
-            Ok(hosted) => {
-                let restrictions = hosted.restrictions();
-                if let Err(error) = self.settle_assembled_header_restrictions(
+
+        if !pending.restrictions_settled {
+            let settle_res = match &pending.result {
+                Ok(hosted) => {
+                    let restrictions = hosted.restrictions();
+                    self.settle_assembled_header_restrictions_recoverable(
+                        &effect.header_restrictions,
+                        &restrictions,
+                    )
+                }
+                Err(_) => self.drain_and_settle_header_restrictions_recoverable(
                     &effect.header_restrictions,
-                    &restrictions,
-                ) {
+                    pending.producer_stopped,
+                ),
+            };
+            match settle_res {
+                Ok(()) => pending.restrictions_settled = true,
+                Err(error) if is_transient_sqlite_error(&error) => {
+                    // Retain the received response, header evidence, and admission guards
+                    // across transient SQLite write contention without poisoning the fence.
+                    self.effect = Some(effect);
+                    return Ok(());
+                }
+                Err(error) => {
+                    if pending.result.is_ok() {
+                        // Never discard a received authoritative response into `unknown` on
+                        // unrecoverable bookkeeping failure; leave `dispatching` fail-closed.
+                        return Err(error);
+                    }
                     deferred_error = Some(error);
-                    None
-                } else if hosted.context.meta.dispatch_sequence
-                    != Some(effect.dispatch_sequence as u64)
-                {
-                    deferred_error = Some(anyhow::anyhow!(
-                        "effect response dispatch identity mismatch"
-                    ));
-                    None
-                } else {
-                    class_settlement = hosted.class_settlement;
-                    Some(hosted.response)
+                    pending.restrictions_settled = true;
                 }
             }
-            Err(_) => {
-                if let Err(error) = self.drain_and_settle_header_restrictions(
-                    &effect.header_restrictions,
-                    effect.task.is_finished(),
-                ) {
-                    deferred_error = Some(error);
-                }
-                None
-            }
-        };
-        let mut evidence =
-            response_evidence(effect.op.kind, ResponseSource::Submit, response.as_ref());
-        if let Some(category) = error_category {
-            evidence.error_category = Some(category.to_owned());
         }
-        self.store.record_submission_evidence(
-            effect.op.id,
-            &serde_json::to_value(evidence)?,
-            &response
-                .as_ref()
+
+        let identity_mismatch = matches!(
+            &pending.result,
+            Ok(hosted)
+                if hosted.context.meta.dispatch_sequence != Some(effect.dispatch_sequence as u64)
+        );
+        if identity_mismatch {
+            deferred_error.get_or_insert_with(|| {
+                anyhow::anyhow!("effect response dispatch identity mismatch")
+            });
+        }
+        let usable_response = match &pending.result {
+            Ok(hosted) if !identity_mismatch => Some(&hosted.response),
+            _ => None,
+        };
+
+        if !pending.evidence_recorded {
+            let mut evidence =
+                response_evidence(effect.op.kind, ResponseSource::Submit, usable_response);
+            if let Some(category) = error_category {
+                evidence.error_category = Some(category.to_owned());
+            }
+            let evidence_val = serde_json::to_value(evidence)?;
+            let candidates_val = usable_response
                 .map(crate::protocol::response_candidates)
                 .map(serde_json::to_value)
                 .transpose()?
-                .unwrap_or(Value::Null),
-        )?;
-        if let Some(mut current) = self.store.operation(effect.op.id)?
+                .unwrap_or(Value::Null);
+            match self.store.record_submission_evidence(
+                effect.op.id,
+                &evidence_val,
+                &candidates_val,
+            ) {
+                Ok(()) => pending.evidence_recorded = true,
+                Err(error) if is_transient_sqlite_error(&error) => {
+                    self.effect = Some(effect);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let current_op = match self.store.operation(effect.op.id) {
+            Ok(op) => op,
+            Err(error) if is_transient_sqlite_error(&error) => {
+                self.effect = Some(effect);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(mut current) = current_op
             && current.state == "dispatching"
             && current.binding_revision == effect.op.binding_revision
         {
-            if let Some(response) = response {
+            if let Some(response) = usable_response {
                 let prev_state = current.state.clone();
                 let prev_binding_revision = current.binding_revision;
-                let outcome = classify_source(current.kind, &response, ResponseSource::Submit);
+                let outcome = classify_source(current.kind, response, ResponseSource::Submit);
                 let semantic_usable = !matches!(outcome, Outcome::Unknown { .. });
-                self.outcome(
+                let outcome_res = self.outcome(
                     &mut current,
                     outcome,
                     true,
                     response.retry_after_seconds,
                     Some((&effect.account_gate, &effect.lane_gate)),
-                )?;
-                if let Some(settlement) = class_settlement {
+                );
+                if let Err(error) = outcome_res {
+                    if is_transient_sqlite_error(&error) {
+                        self.effect = Some(effect);
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                if let Ok(hosted) = &mut pending.result
+                    && let Some(settlement) = hosted.class_settlement.take()
+                {
                     settlement.record_validation(semantic_usable);
                 }
                 if semantic_usable {
@@ -518,14 +591,27 @@ impl HostContext {
             } else {
                 current.state = "unknown".into();
                 current.next_at = not_before(self.retry_delay(current.kind, None));
-                let binding = self.store.operation_binding(&current)?;
-                self.store.complete_effect(
+                let binding = match self.store.operation_binding(&current) {
+                    Ok(b) => b,
+                    Err(error) if is_transient_sqlite_error(&error) => {
+                        self.effect = Some(effect);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = self.store.complete_effect(
                     &effect.account_gate,
                     &effect.lane_gate,
                     &binding,
                     &current,
                     "dispatch_outcome_unknown",
-                )?;
+                ) {
+                    if is_transient_sqlite_error(&error) {
+                        self.effect = Some(effect);
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
             }
         }
         drop(effect);
@@ -533,6 +619,36 @@ impl HostContext {
             return Err(error);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn finish_effect(
+        &mut self,
+        effect: EffectInFlight,
+        result: Result<HostedResponse>,
+    ) -> Result<()> {
+        let producer_stopped = effect.task.is_finished();
+        self.finish_effect_with_stop(effect, result, producer_stopped)
+    }
+
+    pub(in crate::runtime) fn finish_effect_with_stop(
+        &mut self,
+        mut effect: EffectInFlight,
+        result: Result<HostedResponse>,
+        producer_stopped: bool,
+    ) -> Result<()> {
+        effect.pending_result = Some(PendingEffectResult {
+            result,
+            producer_stopped,
+            restrictions_settled: false,
+            evidence_recorded: false,
+        });
+        let prior = self.effect.replace(effect);
+        let res = self.try_settle_pending_effect();
+        if self.effect.is_none() {
+            self.effect = prior;
+        }
+        res
     }
 
     pub(in crate::runtime) fn outcome(

@@ -746,6 +746,24 @@ impl HostContext {
         Ok(())
     }
 
+    pub(in crate::runtime) fn settle_assembled_header_restrictions_recoverable(
+        &self,
+        slot: &crate::protocol::HeaderRestrictionsSlot,
+        evidence: &[crate::protocol::RestrictionEvidence],
+    ) -> Result<()> {
+        if !evidence.is_empty()
+            && let Err(error) = self.store.ingest_restrictions(evidence)
+        {
+            if !is_transient_sqlite_error(&error) {
+                slot.poison_fence_on_ingest_failure();
+            }
+            return Err(error);
+        }
+        let _ = slot.take_evidence();
+        slot.acknowledge_fence();
+        Ok(())
+    }
+
     pub(in crate::runtime) fn drain_and_settle_header_restrictions(
         &self,
         slot: &crate::protocol::HeaderRestrictionsSlot,
@@ -758,6 +776,33 @@ impl HostContext {
             slot.poison_fence_on_ingest_failure();
             return Err(error);
         }
+        if slot.ingest_failed() {
+            return Ok(());
+        }
+        if producer_stopped {
+            slot.acknowledge_fence();
+        } else if !evidence.is_empty() {
+            slot.poison_fence_on_ingest_failure();
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn drain_and_settle_header_restrictions_recoverable(
+        &self,
+        slot: &crate::protocol::HeaderRestrictionsSlot,
+        producer_stopped: bool,
+    ) -> Result<()> {
+        let evidence = slot.peek_evidence();
+        if !evidence.is_empty()
+            && let Err(error) = self.store.ingest_restrictions(&evidence)
+        {
+            if !is_transient_sqlite_error(&error) {
+                let _ = slot.take_evidence();
+                slot.poison_fence_on_ingest_failure();
+            }
+            return Err(error);
+        }
+        let _ = slot.take_evidence();
         if slot.ingest_failed() {
             return Ok(());
         }
@@ -959,10 +1004,9 @@ impl HostContext {
                 Ok(Some(hosted.response))
             }
             Err(error) => {
-                self.drain_and_settle_header_restrictions(
-                    &flight.header_restrictions,
-                    flight.task.is_finished(),
-                )?;
+                // `finish_read` is invoked only after receiving the oneshot result,
+                // establishing that the HTTP producer has finished recording headers.
+                self.drain_and_settle_header_restrictions(&flight.header_restrictions, true)?;
                 if !matches!(flight.key, ReadKey::Operation { .. })
                     && !self.observation_current(flight)?
                 {

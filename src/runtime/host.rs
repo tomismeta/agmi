@@ -47,6 +47,21 @@ pub(super) use io::{
 use io::{PhysicalChallengeFlight, Recovery};
 pub(super) use model::{AnswerModelSlot, GradeModelSlot};
 
+pub(super) fn is_transient_sqlite_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                    ..
+                },
+                _
+            ))
+        )
+    })
+}
+
 pub fn build_info() -> Value {
     json!({"commit":env!("AGMI_BUILD_COMMIT"),"source_dirty":env!("AGMI_BUILD_DIRTY"),
         "target":env!("AGMI_BUILD_TARGET"),"profile":env!("AGMI_BUILD_PROFILE"),

@@ -81,6 +81,10 @@ impl AnswerLane {
         self.read.is_some() || self.model.busy() || self.answerloop.busy()
     }
 
+    pub(super) fn has_pending_capture(&self) -> bool {
+        self.model.has_pending_capture() || self.answerloop.has_pending_capture()
+    }
+
     pub(super) fn answerloop_occupied(&self) -> bool {
         self.answerloop.occupied()
     }

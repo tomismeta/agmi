@@ -147,8 +147,18 @@ fn sanitized_loop_request(request: &Value) -> Value {
     cleaned
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WinnerCommitRefusal(pub(crate) &'static str);
+
+impl std::fmt::Display for WinnerCommitRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for WinnerCommitRefusal {}
+
 fn validate_winner_answer(draft: &str, request: &Value) -> Result<()> {
-    ensure!(!draft.trim().is_empty(), "winner draft is empty");
     let solver = &request["solver"];
     let min_chars = solver["min_chars"]
         .as_u64()
@@ -159,11 +169,6 @@ fn validate_winner_answer(draft: &str, request: &Value) -> Result<()> {
     ensure!(
         min_chars > 0 && min_chars <= max_chars && max_chars <= 10_000,
         "invalid answer length bounds in operation request"
-    );
-    let length = draft.encode_utf16().count();
-    ensure!(
-        (min_chars..=max_chars).contains(&length),
-        "winner draft violates UTF-16 length bounds"
     );
     let words: Vec<String> = solver["words"]
         .as_array()
@@ -176,19 +181,32 @@ fn validate_winner_answer(draft: &str, request: &Value) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(
-        !words.is_empty() && has_required_words(draft, &words),
-        "winner draft missing required challenge words"
+        !words.is_empty(),
+        "empty required words in operation request"
     );
-    if let Some(history) = solver["history"].as_array() {
-        ensure!(
-            !history
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|prior| prior == draft),
-            "winner draft duplicates prior answer history"
+    if draft.trim().is_empty() {
+        return Err(WinnerCommitRefusal("winner draft is empty").into());
+    }
+    let length = draft.encode_utf16().count();
+    if !(min_chars..=max_chars).contains(&length) {
+        return Err(WinnerCommitRefusal("winner draft violates UTF-16 length bounds").into());
+    }
+    if !has_required_words(draft, &words) {
+        return Err(WinnerCommitRefusal("winner draft missing required challenge words").into());
+    }
+    if let Some(history) = solver["history"].as_array()
+        && history
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|prior| prior == draft)
+    {
+        return Err(WinnerCommitRefusal("winner draft duplicates prior answer history").into());
+    }
+    if crate::protocol::AnswerIntent::new(&json!({"answer": draft})).is_err() {
+        return Err(
+            WinnerCommitRefusal("winner draft rejected by answer intent validation").into(),
         );
     }
-    crate::protocol::AnswerIntent::new(&json!({"answer": draft}))?;
     Ok(())
 }
 
@@ -1720,12 +1738,15 @@ impl Store {
             answer_digest.as_deref() == Some(sha256_hex(draft_answer.as_bytes()).as_str()),
             "winner draft digest mismatch"
         );
-        ensure!(
-            answer_digest
-                .as_deref()
-                .is_none_or(|d| !crate::answerloop::disqualified_answer_digests(&slots).contains(d)),
-            "winner draft matches a rule-disqualified answer digest"
-        );
+        if answer_digest
+            .as_deref()
+            .is_some_and(|d| crate::answerloop::disqualified_answer_digests(&slots).contains(d))
+        {
+            return Err(WinnerCommitRefusal(
+                "winner draft matches a rule-disqualified answer digest",
+            )
+            .into());
+        }
         let request_val: Value = serde_json::from_str(&request_raw)?;
         validate_winner_answer(&draft_answer, &request_val)?;
 

@@ -512,7 +512,6 @@ async fn committed_launch_with_stale_final_bounds_finishes_once_without_spawning
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_validates_delivered_omp_terminal_with_no_remaining_budget() {
-    use crate::config::{Harness, OmpConfig};
     use std::os::unix::fs::PermissionsExt;
 
     // A real child speaks `omp auth-gateway stdio` (`GET /v1/pi/models` +
@@ -567,10 +566,10 @@ exec sleep 60
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let model = &mut host.ctx.config.capabilities.answer.model;
-        model.harness = Harness::Omp;
+        model.harness = crate::config::Harness::Omp;
         model.executable = executable;
         model.model = "fixture/model".into();
-        model.omp = Some(OmpConfig {
+        model.omp = Some(crate::config::OmpConfig {
             provider_discovery_cwd: Some("/".into()),
             ..Default::default()
         });
@@ -1071,4 +1070,137 @@ fn model_payload_routes_only_answer_and_judge_and_rejects_mine() {
     let mut mine_req = answer_req;
     mine_req.kind = LaneId::Mine;
     assert!(payload(&mine_req, &answer_res).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_model_output_retained_across_sqlite_contention_and_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const GATEWAY: &str = r#"
+[ "$1" = "auth-gateway" ] && [ "$2" = "stdio" ] || exit 2
+echo '{"ready":true}'
+IFS= read -r models_req || exit 1
+echo '{"id":"preflight","status":200,"body":{"models":[{"provider":"fixture","id":"model","kind":"chat","reasoning":true,"thinking":{"efforts":["high"]},"maxTokens":4096}]}}'
+IFS= read -r stream_req || exit 1
+inv=$(printf '%s' "$stream_req" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+printf '{"id":"%s","status":200,"body":{"message":{"role":"assistant","provider":"fixture","model":"model","stopReason":"stop","content":[{"type":"text","text":"{\\"answer\\":\\"Retained burning answer with clock\\",\\"score\\":null,\\"reasoning\\":null}"}]}}}\n' "$inv"
+"#;
+
+    for test_shutdown in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+        config.capabilities.answer.mode = Mode::Active;
+        config.capabilities.answer.timeouts.model_seconds = 10;
+        let (temp, mut host, _stop) = fixture_with(config);
+        let executable = temp.path().join("omp");
+        std::fs::write(&executable, format!("#!/bin/sh\n{GATEWAY}")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = &mut host.ctx.config.capabilities.answer.model;
+        model.harness = crate::config::Harness::Omp;
+        model.executable = executable;
+        model.model = "fixture/model".into();
+        model.omp = Some(crate::config::OmpConfig {
+            provider_discovery_cwd: Some("/".into()),
+            ..Default::default()
+        });
+        std::fs::write(
+            &host.ctx.config_path,
+            toml::to_string(&host.ctx.config).unwrap(),
+        )
+        .unwrap();
+        host.reload().unwrap();
+        host.ctx
+            .store
+            .runtime_state(&host.ctx.config, false)
+            .unwrap();
+        identity_fixture(&mut host, &listener).await;
+
+        let observation = observation(&host, LaneId::Answer);
+        let mut slot = AnswerModelSlot::default();
+        let task = AnswerTask::new(task_request(&host, LaneId::Answer)).unwrap();
+        assert!(
+            host.begin_answer_model(
+                &mut slot,
+                task,
+                "fp-busy".into(),
+                "8:busy-capture",
+                None,
+                &observation,
+            )
+            .unwrap()
+        );
+        let op_id = host
+            .ctx
+            .store
+            .preparation(LaneId::Answer)
+            .unwrap()
+            .unwrap()
+            .id;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slot.pending_work().is_none() {
+                slot.0.collect(&mut host).unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let key = slot.pending_work().unwrap().key;
+        let revision = observation.stamp.lane_config_revision.clone();
+        slot.0
+            .launch_matched(&mut host, key, observation, revision)
+            .unwrap();
+
+        let db_path = host.ctx.config.state_dir.join("state.sqlite3");
+        let blocker = rusqlite::Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        host.ctx
+            .store
+            .db_for_test_busy_timeout(Duration::from_millis(25));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !slot.has_pending_capture() {
+                slot.0.collect(&mut host).unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed model output must be retained on SQLite contention");
+        assert!(slot.occupied());
+        assert!(slot.pending_work().is_none());
+        assert_eq!(
+            host.ctx.store.operation(op_id).unwrap().unwrap().state,
+            "generating"
+        );
+
+        if test_shutdown {
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(75));
+                blocker.execute_batch("ROLLBACK;").unwrap();
+            });
+            host.cancel_answer_model(
+                &mut slot,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("cancel must commit retained model output once lock clears");
+            releaser.join().unwrap();
+        } else {
+            blocker.execute_batch("ROLLBACK;").unwrap();
+            host.ctx
+                .store
+                .db_for_test_busy_timeout(Duration::from_secs(5));
+            slot.0.collect(&mut host).unwrap();
+        }
+
+        assert!(!slot.occupied());
+        let saved = host.ctx.store.operation(op_id).unwrap().unwrap();
+        assert_eq!(saved.state, "generated");
+        assert_eq!(
+            saved.result.unwrap()["answer"],
+            "Retained burning answer with clock"
+        );
+    }
 }

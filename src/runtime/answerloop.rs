@@ -12,7 +12,7 @@ use crate::solver::{
 };
 use crate::store::LaneAdmissionContext;
 use crate::store::answerloop::{
-    AnswerLoopRunDraft, AnswerLoopSlotOutcome, AnswerLoopSlotReservation,
+    AnswerLoopRunDraft, AnswerLoopSlotOutcome, AnswerLoopSlotReservation, WinnerCommitRefusal,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,188 @@ pub(in crate::runtime) struct PendingLoopKey {
     pub operation: OperationBinding,
     pub slot_id: i64,
     pub request_digest: String,
+}
+
+struct PreparedSlotCapture {
+    observed_route_json: Option<String>,
+    execution: SlotExecution,
+    outcome: SlotOutcome,
+    decision: Option<SlotDecision>,
+    reason_code: &'static str,
+    draft_answer: Option<String>,
+    select_rationale: Option<String>,
+    select_failure: Option<SelectFailure>,
+}
+
+impl PreparedSlotCapture {
+    fn from_completion(slot: &ActiveSlot, comp: NativeCompletion) -> Result<Self> {
+        let exec = match comp.evidence.execution {
+            NativeExecution::NotStarted if slot.launch_admitted => SlotExecution::Unknown,
+            NativeExecution::NotStarted => SlotExecution::NotStarted,
+            NativeExecution::Completed => SlotExecution::Completed,
+            NativeExecution::Unknown => SlotExecution::Unknown,
+        };
+        match slot.stage {
+            Stage::Pitch | Stage::Sharpen => {
+                let mut draft_answer: Option<String> = None;
+                let mut fallback_run_id: Option<String> = None;
+                let (outcome, decision, reason_code) = match comp.result {
+                    Ok(NativeArtifact::Answer(ans)) => {
+                        let res = ans.into_result();
+                        fallback_run_id = Some(res.run_id);
+                        if let Some(answer) = res.answer {
+                            draft_answer = Some(answer);
+                            (
+                                SlotOutcome::Captured,
+                                Some(SlotDecision::CandidateValid),
+                                NativeReasonCode::Captured.as_str(),
+                            )
+                        } else {
+                            (
+                                SlotOutcome::Invalid,
+                                Some(SlotDecision::CandidateInvalid),
+                                NativeReasonCode::NativeArtifactInvalid.as_str(),
+                            )
+                        }
+                    }
+                    _ => match exec {
+                        SlotExecution::NotStarted => (
+                            SlotOutcome::NotStarted,
+                            None,
+                            comp.evidence.reason_code.as_str(),
+                        ),
+                        SlotExecution::Completed => (
+                            SlotOutcome::Invalid,
+                            Some(SlotDecision::CandidateInvalid),
+                            comp.evidence.reason_code.as_str(),
+                        ),
+                        SlotExecution::Unknown | SlotExecution::Reserved => (
+                            SlotOutcome::Unknown,
+                            None,
+                            comp.evidence.reason_code.as_str(),
+                        ),
+                    },
+                };
+                let mut observed_route_val = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                );
+                if let Some(attr) = comp.diagnostics.timeout_attribution {
+                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
+                    obj["timeout_attribution"] =
+                        AnswerLoopSlot::timeout_attribution_json(attr, slot.stage);
+                }
+                let observed_route_json = observed_route_val
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()?;
+                let final_exec = if draft_answer.is_some() {
+                    SlotExecution::Completed
+                } else {
+                    exec
+                };
+                Ok(Self {
+                    observed_route_json,
+                    execution: final_exec,
+                    outcome,
+                    decision,
+                    reason_code,
+                    draft_answer,
+                    select_rationale: None,
+                    select_failure: None,
+                })
+            }
+            Stage::Select => {
+                let order = slot
+                    .presentation_order
+                    .context("select slot missing presentation order")?;
+                let mut select_rationale: Option<String> = None;
+                let mut fallback_run_id: Option<String> = None;
+                let (final_exec, outcome, decision, reason_code) = match comp.result {
+                    Ok(NativeArtifact::Select(sel)) => {
+                        fallback_run_id = Some(sel.run_id);
+                        let verdict = SelectVerdict {
+                            choice: sel.choice,
+                            reason_code: sel.reason_code,
+                            grade_a: sel.grade_a,
+                            grade_b: sel.grade_b,
+                            preserves_rules_a: sel.preserves_rules_a,
+                            preserves_rules_b: sel.preserves_rules_b,
+                        };
+                        let (dec, rsn) =
+                            order.resolve_verdict(verdict, slot.require_strict_upgrade);
+                        select_rationale = Some(crate::answerloop::encode_select_evidence(
+                            &slot.invocation_id,
+                            verdict,
+                            &sel.rationale,
+                        ));
+                        (
+                            SlotExecution::Completed,
+                            SlotOutcome::Captured,
+                            Some(dec),
+                            rsn,
+                        )
+                    }
+                    _ => {
+                        let err_code = if comp.result.is_ok() {
+                            NativeReasonCode::NativeArtifactInvalid.as_str()
+                        } else {
+                            comp.evidence.reason_code.as_str()
+                        };
+                        match exec {
+                            SlotExecution::NotStarted => (
+                                SlotExecution::NotStarted,
+                                SlotOutcome::NotStarted,
+                                Some(SlotDecision::KeepIncumbent),
+                                err_code,
+                            ),
+                            SlotExecution::Completed => (
+                                SlotExecution::Completed,
+                                SlotOutcome::Invalid,
+                                Some(SlotDecision::KeepIncumbent),
+                                err_code,
+                            ),
+                            SlotExecution::Unknown | SlotExecution::Reserved => (
+                                SlotExecution::Unknown,
+                                SlotOutcome::Unknown,
+                                Some(SlotDecision::NoDecision),
+                                err_code,
+                            ),
+                        }
+                    }
+                };
+                let select_failure = comp.evidence.select_failure;
+                let mut observed_route_val = crate::solver::contract::observed_route_value(
+                    &comp.evidence.reported,
+                    fallback_run_id.as_deref(),
+                );
+                if let Some(attr) = comp.diagnostics.timeout_attribution {
+                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
+                    obj["timeout_attribution"] =
+                        AnswerLoopSlot::timeout_attribution_json(attr, slot.stage);
+                }
+                if let Some(chars) = comp.diagnostics.select_rationale_chars {
+                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
+                    obj["select_rationale_chars"] = json!(chars);
+                    if let Some(limit) = comp.diagnostics.select_rationale_limit {
+                        obj["select_rationale_limit"] = json!(limit);
+                    }
+                }
+                let observed_route_json = observed_route_val
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()?;
+                Ok(Self {
+                    observed_route_json,
+                    execution: final_exec,
+                    outcome,
+                    decision,
+                    reason_code,
+                    draft_answer: None,
+                    select_rationale,
+                    select_failure,
+                })
+            }
+        }
+    }
 }
 
 enum SlotFlight {
@@ -33,6 +215,7 @@ enum SlotFlight {
         task: tokio::task::JoinHandle<()>,
         result: oneshot::Receiver<ReceivedInference>,
     },
+    PendingCapture(Box<PreparedSlotCapture>),
 }
 
 struct ActiveSlot {
@@ -53,7 +236,7 @@ impl Drop for ActiveSlot {
     fn drop(&mut self) {
         match &self.flight {
             SlotFlight::Preflight { task, .. } | SlotFlight::Running { task, .. } => task.abort(),
-            SlotFlight::Pending | SlotFlight::Admitting => {}
+            SlotFlight::Pending | SlotFlight::Admitting | SlotFlight::PendingCapture(_) => {}
         }
     }
 }
@@ -80,21 +263,6 @@ struct ActiveRun {
     slot: Option<ActiveSlot>,
 }
 
-fn is_transient_sqlite_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
-                    ..
-                },
-                _
-            ))
-        )
-    })
-}
-
 #[derive(Default)]
 pub(in crate::runtime) struct AnswerLoopSlot {
     run: Option<ActiveRun>,
@@ -104,6 +272,14 @@ pub(in crate::runtime) struct AnswerLoopSlot {
 impl AnswerLoopSlot {
     pub(in crate::runtime) fn occupied(&self) -> bool {
         self.run.is_some()
+    }
+
+    pub(in crate::runtime) fn has_pending_capture(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| {
+            run.slot
+                .as_ref()
+                .is_some_and(|slot| matches!(slot.flight, SlotFlight::PendingCapture(_)))
+        })
     }
 
     pub(in crate::runtime) fn busy(&self) -> bool {
@@ -376,13 +552,20 @@ impl AnswerLoopSlot {
             // launching inference) and let a single Running slot finish cleanly without
             // producing spurious `model_unknown`; `run_invalidated()` skips all remaining slots.
             Some(
-                SlotFlight::Preflight { .. } | SlotFlight::Admitting | SlotFlight::Running { .. },
+                SlotFlight::Preflight { .. }
+                | SlotFlight::Admitting
+                | SlotFlight::Running { .. }
+                | SlotFlight::PendingCapture(_),
             ) => {}
         }
         Ok(())
     }
 
     fn collect(&mut self, host: &mut HostContext) -> Result<()> {
+        if self.has_pending_capture() {
+            let _ = self.try_flush_pending_slot_capture(host)?;
+            return Ok(());
+        }
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
@@ -447,7 +630,7 @@ impl AnswerLoopSlot {
                         Some(Self::interrupted(slot, true, None))
                     }
                 },
-                SlotFlight::Pending | SlotFlight::Admitting => None,
+                SlotFlight::Pending | SlotFlight::Admitting | SlotFlight::PendingCapture(_) => None,
             }
         } else {
             None
@@ -485,8 +668,7 @@ impl AnswerLoopSlot {
         }
         if let Some(comp) = completion {
             let slot = run.slot.take().expect("completed loop slot");
-            Self::capture_slot(host, run, &slot, comp)?;
-            self.clear_if_closed(host)?;
+            self.capture_slot_or_retain(host, slot, comp)?;
         }
         Ok(())
     }
@@ -512,7 +694,7 @@ impl AnswerLoopSlot {
                 return Ok(());
             }
             if !host.active(LaneId::Answer)? {
-                if now() >= run.run_deadline_at {
+                if Self::pending_expired(run) {
                     host.store.close_answerloop_without_winner(
                         &host.config,
                         &run.binding,
@@ -663,10 +845,11 @@ impl AnswerLoopSlot {
         let Some((slot_id, stop_reason)) = self.run.as_ref().and_then(|r| r.pending_winner) else {
             return Ok(true);
         };
-        anyhow::ensure!(
-            crate::answerloop::winner_eligible(slots, slot_id),
-            "winner slot failed final eligibility revalidation"
-        );
+        if !crate::answerloop::winner_eligible(slots, slot_id) {
+            return Err(
+                WinnerCommitRefusal("winner slot failed final eligibility revalidation").into(),
+            );
+        }
         let executed_count = slots.iter().filter(|s| s.charges_budget()).count();
         loop {
             let (binding, winner_model) = {
@@ -777,7 +960,8 @@ impl AnswerLoopSlot {
                     // or drop the in-memory run before a durable outcome.
                     return Err(error);
                 }
-                Err(_) => {}
+                Err(error) if error.downcast_ref::<WinnerCommitRefusal>().is_some() => {}
+                Err(error) => return Err(error),
             }
         }
         let (binding, run_op_id) = {
@@ -966,6 +1150,18 @@ impl AnswerLoopSlot {
         });
         let (native_req, selection, requested_route_json, request_digest) = match prepared {
             Ok(parts) => parts,
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some()) =>
+            {
+                drop(lane);
+                drop(account);
+                if is_transient_sqlite_error(&error) {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
             Err(_) => {
                 drop(lane);
                 drop(account);
@@ -1101,9 +1297,7 @@ impl AnswerLoopSlot {
             PreflightStart::Finished(comp) => {
                 drop(lane);
                 drop(account);
-                let run = self.run.as_ref().expect("active loop run");
-                Self::capture_slot(host, run, &active_slot, comp)?;
-                self.clear_if_closed(host)?;
+                self.capture_slot_or_retain(host, active_slot, comp)?;
                 Ok(false)
             }
         }
@@ -1334,8 +1528,7 @@ impl AnswerLoopSlot {
             // Launch admission already committed `launch_at`; conservatively close as Unknown
             // rather than refunding a committed launch.
             let comp = Self::interrupted(&slot, true, None);
-            Self::capture_slot(host, run, &slot, comp)?;
-            self.clear_if_closed(host)?;
+            self.capture_slot_or_retain(host, slot, comp)?;
             current?;
             return Ok(());
         }
@@ -1355,8 +1548,7 @@ impl AnswerLoopSlot {
             InferenceStart::Finished(comp) => {
                 drop(lane);
                 drop(account);
-                Self::capture_slot(host, run, &slot, *comp)?;
-                self.clear_if_closed(host)?;
+                self.capture_slot_or_retain(host, slot, *comp)?;
             }
         }
         Ok(())
@@ -1397,15 +1589,16 @@ impl AnswerLoopSlot {
                 .as_ref()
                 .and_then(|r| r.slot.as_ref())
                 .map(|s| &s.flight),
-            Some(SlotFlight::Running { .. })
+            Some(SlotFlight::Running { .. } | SlotFlight::PendingCapture(_))
         ) {
             self.collect(host)?;
         }
         if self.run.is_none() {
             return Ok(());
         }
-        let slot = self.run.as_mut().and_then(|run| run.slot.take());
-        if let Some(mut slot) = slot {
+        if !self.has_pending_capture()
+            && let Some(mut slot) = self.run.as_mut().and_then(|run| run.slot.take())
+        {
             let running = matches!(
                 slot.flight,
                 SlotFlight::Running { .. } | SlotFlight::Admitting
@@ -1416,7 +1609,7 @@ impl AnswerLoopSlot {
                     task.abort();
                     let _ = tokio::time::timeout_at(deadline, task).await;
                 }
-                SlotFlight::Pending | SlotFlight::Admitting => {}
+                SlotFlight::Pending | SlotFlight::Admitting | SlotFlight::PendingCapture(_) => {}
             }
             let comp = match &mut slot.flight {
                 SlotFlight::Preflight { result, .. } => match result.try_recv() {
@@ -1433,8 +1626,20 @@ impl AnswerLoopSlot {
                     .unwrap_or_else(|_| Self::interrupted(&slot, true, Some(cancelled))),
                 _ => Self::interrupted(&slot, running, None),
             };
-            let run = self.run.as_ref().expect("active run");
-            Self::capture_slot(host, run, &slot, comp)?;
+            let prepared = PreparedSlotCapture::from_completion(&slot, comp)?;
+            slot.flight = SlotFlight::PendingCapture(Box::new(prepared));
+            if let Some(run) = self.run.as_mut() {
+                run.slot = Some(slot);
+            }
+        }
+        while self.has_pending_capture() {
+            if self.try_flush_pending_slot_capture(host)? {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("answerloop slot capture deferred until shutdown deadline");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let Some((op_id, binding, has_pending_winner)) = self
             .run
@@ -1477,7 +1682,8 @@ impl AnswerLoopSlot {
                         }
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                    Err(_) => break,
+                    Err(error) if error.downcast_ref::<WinnerCommitRefusal>().is_some() => break,
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -1617,189 +1823,69 @@ impl AnswerLoopSlot {
         )
     }
 
-    fn capture_slot(
+    fn capture_slot_or_retain(
+        &mut self,
         host: &mut HostContext,
-        run: &ActiveRun,
-        slot: &ActiveSlot,
+        mut slot: ActiveSlot,
         comp: NativeCompletion,
     ) -> Result<()> {
-        let exec = match comp.evidence.execution {
-            NativeExecution::NotStarted if slot.launch_admitted => SlotExecution::Unknown,
-            NativeExecution::NotStarted => SlotExecution::NotStarted,
-            NativeExecution::Completed => SlotExecution::Completed,
-            NativeExecution::Unknown => SlotExecution::Unknown,
+        let prepared = PreparedSlotCapture::from_completion(&slot, comp)?;
+        slot.flight = SlotFlight::PendingCapture(Box::new(prepared));
+        if let Some(run) = self.run.as_mut() {
+            run.slot = Some(slot);
+        }
+        let _ = self.try_flush_pending_slot_capture(host)?;
+        Ok(())
+    }
+
+    fn try_flush_pending_slot_capture(&mut self, host: &mut HostContext) -> Result<bool> {
+        let Some(mut slot) = self.run.as_mut().and_then(|run| run.slot.take()) else {
+            return Ok(true);
         };
-        match slot.stage {
-            Stage::Pitch | Stage::Sharpen => {
-                let mut draft_answer: Option<String> = None;
-                let mut fallback_run_id: Option<String> = None;
-                let (outcome, decision, reason_code) = match comp.result {
-                    Ok(NativeArtifact::Answer(ans)) => {
-                        let res = ans.into_result();
-                        fallback_run_id = Some(res.run_id);
-                        if let Some(answer) = res.answer {
-                            draft_answer = Some(answer);
-                            (
-                                SlotOutcome::Captured,
-                                Some(SlotDecision::CandidateValid),
-                                NativeReasonCode::Captured.as_str(),
-                            )
-                        } else {
-                            (
-                                SlotOutcome::Invalid,
-                                Some(SlotDecision::CandidateInvalid),
-                                NativeReasonCode::NativeArtifactInvalid.as_str(),
-                            )
-                        }
-                    }
-                    _ => match exec {
-                        SlotExecution::NotStarted => (
-                            SlotOutcome::NotStarted,
-                            None,
-                            comp.evidence.reason_code.as_str(),
-                        ),
-                        SlotExecution::Completed => (
-                            SlotOutcome::Invalid,
-                            Some(SlotDecision::CandidateInvalid),
-                            comp.evidence.reason_code.as_str(),
-                        ),
-                        SlotExecution::Unknown | SlotExecution::Reserved => (
-                            SlotOutcome::Unknown,
-                            None,
-                            comp.evidence.reason_code.as_str(),
-                        ),
-                    },
-                };
-                let mut observed_route_val = crate::solver::contract::observed_route_value(
-                    &comp.evidence.reported,
-                    fallback_run_id.as_deref(),
-                );
-                if let Some(attr) = comp.diagnostics.timeout_attribution {
-                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
-                    obj["timeout_attribution"] = Self::timeout_attribution_json(attr, slot.stage);
-                }
-                let observed_route_json = observed_route_val
-                    .map(|v| serde_json::to_string(&v))
-                    .transpose()?;
-                let final_exec = if draft_answer.is_some() {
-                    SlotExecution::Completed
-                } else {
-                    exec
-                };
-                host.store.finish_answerloop_slot(
-                    &host.config,
-                    &run.binding,
-                    AnswerLoopSlotOutcome {
-                        slot_id: slot.slot_id,
-                        observed_route_json: observed_route_json.as_deref(),
-                        execution: final_exec,
-                        outcome,
-                        decision,
-                        reason_code,
-                        draft_answer: draft_answer.as_deref(),
-                        select_rationale: None,
-                    },
-                )
+        let SlotFlight::PendingCapture(prepared) = &slot.flight else {
+            if let Some(run) = self.run.as_mut() {
+                run.slot = Some(slot);
             }
-            Stage::Select => {
-                let order = slot
-                    .presentation_order
-                    .context("select slot missing presentation order")?;
-                let mut select_rationale: Option<String> = None;
-                let mut fallback_run_id: Option<String> = None;
-                let (final_exec, outcome, decision, reason_code) = match comp.result {
-                    Ok(NativeArtifact::Select(sel)) => {
-                        fallback_run_id = Some(sel.run_id);
-                        let verdict = SelectVerdict {
-                            choice: sel.choice,
-                            reason_code: sel.reason_code,
-                            grade_a: sel.grade_a,
-                            grade_b: sel.grade_b,
-                            preserves_rules_a: sel.preserves_rules_a,
-                            preserves_rules_b: sel.preserves_rules_b,
-                        };
-                        let (dec, rsn) =
-                            order.resolve_verdict(verdict, slot.require_strict_upgrade);
-                        select_rationale = Some(crate::answerloop::encode_select_evidence(
-                            &slot.invocation_id,
-                            verdict,
-                            &sel.rationale,
-                        ));
-                        (
-                            SlotExecution::Completed,
-                            SlotOutcome::Captured,
-                            Some(dec),
-                            rsn,
-                        )
-                    }
-                    _ => {
-                        let err_code = if comp.result.is_ok() {
-                            NativeReasonCode::NativeArtifactInvalid.as_str()
-                        } else {
-                            comp.evidence.reason_code.as_str()
-                        };
-                        match exec {
-                            SlotExecution::NotStarted => (
-                                SlotExecution::NotStarted,
-                                SlotOutcome::NotStarted,
-                                Some(SlotDecision::KeepIncumbent),
-                                err_code,
-                            ),
-                            SlotExecution::Completed => (
-                                SlotExecution::Completed,
-                                SlotOutcome::Invalid,
-                                Some(SlotDecision::KeepIncumbent),
-                                err_code,
-                            ),
-                            SlotExecution::Unknown | SlotExecution::Reserved => (
-                                SlotExecution::Unknown,
-                                SlotOutcome::Unknown,
-                                Some(SlotDecision::NoDecision),
-                                err_code,
-                            ),
-                        }
-                    }
-                };
-                let select_failure = comp.evidence.select_failure;
-                let mut observed_route_val = crate::solver::contract::observed_route_value(
-                    &comp.evidence.reported,
-                    fallback_run_id.as_deref(),
-                );
-                if let Some(attr) = comp.diagnostics.timeout_attribution {
-                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
-                    obj["timeout_attribution"] = Self::timeout_attribution_json(attr, slot.stage);
-                }
-                if let Some(chars) = comp.diagnostics.select_rationale_chars {
-                    let obj = observed_route_val.get_or_insert_with(|| json!({}));
-                    obj["select_rationale_chars"] = json!(chars);
-                    if let Some(limit) = comp.diagnostics.select_rationale_limit {
-                        obj["select_rationale_limit"] = json!(limit);
-                    }
-                }
-                let observed_route_json = observed_route_val
-                    .map(|v| serde_json::to_string(&v))
-                    .transpose()?;
-                host.store.finish_answerloop_slot(
-                    &host.config,
-                    &run.binding,
-                    AnswerLoopSlotOutcome {
-                        slot_id: slot.slot_id,
-                        observed_route_json: observed_route_json.as_deref(),
-                        execution: final_exec,
-                        outcome,
-                        decision,
-                        reason_code,
-                        draft_answer: None,
-                        select_rationale: select_rationale.as_deref(),
-                    },
-                )?;
+            return Ok(true);
+        };
+        let binding = match self.run.as_ref() {
+            Some(run) => run.binding.clone(),
+            None => return Ok(true),
+        };
+        let res = host.store.finish_answerloop_slot(
+            &host.config,
+            &binding,
+            AnswerLoopSlotOutcome {
+                slot_id: slot.slot_id,
+                observed_route_json: prepared.observed_route_json.as_deref(),
+                execution: prepared.execution,
+                outcome: prepared.outcome,
+                decision: prepared.decision,
+                reason_code: prepared.reason_code,
+                draft_answer: prepared.draft_answer.as_deref(),
+                select_rationale: prepared.select_rationale.as_deref(),
+            },
+        );
+        match res {
+            Ok(()) => {
                 // Best-effort sanitized diagnostic after recording execution so diagnostic
                 // persistence is never a precondition for capturing the slot outcome.
-                if let Some(detail) = select_failure {
+                if let Some(detail) = prepared.select_failure {
                     let event_code = format!("select_invalid_{}", detail.as_str());
                     let _ = host.store.event(&event_code, Some(LaneId::Answer));
                 }
-                Ok(())
+                self.clear_if_closed(host)?;
+                Ok(true)
+            }
+            Err(error) if is_transient_sqlite_error(&error) => {
+                if let Some(run) = self.run.as_mut() {
+                    run.slot = Some(slot);
+                }
+                Ok(false)
+            }
+            Err(error) => {
+                slot.flight = SlotFlight::Admitting;
+                Err(error)
             }
         }
     }

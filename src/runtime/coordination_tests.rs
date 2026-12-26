@@ -2524,3 +2524,283 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
         assert_eq!(retired["supersession_reason"], "epoch_changed");
     }
 }
+
+#[tokio::test]
+async fn queued_submission_survives_sqlite_contention_during_restriction_and_outcome_settlement() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.mine.schedule.retry_seconds = 1;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    no_discovery(&runtime);
+    identity(&mut runtime, &listener).await;
+    let fence = Arc::clone(runtime.ctx.protocol.origin_router().fence());
+
+    let control = runtime.ctx.store.control().unwrap();
+    let op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "8:mine-busy-settle",
+            "prepared",
+            &json!({"solver":request(LaneId::Mine)}),
+            control,
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    offer_mine(&mut runtime, op.clone());
+    runtime.arbitrate().unwrap();
+    assert!(runtime.effect.is_some());
+
+    let (stream, path) = accept(&listener).await;
+    assert!(path.contains("/api/hosted/mine"));
+    reply(
+        stream,
+        202,
+        Some(15),
+        json!({"job_id":"submitted-mine-busy"}),
+    )
+    .await;
+
+    // Wait until the HTTP response is received and ready on the oneshot channel before
+    // holding a real second SQLite writer lock so restriction settlement hits SQLITE_BUSY.
+    let db_path = runtime.ctx.config.state_dir.join("state.sqlite3");
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    runtime
+        .ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_millis(25));
+
+    // Poll collect_effect until the response is captured into pending settlement while locked.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !runtime.has_pending_settlement() {
+            runtime.collect_effect().unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("effect should enter pending settlement under SQLite contention");
+    assert!(runtime.effect.is_some());
+    assert_eq!(
+        runtime.ctx.store.operation(op.id).unwrap().unwrap().state,
+        "dispatching",
+        "transient SQLite contention must never overwrite a received 202 into unknown"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "bookkeeping retry must never resubmit over the network"
+    );
+
+    // Release SQLite writer lock and retry settlement.
+    blocker.execute_batch("ROLLBACK;").unwrap();
+    runtime
+        .ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_secs(5));
+    runtime.collect_effect().unwrap();
+    assert!(runtime.effect.is_none());
+    assert!(!runtime.has_pending_settlement());
+
+    let queued = runtime.ctx.store.operation(op.id).unwrap().unwrap();
+    assert_eq!(queued.state, "queued");
+    assert_eq!(queued.job_id.as_deref(), Some("submitted-mine-busy"));
+    let floor = runtime
+        .ctx
+        .store
+        .request_not_before(
+            &runtime.ctx.config,
+            Endpoint::Job,
+            Some("submitted-mine-busy"),
+        )
+        .unwrap();
+    assert!(floor > now(), "resource-local retry floor must survive");
+    assert!(
+        fence.secondary_attempt_allowed(fence.capture_token()),
+        "recoverable restriction contention must not permanently poison fresh fence tokens"
+    );
+
+    // Verify restart recovery reads the exact committed job binding from durable SQLite.
+    let reopened = Store::read_only(&runtime.ctx.config).unwrap().unwrap();
+    let recovered = reopened.operation(op.id).unwrap().unwrap();
+    assert_eq!(recovered.state, "queued");
+    assert_eq!(recovered.job_id.as_deref(), Some("submitted-mine-busy"));
+}
+
+#[tokio::test]
+async fn shutdown_retries_pending_effect_settlement_without_overwriting_into_unknown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Active;
+    config.runtime.shutdown_seconds = 3;
+    let (_temp, mut runtime, stop) = fixture_with(config);
+    no_discovery(&runtime);
+    identity(&mut runtime, &listener).await;
+
+    let control = runtime.ctx.store.control().unwrap();
+    let op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "8:mine-shutdown-busy",
+            "prepared",
+            &json!({"solver":request(LaneId::Mine)}),
+            control,
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    offer_mine(&mut runtime, op.clone());
+    runtime.arbitrate().unwrap();
+
+    let (stream, _) = accept(&listener).await;
+    reply(
+        stream,
+        202,
+        Some(12),
+        json!({"job_id":"submitted-mine-shutdown"}),
+    )
+    .await;
+
+    let db_path = runtime.ctx.config.state_dir.join("state.sqlite3");
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    runtime
+        .ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_millis(25));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !runtime.has_pending_settlement() {
+            runtime.collect_effect().unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("effect should enter pending settlement");
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(75));
+        blocker.execute_batch("ROLLBACK;").unwrap();
+    });
+    stop.send(true).unwrap();
+    runtime
+        .shutdown()
+        .await
+        .expect("shutdown must commit retained effect once SQLite lock clears");
+    releaser.join().unwrap();
+
+    let reopened = Store::read_only(&runtime.ctx.config).unwrap().unwrap();
+    let queued = reopened.operation(op.id).unwrap().unwrap();
+    assert_eq!(queued.state, "queued");
+    assert_eq!(queued.job_id.as_deref(), Some("submitted-mine-shutdown"));
+    assert!(
+        reopened
+            .request_not_before(
+                &runtime.ctx.config,
+                Endpoint::Job,
+                Some("submitted-mine-shutdown"),
+            )
+            .unwrap()
+            > now()
+    );
+}
+
+#[tokio::test]
+async fn oneshot_error_delivery_acknowledges_fence_before_task_exit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Active;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    no_discovery(&runtime);
+    identity(&mut runtime, &listener).await;
+    let fence = Arc::clone(runtime.ctx.protocol.origin_router().fence());
+
+    let control = runtime.ctx.store.control().unwrap();
+    let op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "8:mine-fence-barrier",
+            "prepared",
+            &json!({"solver":request(LaneId::Mine)}),
+            control,
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    offer_mine(&mut runtime, op.clone());
+    runtime.arbitrate().unwrap();
+    let (mut stream, _) = accept(&listener).await;
+
+    // Send real HTTP 429 Retry-After headers with an incomplete body over the wire so the
+    // real transport records RestrictionEvidence into `header_restrictions` and arms the fence.
+    use tokio::io::AsyncWriteExt;
+    let before = now();
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    let slot = runtime.effect.as_ref().unwrap().header_restrictions.clone();
+    tokio::time::timeout(Duration::from_secs(5), slot.wait_recorded())
+        .await
+        .expect("real 429 header restriction recorded");
+    drop(stream);
+
+    // Replace the in-flight task with a deterministic producer that delivers Err on the oneshot
+    // and then waits behind a barrier so `effect.task.is_finished()` stays false during collect.
+    let mut effect = runtime.effect.take().unwrap();
+    effect.task.abort();
+    let barrier = Arc::new(tokio::sync::Notify::new());
+    let wait_barrier = Arc::clone(&barrier);
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = tx.send(Err(anyhow::Error::new(
+            crate::protocol::ReadFailure::Request,
+        )));
+        wait_barrier.notified().await;
+    });
+    effect.task = task;
+    effect.completion = rx;
+    runtime.effect = Some(effect);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runtime.effect.is_some() {
+            runtime.collect_effect().unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("collect_effect must settle once oneshot delivers");
+
+    // Task was still paused behind the barrier (is_finished() == false), yet oneshot delivery
+    // proved the producer finished recording restrictions, so the fence must be acknowledged.
+    assert!(
+        runtime
+            .ctx
+            .store
+            .request_not_before(&runtime.ctx.config, Endpoint::Mine, None)
+            .unwrap()
+            >= before + 25
+    );
+    assert!(
+        fence.secondary_attempt_allowed(fence.capture_token()),
+        "oneshot delivery must acknowledge fence without racing task.is_finished()"
+    );
+    barrier.notify_one();
+}

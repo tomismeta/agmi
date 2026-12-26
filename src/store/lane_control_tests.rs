@@ -976,6 +976,73 @@ fn cached_store_and_held_guard_never_learn_rewritten_admission_anchor() {
 }
 
 #[test]
+fn validate_bound_propagates_sqlite_error_instead_of_missing_state() {
+    let fixture = fixture();
+    let config = &fixture.config;
+    let lane = LaneAdmissionGuard::try_acquire(config, LaneId::Answer).unwrap();
+    let (db_id, identity): (String, String) = fixture
+        .store
+        .db
+        .query_row(
+            "SELECT a.database_id, c.identity FROM authority a, control c WHERE a.singleton=1 AND c.singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+
+    // Missing lane_control row -> LaneControlError::MissingState.
+    let missing_row_db = rusqlite::Connection::open_in_memory().unwrap();
+    missing_row_db
+        .execute_batch(
+            "CREATE TABLE authority(singleton INTEGER, database_id TEXT);
+             CREATE TABLE control(singleton INTEGER, identity TEXT);
+             CREATE TABLE lane_control(lane TEXT, gate_device INTEGER, gate_inode INTEGER);",
+        )
+        .unwrap();
+    missing_row_db
+        .execute("INSERT INTO authority VALUES (1, ?1)", [&db_id])
+        .unwrap();
+    missing_row_db
+        .execute("INSERT INTO control VALUES (1, ?1)", [&identity])
+        .unwrap();
+    let missing_err = lane
+        .validate_bound(&missing_row_db)
+        .expect_err("missing lane row must return MissingState");
+    assert!(matches!(
+        missing_err.downcast_ref::<LaneControlError>(),
+        Some(LaneControlError::MissingState)
+    ));
+
+    // Genuine rusqlite error (e.g. broken/missing table or busy DB) must NOT be conflated
+    // into LaneControlError::MissingState.
+    let err_db = rusqlite::Connection::open_in_memory().unwrap();
+    err_db
+        .execute_batch(
+            "CREATE TABLE authority(singleton INTEGER, database_id TEXT);
+             CREATE TABLE control(singleton INTEGER, identity TEXT);",
+        )
+        .unwrap();
+    err_db
+        .execute("INSERT INTO authority VALUES (1, ?1)", [&db_id])
+        .unwrap();
+    err_db
+        .execute("INSERT INTO control VALUES (1, ?1)", [&identity])
+        .unwrap();
+    let sql_err = lane
+        .validate_bound(&err_db)
+        .expect_err("SQLite error must propagate");
+    assert!(
+        sql_err.downcast_ref::<LaneControlError>().is_none(),
+        "SQLite errors must not be wrapped as LaneControlError::MissingState"
+    );
+    assert!(
+        sql_err
+            .chain()
+            .any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some())
+    );
+}
+
+#[test]
 fn provisional_account_gate_does_not_initialize_or_authorize_until_fresh_control() {
     let (_directory, config) = bound_fixture();
     let mut anchors = Anchors(

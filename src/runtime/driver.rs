@@ -612,6 +612,14 @@ impl HostContext {
 }
 
 impl HostAccess {
+    pub(in crate::runtime) fn has_pending_settlement(&self) -> bool {
+        self.effect
+            .as_ref()
+            .is_some_and(EffectInFlight::has_pending_settlement)
+            || self.lanes.answer.has_pending_capture()
+            || self.lanes.judge.has_pending_capture()
+    }
+
     pub(in crate::runtime) fn any_handles(&self) -> bool {
         self.ctx.any_host_handles() || self.lanes.busy()
     }
@@ -923,6 +931,16 @@ impl HostAccess {
                 self.store.continuity()?;
                 let before = self.store.work_revision()?;
                 self.collect().await?;
+                if self.has_pending_settlement() && !self.stopping() {
+                    let wake = Arc::clone(&self.wake);
+                    tokio::select! {
+                        biased;
+                        _ = self.stop.changed() => {},
+                        _ = wake.notified() => {},
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {},
+                    }
+                    continue;
+                }
                 self.reload()?;
                 self.refresh_runtime_state(once)?;
                 if self.ready_pending {
@@ -1015,13 +1033,31 @@ impl HostAccess {
             if self.effect.is_none() {
                 break;
             }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             let wake = Arc::clone(&self.wake);
-            tokio::select! {
-                _ = wake.notified() => {},
-                _ = tokio::time::sleep_until(deadline) => break,
+            if self
+                .effect
+                .as_ref()
+                .is_some_and(EffectInFlight::has_pending_settlement)
+            {
+                let retry_at =
+                    (tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline);
+                tokio::select! {
+                    _ = wake.notified() => {},
+                    _ = tokio::time::sleep_until(retry_at) => {},
+                }
+            } else {
+                tokio::select! {
+                    _ = wake.notified() => {},
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
             }
         }
-        if let Some(effect) = self.effect.as_mut() {
+        if let Some(effect) = self.effect.as_mut()
+            && !effect.has_pending_settlement()
+        {
             effect.task.abort();
             let abort_settle =
                 deadline.max(tokio::time::Instant::now() + Duration::from_millis(100));
@@ -1029,7 +1065,18 @@ impl HostAccess {
         }
         record(self.collect_effect());
         if let Some(effect) = self.effect.take() {
-            record(self.finish_effect(effect, Err(anyhow::anyhow!("shutdown outcome unknown"))));
+            if effect.has_pending_settlement() {
+                record(Err(anyhow::anyhow!(
+                    "effect settlement deferred until shutdown deadline"
+                )));
+            } else {
+                let producer_stopped = effect.task.is_finished();
+                record(self.finish_effect_with_stop(
+                    effect,
+                    Err(anyhow::anyhow!("shutdown outcome unknown")),
+                    producer_stopped,
+                ));
+            }
         }
         let cleanup = crate::solver::drain_native_cleanup_until(deadline).await;
         if let Some(error) = first_error {
