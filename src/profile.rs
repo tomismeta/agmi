@@ -591,6 +591,12 @@ pub fn verify_disjoint_in_home(
     candidate: &Config,
 ) -> Result<()> {
     let cand_spools = candidate.configured_spool_dirs();
+    let cand_secrets = candidate.configured_secret_files();
+    let cand_guidance: Vec<&Path> = candidate
+        .configured_guidance_roles(true)
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
     for (other_name, other_cfg_path) in registered_profiles_in_home(home)? {
         if other_name == candidate_name {
             continue;
@@ -652,6 +658,35 @@ pub fn verify_disjoint_in_home(
                 LifecycleError {
                     code: "profile_overlap_refused",
                     message: "Profile state_dir or config overlaps another registered profile's spool directory.",
+                }
+            );
+        }
+        // Symmetric cross-profile guidance vs. credential/secret/config/state separation.
+        let other_secrets = other.configured_secret_files();
+        let other_guidance: Vec<&Path> = other
+            .configured_guidance_roles(true)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        for cg in &cand_guidance {
+            ensure!(
+                !paths_overlap(cg, &other_cfg_path)
+                    && !paths_overlap(cg, &other.state_dir)
+                    && other_secrets.iter().all(|s| !paths_overlap(cg, s)),
+                LifecycleError {
+                    code: "profile_overlap_refused",
+                    message: "Profile guidance path overlaps another registered profile's credential, secret, config, or state directory.",
+                }
+            );
+        }
+        for og in &other_guidance {
+            ensure!(
+                !paths_overlap(og, candidate_config_path)
+                    && !paths_overlap(og, &candidate.state_dir)
+                    && cand_secrets.iter().all(|s| !paths_overlap(og, s)),
+                LifecycleError {
+                    code: "profile_overlap_refused",
+                    message: "Another registered profile's guidance path overlaps this profile's credential, secret, config, or state directory.",
                 }
             );
         }
@@ -1949,30 +1984,39 @@ async fn switch_in_home_with_ops(
         }));
     }
 
-    // Helper: detect if a newer operator control change on target superseded `--resume`,
-    // including a concurrent operator initializing an initially-absent target journal.
-    let check_target_supersede = |tx: &mut SwitchTransaction, live: &JournalSnapshot| -> bool {
-        if !tx.explicit_resume {
-            return false;
-        }
-        let changed = match tx.target_database_id.as_deref() {
-            Some(_) => {
-                live.control_generation != tx.target_control_generation
-                    || live.paused != tx.target_paused_before
+    // Helper: detect if a newer operator control change on target changed its
+    // control generation or paused state (with or without `--resume`), syncing
+    // the transaction's expected target snapshot so Phase 5 preserves the newer
+    // operator pause rather than stranding selection.
+    let check_target_supersede =
+        |tx: &mut SwitchTransaction, live: &JournalSnapshot, already_selected: bool| -> bool {
+            let changed = match tx.target_database_id.as_deref() {
+                Some(_) => {
+                    live.control_generation != tx.target_control_generation
+                        || live.paused != tx.target_paused_before
+                }
+                None => live.database_id.is_some(),
+            };
+            if !changed {
+                return false;
             }
-            None => live.database_id.is_some(),
-        };
-        if changed {
-            tx.target_resume_superseded = true;
-            tx.explicit_resume = false;
+            if tx.explicit_resume {
+                let own_resume_completed = already_selected
+                    && live.paused == Some(false)
+                    && tx.target_control_generation.is_some_and(|g| {
+                        live.control_generation == Some(g) || live.control_generation == Some(g + 1)
+                    });
+                if own_resume_completed {
+                    return false;
+                }
+                tx.target_resume_superseded = true;
+                tx.explicit_resume = false;
+            }
             tx.target_database_id = live.database_id.clone();
             tx.target_control_generation = live.control_generation;
             tx.target_paused_before = live.paused;
             true
-        } else {
-            false
-        }
-    };
+        };
 
     // Phases 2-4 run strictly before selection crosses to Target (monotonic forward recovery!).
     let mut drain_verified = false;
@@ -2159,7 +2203,7 @@ async fn switch_in_home_with_ops(
 
         // Re-read target snapshot before commit so concurrent pauses are detected cleanly.
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
-        if check_target_supersede(&mut tx, &target_snap_now) {
+        if check_target_supersede(&mut tx, &target_snap_now, false) {
             tx.updated_at = now_unix_seconds();
             write_switch_transaction_in_home(home, &tx)?;
         }
@@ -2218,7 +2262,7 @@ async fn switch_in_home_with_ops(
     let mut target_resumed = false;
     if tx.kernel_phase()? == Phase::Selected {
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
-        if check_target_supersede(&mut tx, &target_snap_now) {
+        if check_target_supersede(&mut tx, &target_snap_now, true) {
             tx.updated_at = now_unix_seconds();
             write_switch_transaction_in_home(home, &tx)?;
         }
@@ -3261,5 +3305,141 @@ mod tests {
                 &profile_config_in_home(&acct_home, "blue").unwrap()
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_non_resume_switch_preserves_concurrent_target_pause_and_completes() {
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config").join("agmi");
+        let blue_dir = profiles_root_in_home(home.path()).join("blue");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+        let chain = format!(
+            "test-nonresume-pause-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let addr_a = format!("poa1{}", "1".repeat(32));
+        let addr_b = format!("poa1{}2", "1".repeat(31));
+        let (_, default_cfg) = make_cfg(&default_dir, &chain, &addr_a);
+        let (_, blue_cfg) = make_cfg(&blue_dir, &chain, &addr_b);
+        // Initialize default active and blue unpaused (so switching without `--resume` would preserve unpaused).
+        crate::runtime::init_control_store(&default_cfg).unwrap();
+        let (blue_db_id, blue_gen, blue_paused) =
+            crate::runtime::init_control_store(&blue_cfg).unwrap();
+        assert!(blue_paused);
+        crate::runtime::restore_update_pause(&blue_cfg, &blue_db_id, blue_gen, true, false)
+            .unwrap();
+        assert_eq!(
+            load_journal_snapshot_detailed(&blue_cfg).paused,
+            Some(false)
+        );
+
+        let ops = FakeServiceOps(Mutex::new(FakeServiceState {
+            profile_aware: true,
+            controller_active: true,
+            timer_active: true,
+            pid: Some(4040),
+            invocation_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            writer_free: true,
+            ..Default::default()
+        }));
+        // Inject failure right after Draining write on a non-`--resume` switch.
+        let err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 10,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            Some(TestSwitchFault::DrainingWrite as usize),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("after draining write"), "{err}");
+
+        // Concurrent operator explicitly pauses inactive `blue` while switch is interrupted.
+        let snap_before_pause = load_journal_snapshot_detailed(&blue_cfg);
+        crate::runtime::restore_update_pause(
+            &blue_cfg,
+            snap_before_pause.database_id.as_deref().unwrap(),
+            snap_before_pause.control_generation.unwrap(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(load_journal_snapshot_detailed(&blue_cfg).paused, Some(true));
+
+        // Retry switch without `--resume`: must NOT strand selection; must complete preserving pause.
+        let out = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 10,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["active_profile"], "blue");
+        assert_eq!(out["target_resumed"], false);
+        assert_eq!(out["target_resume_superseded"], false);
+        assert_eq!(out["target_paused"], true);
+        assert_eq!(load_journal_snapshot_detailed(&blue_cfg).paused, Some(true));
+        assert!(!switch_state_path_in_home(home.path()).exists());
+    }
+
+    #[test]
+    fn cross_profile_guidance_referencing_other_credential_or_webhook_secret_fails_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config").join("agmi");
+        let blue_dir = profiles_root_in_home(home.path()).join("blue");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+        let addr_a = format!("poa1{}", "1".repeat(32));
+        let addr_b = format!("poa1{}2", "1".repeat(31));
+        let (default_cfg_path, mut default_cfg) =
+            make_cfg(&default_dir, "test-guidance-secret", &addr_a);
+        let (blue_cfg_path, mut blue_cfg) = make_cfg(&blue_dir, "test-guidance-secret", &addr_b);
+
+        // Point default's user guidance at blue's credential file -> must refuse.
+        default_cfg.capabilities.answer.model.guidance_file =
+            Some(blue_cfg.network.credential_file.clone());
+        let err = verify_disjoint_in_home(home.path(), "default", &default_cfg_path, &default_cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("guidance path overlaps"), "{err}");
+
+        // Also check reverse direction: blue's spool webhook secret targeted by default's guidance.
+        let webhook_secret = home.path().join("blue-webhook.secret");
+        fs::write(&webhook_secret, "s".repeat(64)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&webhook_secret, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        blue_cfg.capabilities.answer.model.harness = Harness::Spool;
+        blue_cfg.capabilities.answer.model.executable = PathBuf::new();
+        blue_cfg.capabilities.answer.model.model = String::new();
+        blue_cfg.capabilities.answer.model.spool = Some(SpoolConfig {
+            dir: home.path().join("blue-spool"),
+            webhook_url: Some("https://hooks.example.com/wake".into()),
+            webhook_secret_file: Some(webhook_secret.clone()),
+            ..Default::default()
+        });
+        fs::write(&blue_cfg_path, toml::to_string_pretty(&blue_cfg).unwrap()).unwrap();
+        default_cfg.capabilities.answer.model.guidance_file = Some(webhook_secret);
+        let err2 = verify_disjoint_in_home(home.path(), "default", &default_cfg_path, &default_cfg)
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("guidance path overlaps"),
+            "{err2}"
+        );
     }
 }

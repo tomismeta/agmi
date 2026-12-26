@@ -1451,6 +1451,83 @@ async fn authenticated_retry_after_commits_before_stalled_body_and_survives_abor
 }
 
 #[tokio::test]
+async fn effect_retry_after_commits_before_stalled_body_and_survives_abort() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.mine.mode = Mode::Active;
+    config.capabilities.mine.schedule.each_epoch = false;
+    config.capabilities.mine.timeouts.http_seconds = 10;
+    let (_temp, mut runtime, _stop) = fixture_with(config);
+    let config = runtime.ctx.config.clone();
+    let account = runtime.ctx.gate().unwrap().unwrap();
+    runtime.ctx.store.set_paused(false, &account).unwrap();
+    drop(account);
+    runtime.ctx.permit = Some(crate::runtime::host::IdentityPermit::for_test(
+        runtime.ctx.authority_epoch,
+        runtime.ctx.store.control().unwrap(),
+    ));
+    let before = now();
+    let op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "8:mine",
+            "prepared",
+            &json!({"solver": request(LaneId::Mine)}),
+            runtime.ctx.store.control().unwrap(),
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    offer_mine(&mut runtime, op);
+    runtime.arbitrate().unwrap();
+    let (mut stream, path) = accept(&listener).await;
+    assert!(path.contains("mine"), "unexpected path: {path}");
+    stream
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 120\r\n\r\n{",
+        )
+        .await
+        .unwrap();
+    // Wait until SQLite durably observes the header floor while the response body stays stalled.
+    let deadline = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ro = Store::read_only(&config).unwrap().unwrap();
+            let nb = ro
+                .request_not_before(&config, Endpoint::Mine, None)
+                .unwrap();
+            if nb >= before + 600 {
+                return nb;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("effect Retry-After must commit to SQLite before stalled body finishes");
+    assert!(
+        runtime
+            .effect
+            .as_ref()
+            .is_some_and(|e| !e.task.is_finished()),
+        "effect task must still be stalled on incomplete body when cooldown commits"
+    );
+    // Simulate abrupt termination before response settlement.
+    if let Some(effect) = runtime.effect.take() {
+        effect.task.abort();
+    }
+    drop(stream);
+    drop(runtime);
+    let reopened = Store::read_only(&config).unwrap().unwrap();
+    assert_eq!(
+        reopened
+            .request_not_before(&config, Endpoint::Mine, None)
+            .unwrap(),
+        deadline
+    );
+}
+
+#[tokio::test]
 async fn single_shot_answer_vetoes_launch_when_mine_observes_newer_epoch() {
     use crate::store::{LaneObservation, LaneObservationStamp};
 

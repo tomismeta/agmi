@@ -311,7 +311,10 @@ impl HostContext {
             Some(next_sequence as u64),
         )?;
         let deadline = EffectDeadline::seconds(self.config.timeouts(selected_lane).http_seconds)?;
-        let header_restrictions = crate::protocol::HeaderRestrictionsSlot::new();
+        let header_restrictions = match self.store.header_restriction_ingest() {
+            Some(ingest) => crate::protocol::HeaderRestrictionsSlot::with_header_ingest(ingest),
+            None => crate::protocol::HeaderRestrictionsSlot::new(),
+        };
         let cutoff = crate::protocol::EffectDispatchCutoff {
             observation_admit_before: Some(candidate.observation_admit_before),
             identity_permit_admit_before: Some(candidate.identity_permit_admit_before),
