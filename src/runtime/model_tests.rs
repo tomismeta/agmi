@@ -1202,5 +1202,6 @@ printf '{"id":"%s","status":200,"body":{"message":{"role":"assistant","provider"
             saved.result.unwrap()["answer"],
             "Retained burning answer with clock"
         );
+        host.shutdown().await.unwrap();
     }
 }

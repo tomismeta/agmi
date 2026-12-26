@@ -808,14 +808,27 @@ impl ModelSlot {
             work.stage = Stage::PendingCapture(Box::new(prepared));
             self.work = Some(work);
         }
+        let mut attempted = false;
         while self.has_pending_capture() {
-            if self.try_flush_pending_capture(host)? {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
+            let now_inst = tokio::time::Instant::now();
+            if attempted && now_inst >= deadline {
                 anyhow::bail!("model capture deferred until shutdown deadline");
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let remaining = deadline.saturating_duration_since(now_inst);
+            host.store
+                .set_busy_timeout(remaining.min(Duration::from_millis(250)));
+            let flushed = self.try_flush_pending_capture(host);
+            host.store.set_busy_timeout(Duration::from_secs(5));
+            attempted = true;
+            if flushed? {
+                return Ok(());
+            }
+            let now_after = tokio::time::Instant::now();
+            if now_after >= deadline {
+                anyhow::bail!("model capture deferred until shutdown deadline");
+            }
+            let retry_at = (now_after + Duration::from_millis(25)).min(deadline);
+            tokio::time::sleep_until(retry_at).await;
         }
         Ok(())
     }

@@ -2804,3 +2804,89 @@ async fn oneshot_error_delivery_acknowledges_fence_before_task_exit() {
     );
     barrier.notify_one();
 }
+
+#[tokio::test]
+async fn shutdown_pending_settlement_respects_production_busy_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.network.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.capabilities.answer.mode = Mode::Off;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Active;
+    config.runtime.shutdown_seconds = 1;
+    let (_temp, mut runtime, stop) = fixture_with(config);
+    no_discovery(&runtime);
+    identity(&mut runtime, &listener).await;
+
+    let control = runtime.ctx.store.control().unwrap();
+    let op = runtime
+        .ctx
+        .store
+        .seed_operation_for_test(
+            LaneId::Mine,
+            "8:mine-shutdown-budget",
+            "prepared",
+            &json!({"solver":request(LaneId::Mine)}),
+            control,
+            &runtime.ctx.config.lane_revision(LaneId::Mine).unwrap(),
+        )
+        .unwrap();
+    offer_mine(&mut runtime, op.clone());
+    runtime.arbitrate().unwrap();
+
+    let (stream, _) = accept(&listener).await;
+    reply(
+        stream,
+        202,
+        Some(12),
+        json!({"job_id":"submitted-mine-budget"}),
+    )
+    .await;
+
+    let db_path = runtime.ctx.config.state_dir.join("state.sqlite3");
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    runtime
+        .ctx
+        .store
+        .db_for_test_busy_timeout(Duration::from_millis(25));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !runtime.has_pending_settlement() {
+            runtime.collect_effect().unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("effect should enter pending settlement");
+
+    // Restore production 5-second SQLite busy timeout and hold lock past 1s shutdown budget.
+    runtime.ctx.store.set_busy_timeout(Duration::from_secs(5));
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2200));
+        blocker.execute_batch("ROLLBACK;").unwrap();
+    });
+    stop.send(true).unwrap();
+    let started = Instant::now();
+    let err = runtime
+        .shutdown()
+        .await
+        .expect_err("held lock past 1s budget must defer cleanly at deadline");
+    let elapsed = started.elapsed();
+    releaser.join().unwrap();
+
+    assert!(
+        err.to_string().contains("deferred until shutdown deadline"),
+        "{err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1800),
+        "shutdown must honor 1s budget instead of blocking for 5s busy_timeout (elapsed={elapsed:?})"
+    );
+    let reopened = Store::read_only(&runtime.ctx.config).unwrap().unwrap();
+    assert_eq!(
+        reopened.operation(op.id).unwrap().unwrap().state,
+        "dispatching",
+        "deferred shutdown must preserve fail-closed dispatching state"
+    );
+}

@@ -1524,9 +1524,13 @@ pub(super) fn parse_policy_retired_binding_ack(
 }
 
 impl Store {
+    pub(crate) fn set_busy_timeout(&self, timeout: std::time::Duration) {
+        let _ = self.db.busy_timeout(timeout);
+    }
+
     #[cfg(test)]
     pub(crate) fn db_for_test_busy_timeout(&self, timeout: std::time::Duration) {
-        let _ = self.db.busy_timeout(timeout);
+        self.set_busy_timeout(timeout);
     }
 
     pub(crate) fn latest_observed_epoch_in(db: &Connection) -> Result<Option<u64>> {

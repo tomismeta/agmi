@@ -1890,7 +1890,9 @@ mod tests {
         std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let spool_dir_wh = spool_dir.clone();
+        // Wire-only HTTP webhook handler: sends 500 and notifies a separate test-side actor
+        // over a channel so the mock HTTP server never opens or locks spool files directly.
+        let (wh_done_tx, wh_done_rx) = tokio::sync::oneshot::channel::<()>();
         let srv = tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = vec![0u8; 4096];
@@ -1898,16 +1900,21 @@ mod tests {
                 let _ = stream
                     .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let lock_file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(spool_dir_wh.join(".lock"))
-                    .unwrap();
-                assert!(crate::os::files::try_lock_exclusive(&lock_file).unwrap());
-                tokio::time::sleep(Duration::from_millis(1200)).await;
-                drop(lock_file);
+                let _ = wh_done_tx.send(());
             }
+        });
+        let spool_dir_wh = spool_dir.clone();
+        let lock_actor = tokio::spawn(async move {
+            let _ = wh_done_rx.await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(spool_dir_wh.join(".lock"))
+                .unwrap();
+            assert!(crate::os::files::try_lock_exclusive(&lock_file).unwrap());
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            drop(lock_file);
         });
         let mut wh_model = spool_model(
             &spool_dir,
@@ -1930,6 +1937,7 @@ mod tests {
         };
         let comp = flight.receive().await.finish();
         srv.await.unwrap();
+        lock_actor.await.unwrap();
         assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
         assert_eq!(comp.evidence.reason_code, NativeReasonCode::SpoolFault);
     }

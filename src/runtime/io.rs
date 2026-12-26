@@ -792,6 +792,11 @@ impl HostContext {
         slot: &crate::protocol::HeaderRestrictionsSlot,
         producer_stopped: bool,
     ) -> Result<()> {
+        if !producer_stopped {
+            // Never split peek and take while an unstopped producer can still publish
+            // restriction evidence; drain atomically and keep the fence fail-closed.
+            return self.drain_and_settle_header_restrictions(slot, false);
+        }
         let evidence = slot.peek_evidence();
         if !evidence.is_empty()
             && let Err(error) = self.store.ingest_restrictions(&evidence)
@@ -806,11 +811,7 @@ impl HostContext {
         if slot.ingest_failed() {
             return Ok(());
         }
-        if producer_stopped {
-            slot.acknowledge_fence();
-        } else if !evidence.is_empty() {
-            slot.poison_fence_on_ingest_failure();
-        }
+        slot.acknowledge_fence();
         Ok(())
     }
 

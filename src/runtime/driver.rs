@@ -1016,7 +1016,12 @@ impl HostAccess {
                 first_error = Some(error);
             }
         };
-        record(self.collect().await);
+        let initial_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.store
+            .set_busy_timeout(initial_remaining.min(Duration::from_millis(250)));
+        let initial_collect = self.collect().await;
+        self.store.set_busy_timeout(Duration::from_secs(5));
+        record(initial_collect);
         for mut lane in self.lanes.iter_mut() {
             record(lane.stop(&mut self.ctx, deadline).await);
         }
@@ -1029,11 +1034,24 @@ impl HostAccess {
         }
         self.permit = None;
         while self.effect.is_some() {
-            record(self.collect_effect());
+            let now_inst = tokio::time::Instant::now();
+            if self
+                .effect
+                .as_ref()
+                .is_some_and(EffectInFlight::has_pending_settlement)
+            {
+                let remaining = deadline.saturating_duration_since(now_inst);
+                self.store
+                    .set_busy_timeout(remaining.min(Duration::from_millis(250)));
+            }
+            let collect_res = self.collect_effect();
+            self.store.set_busy_timeout(Duration::from_secs(5));
+            record(collect_res);
             if self.effect.is_none() {
                 break;
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now_after = tokio::time::Instant::now();
+            if now_after >= deadline {
                 break;
             }
             let wake = Arc::clone(&self.wake);
@@ -1042,8 +1060,7 @@ impl HostAccess {
                 .as_ref()
                 .is_some_and(EffectInFlight::has_pending_settlement)
             {
-                let retry_at =
-                    (tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline);
+                let retry_at = (now_after + Duration::from_millis(25)).min(deadline);
                 tokio::select! {
                     _ = wake.notified() => {},
                     _ = tokio::time::sleep_until(retry_at) => {},
@@ -1055,15 +1072,25 @@ impl HostAccess {
                 }
             }
         }
-        if let Some(effect) = self.effect.as_mut()
+        let aborted_effect = if let Some(effect) = self.effect.as_mut()
             && !effect.has_pending_settlement()
         {
             effect.task.abort();
             let abort_settle =
                 deadline.max(tokio::time::Instant::now() + Duration::from_millis(100));
             let _ = tokio::time::timeout_at(abort_settle, &mut effect.task).await;
+            true
+        } else {
+            false
+        };
+        if aborted_effect {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.store
+                .set_busy_timeout(remaining.min(Duration::from_millis(250)));
+            let collect_res = self.collect_effect();
+            self.store.set_busy_timeout(Duration::from_secs(5));
+            record(collect_res);
         }
-        record(self.collect_effect());
         if let Some(effect) = self.effect.take() {
             if effect.has_pending_settlement() {
                 record(Err(anyhow::anyhow!(

@@ -1627,6 +1627,30 @@ fn validate_target_snapshot(
     Ok(())
 }
 
+fn validate_target_config_revision(
+    tx: &SwitchTransaction,
+    target_cfg_path: &Path,
+    code: &'static str,
+) -> Result<()> {
+    let live_cfg = Config::load(target_cfg_path).map_err(|_| LifecycleError {
+        code,
+        message: "Target profile configuration became unreadable during switch.",
+    })?;
+    live_cfg.validate().map_err(|_| LifecycleError {
+        code,
+        message: "Target profile configuration became invalid during switch.",
+    })?;
+    let live_revision = live_cfg.revision()?;
+    ensure!(
+        live_revision == tx.target_revision,
+        LifecycleError {
+            code,
+            message: "Target profile configuration changed during switch; refusing to proceed with stale authorization.",
+        }
+    );
+    Ok(())
+}
+
 /// Execute the formally gated 7-phase single-active profile switch transaction.
 pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Value> {
     switch_in_home_with_ops(home, opts, &RealSwitchServiceOps, None).await
@@ -2260,8 +2284,33 @@ async fn switch_in_home_with_ops(
         );
         stopped_verified = true;
 
-        // Re-read and validate target snapshot before commit so invalid observations or
-        // authority mismatches fail closed while concurrent pauses are detected cleanly.
+        // Re-read source snapshot AFTER acquiring the post-drain installer lease and verifying
+        // source quiescence so any concurrent `agmi resume` between drain and lease acquisition
+        // fails closed rather than leaving a switched-away source unpaused.
+        if let Some(src_cfg) = source_cfg.as_ref() {
+            source_snap_now = load_journal_snapshot_detailed(src_cfg);
+            let source_valid = matches!(
+                source_snap_now.state,
+                JournalState::Absent | JournalState::Initialized
+            );
+            let expected_gen = tx
+                .source_post_pause_generation
+                .or(tx.source_control_generation);
+            ensure!(
+                source_valid
+                    && source_snap_now.paused != Some(false)
+                    && source_snap_now.database_id == tx.source_database_id
+                    && source_snap_now.control_generation == expected_gen,
+                LifecycleError {
+                    code: "profile_switch_commit_refused",
+                    message: "Source profile authority or pause state changed after drain; refusing selection commit.",
+                }
+            );
+        }
+
+        // Re-read and validate target config revision and journal snapshot before commit so
+        // concurrent config edits, invalid observations, or authority mismatches fail closed.
+        validate_target_config_revision(&tx, &target_cfg_path, "profile_switch_commit_refused")?;
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
         validate_target_snapshot(&tx, &target_snap_now, "profile_switch_commit_refused")?;
         if check_target_supersede(&mut tx, &target_snap_now, false) {
@@ -2322,6 +2371,7 @@ async fn switch_in_home_with_ops(
     // Participation is restored only via explicit `--resume` on a subsequent switch or `agmi resume`.
     let mut target_resumed = false;
     if tx.kernel_phase()? == Phase::Selected {
+        validate_target_config_revision(&tx, &target_cfg_path, "profile_switch_restore_refused")?;
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
         validate_target_snapshot(&tx, &target_snap_now, "profile_switch_restore_refused")?;
         if check_target_supersede(&mut tx, &target_snap_now, true) {
@@ -2402,8 +2452,9 @@ async fn switch_in_home_with_ops(
         }
     }
 
-    // Re-validate target authority before starting managed services (essential on crash-resumed
-    // `restoring` re-entry, which bypasses Phase 5).
+    // Re-validate target config revision and journal authority before starting managed services
+    // (essential on crash-resumed `restoring` re-entry, which bypasses Phase 5).
+    validate_target_config_revision(&tx, &target_cfg_path, "profile_switch_restore_refused")?;
     target_snap_now = load_journal_snapshot_detailed(&target_cfg);
     validate_target_snapshot(&tx, &target_snap_now, "profile_switch_restore_refused")?;
 
@@ -2426,6 +2477,7 @@ async fn switch_in_home_with_ops(
     )?;
     let target_running_verified = true;
 
+    validate_target_config_revision(&tx, &target_cfg_path, "profile_switch_verify_failed")?;
     target_snap_now = load_journal_snapshot_detailed(&target_cfg);
     validate_target_snapshot(&tx, &target_snap_now, "profile_switch_verify_failed")?;
     let ev_finish = compute_evidence(
@@ -3797,5 +3849,191 @@ mod tests {
         assert!(*ops.verify_checked.lock().unwrap());
         // After switch completes, lease must be cleanly released.
         assert!(crate::lifecycle::update_state::Lease::acquire(&releases_dir).is_ok());
+    }
+
+    #[tokio::test]
+    async fn switch_refuses_changed_target_revision_before_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config").join("agmi");
+        let blue_dir = profiles_root_in_home(home.path()).join("blue");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+        let chain = format!(
+            "test-target-rev-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let addr_a = format!("poa1{}", "1".repeat(32));
+        let addr_b = format!("poa1{}2", "1".repeat(31));
+        let (_, default_cfg) = make_cfg(&default_dir, &chain, &addr_a);
+        let (blue_cfg_path, mut blue_cfg) = make_cfg(&blue_dir, &chain, &addr_b);
+        crate::runtime::init_control_store(&default_cfg).unwrap();
+        crate::runtime::init_control_store(&blue_cfg).unwrap();
+
+        let ops = FakeServiceOps(Mutex::new(FakeServiceState {
+            profile_aware: true,
+            controller_active: true,
+            timer_active: true,
+            pid: Some(7171),
+            invocation_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            writer_free: true,
+            ..Default::default()
+        }));
+
+        // Interrupt right after `RestoringWrite` so re-entry goes directly to Phase 6.
+        let err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            Some(TestSwitchFault::RestoringWrite as usize),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("after restoring write"), "{err}");
+
+        // Mutate target configuration revision before restoring re-entry.
+        blue_cfg.runtime.shutdown_seconds = 19;
+        fs::write(&blue_cfg_path, toml::to_string_pretty(&blue_cfg).unwrap()).unwrap();
+
+        let rev_err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            rev_err.downcast_ref::<LifecycleError>().map(|e| e.code),
+            Some("profile_switch_restore_refused")
+        );
+        assert!(
+            ops.0.lock().unwrap().start_calls.is_empty(),
+            "changed target config revision must be refused BEFORE starting managed units"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_source_resume_after_drain_refuses_selection() {
+        struct ResumingOps {
+            inner: FakeServiceOps,
+            source_cfg: Config,
+            resume_once: Mutex<bool>,
+        }
+        impl SwitchServiceOps for ResumingOps {
+            fn probe_installed_profile_aware(&self, home: &Path, target: &str) -> bool {
+                self.inner.probe_installed_profile_aware(home, target)
+            }
+            fn observe_status(&self, home: &Path) -> Result<ManagedServiceStatus> {
+                self.inner.observe_status(home)
+            }
+            fn stop_units(&self, home: &Path) -> Result<()> {
+                self.inner.stop_units(home)?;
+                let mut flag = self.resume_once.lock().unwrap();
+                if *flag {
+                    *flag = false;
+                    // Simulate a concurrent `agmi resume` against source after drain snapshot.
+                    let snap = load_journal_snapshot_detailed(&self.source_cfg);
+                    crate::runtime::restore_update_pause(
+                        &self.source_cfg,
+                        snap.database_id.as_deref().unwrap(),
+                        snap.control_generation.unwrap(),
+                        true,
+                        false,
+                    )?;
+                }
+                Ok(())
+            }
+            fn start_units(&self, home: &Path, ctrl: bool, timer: bool) -> Result<()> {
+                self.inner.start_units(home, ctrl, timer)
+            }
+            fn verify_source_writer_free(&self, source_cfg: Option<&Config>) -> Result<bool> {
+                self.inner.verify_source_writer_free(source_cfg)
+            }
+            fn verify_target_running(
+                &self,
+                home: &Path,
+                target_cfg: &Config,
+                expect_ctrl: bool,
+                expect_timer: bool,
+                prior_inv: Option<&str>,
+            ) -> Result<()> {
+                self.inner.verify_target_running(
+                    home,
+                    target_cfg,
+                    expect_ctrl,
+                    expect_timer,
+                    prior_inv,
+                )
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config").join("agmi");
+        let blue_dir = profiles_root_in_home(home.path()).join("blue");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+        let chain = format!(
+            "test-source-resume-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let addr_a = format!("poa1{}", "1".repeat(32));
+        let addr_b = format!("poa1{}2", "1".repeat(31));
+        let (_, default_cfg) = make_cfg(&default_dir, &chain, &addr_a);
+        let (_, blue_cfg) = make_cfg(&blue_dir, &chain, &addr_b);
+        crate::runtime::init_control_store(&default_cfg).unwrap();
+        crate::runtime::init_control_store(&blue_cfg).unwrap();
+
+        let ops = ResumingOps {
+            inner: FakeServiceOps(Mutex::new(FakeServiceState {
+                profile_aware: true,
+                controller_active: true,
+                timer_active: true,
+                pid: Some(8181),
+                invocation_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                writer_free: true,
+                ..Default::default()
+            })),
+            source_cfg: default_cfg.clone(),
+            resume_once: Mutex::new(true),
+        };
+
+        let err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<LifecycleError>().map(|e| e.code),
+            Some("profile_switch_commit_refused")
+        );
+        assert_eq!(
+            active_target_in_home(home.path()).unwrap().profile,
+            "default",
+            "concurrent source resume after drain must refuse selection commit"
+        );
     }
 }
