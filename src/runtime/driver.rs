@@ -1034,16 +1034,9 @@ impl HostAccess {
         }
         self.permit = None;
         while self.effect.is_some() {
-            let now_inst = tokio::time::Instant::now();
-            if self
-                .effect
-                .as_ref()
-                .is_some_and(EffectInFlight::has_pending_settlement)
-            {
-                let remaining = deadline.saturating_duration_since(now_inst);
-                self.store
-                    .set_busy_timeout(remaining.min(Duration::from_millis(250)));
-            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.store
+                .set_busy_timeout(remaining.min(Duration::from_millis(250)));
             let collect_res = self.collect_effect();
             self.store.set_busy_timeout(Duration::from_secs(5));
             record(collect_res);
