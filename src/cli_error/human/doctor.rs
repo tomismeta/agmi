@@ -149,6 +149,30 @@ pub(super) fn render_doctor(out: &mut String, data: &Value, ui: &Ui, verbose: bo
     if let Some(policy) = &view.origin_policy {
         render_origin_policy(out, policy, ui);
     }
+    if let Some(custody) = &view.credential_custody {
+        let status = custody.status.as_deref().unwrap_or("unknown");
+        let file_state = match custody.private_file_verified {
+            Some(true) => "verified",
+            Some(false) => "unverified",
+            None => "unknown",
+        };
+        let _ = write!(
+            out,
+            "{} {status} · private_file={file_state}",
+            ui.bold("Credential custody:")
+        );
+        if !custody.active_native_harnesses.is_empty() {
+            let _ = write!(
+                out,
+                " · active_native={} (same OS UID)",
+                custody.active_native_harnesses.join(", ")
+            );
+        }
+        if verbose && let Some(note) = custody.note.as_deref() {
+            let _ = write!(out, " · {note}");
+        }
+        out.push('\n');
+    }
     if let Some(n) = view.prelaunch_corrupt_evidence_count.filter(|n| *n > 0) {
         let _ = writeln!(
             out,

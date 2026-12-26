@@ -545,6 +545,7 @@ impl Installation {
     fn systemctl(&self, arguments: &[&str], cancellable: bool) -> Result<Output> {
         let mut command = Command::new(&self.systemctl);
         command.arg("--user").args(arguments);
+        command.env_remove("NOTIFY_SOCKET");
         apply_verified_user_dbus_env(&mut command);
         capture(&mut command, cancellable)
     }
@@ -555,6 +556,7 @@ impl Installation {
         }
         let mut command = Command::new(&self.systemctl);
         command.arg("--user").args(arguments);
+        command.env_remove("NOTIFY_SOCKET");
         apply_verified_user_dbus_env(&mut command);
         let probe = crate::os::process::run_bounded_probe(
             command,

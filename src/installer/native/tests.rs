@@ -3956,3 +3956,41 @@ esac
     assert!(inst.manager_loaded_context().is_ok());
     Ok(())
 }
+
+#[test]
+fn systemctl_and_probe_strip_inherited_notify_socket() -> Result<()> {
+    const INNER: &str = "AGMI_NOTIFY_SOCKET_STRIP_TEST";
+    if std::env::var_os(INNER).is_none() {
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "installer::native::tests::systemctl_and_probe_strip_inherited_notify_socket",
+                "--nocapture",
+            ])
+            .env(INNER, "1")
+            .env("NOTIFY_SOCKET", "/run/user/1000/systemd/notify")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "subprocess test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    assert!(std::env::var_os("NOTIFY_SOCKET").is_some());
+    let temp = tempfile::tempdir()?;
+    let mut inst = Installation::new(temp.path().to_path_buf())?;
+    let control = temp.path().join("fake-systemctl");
+    write_file(
+        &control,
+        b"#!/bin/sh\nif [ -n \"${NOTIFY_SOCKET:-}\" ]; then echo \"LEAKED=$NOTIFY_SOCKET\" >&2; exit 42; fi\necho ok\n",
+        0o700,
+    )?;
+    inst.systemctl = control;
+    let out1 = inst.systemctl(&["show"], false)?;
+    assert!(out1.status.success(), "{out1:?}");
+    let out2 = inst.systemctl_probe(&["show"], false)?;
+    assert!(out2.status.success(), "{out2:?}");
+    Ok(())
+}

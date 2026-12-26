@@ -10,7 +10,7 @@ use agmi::{
     doctor, epoch, health, lifecycle, logs, profile, registration, runtime, update,
 };
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
@@ -51,6 +51,28 @@ struct Cli {
     json: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+fn hide_profile_target_args(mut sub: clap::Command) -> clap::Command {
+    for arg in ["config", "root", "profile"] {
+        if sub.get_arguments().any(|a| a.get_id() == arg) {
+            sub = sub.mut_arg(arg, |a| a.hide(true));
+        }
+    }
+    let names: Vec<String> = sub
+        .get_subcommands()
+        .map(|child| child.get_name().to_owned())
+        .collect();
+    for name in names {
+        sub = sub.mut_subcommand(name, hide_profile_target_args);
+    }
+    sub
+}
+
+fn cli_command() -> clap::Command {
+    let mut cmd = Cli::command();
+    cmd.build();
+    cmd.mut_subcommand("profile", hide_profile_target_args)
 }
 
 fn network_options(
@@ -269,7 +291,8 @@ there is no automatic risk approval or older-journal rollback."#)]
         command: ReleasesCommand,
     },
     #[command(
-        about = "Manage single-active named profiles under ~/.local/share/agmi-profiles/<name>"
+        about = "Manage single-active named profiles under ~/.local/share/agmi-profiles/<name>",
+        after_help = "Profile management operates on the account-wide profile namespace\n(~/.local/share/agmi-profiles and 'default' at ~/.config/agmi/config.toml).\nDo not pass --config, --root, or --profile to profile subcommands.\n\nUse `agmi --profile <name> <command>` when targeting a specific profile with\nother commands (for example `agmi --profile secondary status`)."
     )]
     Profile {
         #[command(subcommand)]
@@ -434,7 +457,7 @@ there is no automatic risk approval or older-journal rollback."#)]
     },
     #[command(about = "Inspect or fence one lane independently of its configured mode")]
     #[command(
-        after_help = "EXAMPLES\n  agmi lane show answer\n  agmi --json lane pause answer --expected-control <control-token>\n  agmi lane resume answer --expected-control <current-control-token> --wait-seconds 30\n\nRead desired.control_token from lane show before each change. This token is not a\nconfig file revision. A current-token no-op does not advance control revision.\nPause acknowledges a local admission fence, not remote cancellation or settlement.\nAlready-started native work and remote jobs may continue; dispatch uncertainty is\nreported separately. Resume removes only this lane override, grants no retry right,\nand does not prove admission open. Desired configuration, journal closure and runtime\nobservations are distinct. --wait-seconds bounds lock/write acquisition (1..=300,\ndefault 30), not stalled OS I/O or a remote completion deadline. No model or guidance\nfiles are loaded by lane commands."
+        after_help = "EXAMPLES\n  agmi lane show answer\n  agmi --json lane show answer\n  agmi --json lane pause answer --expected-control <control-token>\n  agmi lane resume answer --expected-control <current-control-token> --wait-seconds 30\n\nRead data.desired.control_token from `agmi --json lane show <lane>` before each\nchange (human `lane show` prints `token=redacted`). This token is not a config file\nrevision. A current-token no-op does not advance control revision.\nPause acknowledges a local admission fence, not remote cancellation or settlement.\nAlready-started native work and remote jobs may continue; dispatch uncertainty is\nreported separately. Resume removes only this lane override, grants no retry right,\nand does not prove admission open. Desired configuration, journal closure and runtime\nobservations are distinct. --wait-seconds bounds lock/write acquisition (1..=300,\ndefault 30), not stalled OS I/O or a remote completion deadline. No model or guidance\nfiles are loaded by lane commands."
     )]
     Lane {
         #[command(subcommand)]
@@ -617,7 +640,9 @@ enum LaneCommand {
     Pause {
         #[arg(value_parser = lane_parser())]
         lane: String,
-        #[arg(help = "Opaque desired.control_token returned by lane show; not file_revision")]
+        #[arg(
+            help = "Opaque data.desired.control_token from `agmi --json lane show <lane>` (redacted in human output); not file_revision"
+        )]
         #[arg(long)]
         expected_control: String,
         #[arg(help = "Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound")]
@@ -630,6 +655,9 @@ enum LaneCommand {
     Resume {
         #[arg(value_parser = lane_parser())]
         lane: String,
+        #[arg(
+            help = "Opaque data.desired.control_token from `agmi --json lane show <lane>` (redacted in human output); not file_revision"
+        )]
         #[arg(long)]
         expected_control: String,
         #[arg(help = "Acquisition deadline only; stalled OS I/O is not a hard wall-clock bound")]
@@ -917,7 +945,8 @@ enum ProfileCommand {
         dry_run: bool,
     },
     #[command(
-        about = "Drain the active profile, switch single-active target atomically, and preserve target pause unless --resume is passed"
+        about = "Drain the active profile, switch single-active target atomically, and preserve target pause unless --resume is passed",
+        after_help = "EXAMPLES\n  agmi profile list\n  agmi profile switch secondary --dry-run\n  agmi profile switch secondary --drain-seconds 120\n  agmi profile switch default --resume --drain-seconds 300\n\nPREREQUISITES & DRAIN SEMANTICS\n  Target must be 'default' or an existing profile created via `agmi profile create`.\n  Switch operates on the account-wide namespace; do not pass --config, --root, or\n  --profile (and unset AGMI_PROFILE). Only one profile runs at a time on this host;\n  operators must ensure the target account is not running on another host.\n\n  Switch pauses the active source profile and waits up to --drain-seconds (1..=3600,\n  default 60) for active in-flight work to settle before stopping the service and\n  atomically updating the single-active target. If draining exceeds --drain-seconds,\n  switch fails with `profile_switch_drain_failed` and leaves active selection unchanged.\n\n  Target pause state is preserved unless --resume is passed explicitly. If a switch\n  is interrupted mid-flight, `agmi profile list` and `agmi profile show` display the\n  pending_switch state; rerun `agmi profile switch <target>` to complete recovery."
     )]
     Switch {
         #[arg(help = "Target profile name (or 'default')")]
@@ -3767,7 +3796,10 @@ async fn async_main() {
         (None, Some(root)) => resolve_root_dir(&root).ok().map(|r| r.join("config.toml")),
         (None, None) => None,
     };
-    let mut cli = match Cli::try_parse_from(&arguments) {
+    let mut cli = match cli_command()
+        .try_get_matches_from(&arguments)
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(error)
             if matches!(
@@ -3892,7 +3924,7 @@ async fn async_main() {
             _ => unreachable!("validated shell"),
         };
         let mut script = Vec::new();
-        clap_complete::generate(generator, &mut Cli::command(), "agmi", &mut script);
+        clap_complete::generate(generator, &mut cli_command(), "agmi", &mut script);
         let result = if cli.json {
             writeln!(
                 std::io::stdout().lock(),

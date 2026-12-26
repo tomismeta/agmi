@@ -1493,3 +1493,71 @@ fn explicit_action_config_omits_default_path_and_preserves_explicit_config() {
     assert!(resolved.is_absolute(), "{resolved:?}");
     assert!(resolved.ends_with("account.toml"), "{resolved:?}");
 }
+
+#[test]
+fn profile_help_hides_unsupported_target_flags_and_documents_switch_and_lane_tokens() {
+    let mut root = cli_command();
+    let status_help = root
+        .find_subcommand_mut("status")
+        .expect("status subcommand")
+        .render_help()
+        .to_string();
+    assert!(status_help.contains("--config"), "{status_help}");
+    assert!(status_help.contains("--root"), "{status_help}");
+    assert!(status_help.contains("--profile"), "{status_help}");
+
+    let profile_cmd = root
+        .find_subcommand_mut("profile")
+        .expect("profile subcommand");
+    let profile_help = profile_cmd.render_help().to_string();
+    assert!(
+        !profile_help.contains("--config <CONFIG>")
+            && !profile_help.contains("--root <DIR>")
+            && !profile_help.contains("--profile <NAME>"),
+        "profile --help must not advertise unsupported target flags:\n{profile_help}"
+    );
+    assert!(
+        profile_help.contains("account-wide profile namespace"),
+        "{profile_help}"
+    );
+    for child in ["list", "show", "create", "switch"] {
+        let help = profile_cmd
+            .find_subcommand_mut(child)
+            .expect(child)
+            .render_help()
+            .to_string();
+        assert!(
+            !help.contains("--config <CONFIG>")
+                && !help.contains("--root <DIR>")
+                && !help.contains("--profile <NAME>"),
+            "profile {child} --help must not advertise unsupported target flags:\n{help}"
+        );
+        if child == "switch" {
+            assert!(help.contains("profile_switch_drain_failed"), "{help}");
+            assert!(help.contains("pending_switch"), "{help}");
+            assert!(help.contains("--drain-seconds"), "{help}");
+        }
+    }
+
+    // Passing unsupported flags still parses cleanly so runtime returns service_config_unsupported.
+    let parsed = cli_command()
+        .try_get_matches_from(["agmi", "--profile", "default", "profile", "list"])
+        .and_then(|m| Cli::from_arg_matches(&m))
+        .expect("unsupported profile target flag must parse to reach runtime guard");
+    assert_eq!(parsed.profile.as_deref(), Some("default"));
+
+    let lane_cmd = root.find_subcommand_mut("lane").expect("lane subcommand");
+    let lane_help = lane_cmd.render_help().to_string();
+    assert!(lane_help.contains("agmi --json lane show"), "{lane_help}");
+    for child in ["pause", "resume"] {
+        let help = lane_cmd
+            .find_subcommand_mut(child)
+            .expect(child)
+            .render_help()
+            .to_string();
+        assert!(
+            help.contains("agmi --json lane show"),
+            "lane {child} --help must direct operators to --json lane show:\n{help}"
+        );
+    }
+}

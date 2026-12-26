@@ -968,6 +968,16 @@ pub(super) struct RepairsView {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(super) struct CredentialCustodyView {
+    pub(super) status: Option<String>,
+    pub(super) private_file_verified: Option<bool>,
+    #[serde(deserialize_with = "de_vec")]
+    pub(super) active_native_harnesses: Vec<String>,
+    pub(super) note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(super) struct DoctorView {
     pub(super) supervision: Option<String>,
     pub(super) prelaunch_corrupt_evidence_count: Option<u64>,
@@ -983,6 +993,8 @@ pub(super) struct DoctorView {
     pub(super) repairs: RepairsView,
     #[serde(deserialize_with = "de_obj")]
     pub(super) origin_policy: Option<OriginPolicyView>,
+    #[serde(deserialize_with = "de_obj")]
+    pub(super) credential_custody: Option<CredentialCustodyView>,
     #[serde(flatten)]
     pub(super) diag: DiagnosticView,
 }

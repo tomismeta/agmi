@@ -1612,7 +1612,7 @@ pub(super) fn render_lane_control(out: &mut String, control: &Value, ui: &Ui) {
         desired["paused"],
         desired["control_revision"],
         if desired["control_token"].is_string() {
-            "redacted"
+            "redacted (use --json to read data.desired.control_token)"
         } else {
             "unavailable"
         }

@@ -4080,3 +4080,90 @@ fn w5d_health_summary_unmanaged_upstream_stale_evidence_local_faults_and_continu
         "{bare_out}"
     );
 }
+
+#[test]
+fn profile_and_doctor_human_output_surfaces_pending_switch_and_credential_custody() {
+    let ui = super::ui::Ui::fixed(1_700_000_100);
+    let list = json!({
+        "active_profile": "default",
+        "selection_generation": 2,
+        "managed_selection_enabled": true,
+        "pending_switch": {
+            "phase": "draining",
+            "source": "default",
+            "target": "secondary",
+            "cancelled": false
+        },
+        "profiles": [{
+            "name": "default",
+            "active": true,
+            "account": "poa1test",
+            "paused": false,
+            "journal_state": "present",
+            "control_generation": 7,
+            "config_path": "/home/u/.config/agmi/config.toml"
+        }]
+    });
+    let list_out = render_human("profile_list", &list, &ui);
+    assert!(list_out.contains("managed_selection=enabled"), "{list_out}");
+    assert!(
+        list_out.contains(
+            "Pending switch: phase=draining source=default target=secondary cancelled=false"
+        ),
+        "{list_out}"
+    );
+    assert!(list_out.contains("control_gen=7"), "{list_out}");
+
+    let show = json!({
+        "name": "default",
+        "active": true,
+        "selection_generation": 2,
+        "managed_selection_enabled": true,
+        "config_path": "/home/u/.config/agmi/config.toml",
+        "account": "poa1test",
+        "journal_state": "present",
+        "journal_initialized": true,
+        "paused": false,
+        "control_generation": 7,
+        "pending_switch": {
+            "phase": "draining",
+            "source": "default",
+            "target": "secondary",
+            "cancelled": false
+        }
+    });
+    let show_out = render_human("profile_show", &show, &ui);
+    assert!(show_out.contains("managed_selection=enabled"), "{show_out}");
+    assert!(show_out.contains("control_generation: 7"), "{show_out}");
+    assert!(
+        show_out.contains(
+            "pending_switch: phase=draining source=default target=secondary cancelled=false"
+        ),
+        "{show_out}"
+    );
+
+    let doctor = json!({
+        "sampled_at": 1_700_000_100_i64,
+        "repair_requested": false,
+        "repair_outcome": "not_requested",
+        "credential_custody": {
+            "status": "single_uid_fence_only",
+            "private_file_verified": true,
+            "active_native_harnesses": ["omp"],
+            "note": "active native harness children inherit this OS UID"
+        },
+        "intervention": {"unattended": true}
+    });
+    let doc_default = render_human("doctor", &doctor, &ui);
+    assert!(
+        doc_default.contains(
+            "Credential custody: single_uid_fence_only · private_file=verified · active_native=omp (same OS UID)"
+        ),
+        "{doc_default}"
+    );
+    let doc_verbose = render_human("doctor_verbose", &doctor, &ui);
+    assert!(
+        doc_verbose.contains("active native harness children inherit this OS UID"),
+        "{doc_verbose}"
+    );
+}

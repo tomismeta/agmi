@@ -61,10 +61,28 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
         "profile_list" => {
             let _ = writeln!(
                 out,
-                "Active profile: {} (selection_generation={})",
+                "Active profile: {} (selection_generation={}, managed_selection={})",
                 str_or(&data["active_profile"], "default"),
-                data["selection_generation"].as_u64().unwrap_or(0)
+                data["selection_generation"].as_u64().unwrap_or(0),
+                if data["managed_selection_enabled"] == true {
+                    "enabled"
+                } else {
+                    "uninitialized"
+                }
             );
+            if let Some(pending) = data["pending_switch"].as_object() {
+                let _ = writeln!(
+                    out,
+                    "Pending switch: phase={} source={} target={} cancelled={}",
+                    pending
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown"),
+                    pending.get("source").and_then(Value::as_str).unwrap_or("?"),
+                    pending.get("target").and_then(Value::as_str).unwrap_or("?"),
+                    pending.get("cancelled").and_then(Value::as_bool) == Some(true)
+                );
+            }
             if let Some(profiles) = data["profiles"].as_array() {
                 for p in profiles {
                     let marker = if p["active"] == true { "*" } else { " " };
@@ -76,9 +94,14 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
                         (None, Some("invalid")) => "unknown (invalid)",
                         (None, _) => "unknown",
                     };
+                    let gen_suffix = p["control_generation"]
+                        .as_i64()
+                        .map_or_else(String::new, |control_gen| {
+                            format!("  control_gen={control_gen}")
+                        });
                     let _ = writeln!(
                         out,
-                        "{marker} {}  account={}  paused={}  config={}",
+                        "{marker} {}  account={}  paused={}{gen_suffix}  config={}",
                         str_or(&p["name"], "?"),
                         str_or(&p["account"], "unconfigured"),
                         pause_label,
@@ -98,16 +121,37 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
             };
             let _ = writeln!(
                 out,
-                "Profile: {} (active={}, selection_generation={})\n  config: {}\n  account: {}\n  journal_state: {}\n  journal_initialized: {}\n  paused: {}",
+                "Profile: {} (active={}, selection_generation={}, managed_selection={})\n  config: {}\n  account: {}\n  journal_state: {}\n  journal_initialized: {}\n  paused: {}",
                 str_or(&data["name"], "?"),
                 data["active"] == true,
                 data["selection_generation"].as_u64().unwrap_or(0),
+                if data["managed_selection_enabled"] == true {
+                    "enabled"
+                } else {
+                    "uninitialized"
+                },
                 str_or(&data["config_path"], "?"),
                 str_or(&data["account"], "unconfigured"),
                 str_or(&data["journal_state"], "unknown"),
                 data["journal_initialized"] == true,
                 pause_label
             );
+            if let Some(control_gen) = data["control_generation"].as_i64() {
+                let _ = writeln!(out, "  control_generation: {control_gen}");
+            }
+            if let Some(pending) = data["pending_switch"].as_object() {
+                let _ = writeln!(
+                    out,
+                    "  pending_switch: phase={} source={} target={} cancelled={}",
+                    pending
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown"),
+                    pending.get("source").and_then(Value::as_str).unwrap_or("?"),
+                    pending.get("target").and_then(Value::as_str).unwrap_or("?"),
+                    pending.get("cancelled").and_then(Value::as_bool) == Some(true)
+                );
+            }
         }
         "profile_create" => {
             let _ = writeln!(
