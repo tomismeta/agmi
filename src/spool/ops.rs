@@ -1436,18 +1436,22 @@ impl SpoolDir {
         let idx = self.read_index_entry(&target_id)?;
         let state = self.read_arbiter(&target_id)?;
         let mut obs = self.observe(&idx, &state, now_ms);
-        if let ArbiterState::Claim(info) = &state {
-            if obs.binding != ClaimBinding::Matching {
-                return Err(corrupt_evidence());
-            }
-            if !existing
+        if let ArbiterState::Claim(_) = &state
+            && obs.binding != ClaimBinding::Matching
+        {
+            return Err(corrupt_evidence());
+        }
+        // Validate any published response against stored claim-to-payload integrity BEFORE
+        // marking claimant-relative ownership as Foreign so a competing claim after `respond`
+        // or `fail` classifies as Lost (exit 10), not corrupt evidence (exit 1).
+        drop(self.response_evidence(&idx, &mut obs));
+        if let ArbiterState::Claim(info) = &state
+            && !existing
                 .as_ref()
                 .is_some_and(|proof| ct_eq(proof.hash.as_bytes(), info.claim_hash.as_bytes()))
-            {
-                obs.binding = ClaimBinding::Foreign;
-            }
+        {
+            obs.binding = ClaimBinding::Foreign;
         }
-        drop(self.response_evidence(&idx, &mut obs));
         let remaining = || {
             idx.expires_unix_ms
                 .saturating_sub(now_ms)

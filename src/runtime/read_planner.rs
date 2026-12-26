@@ -175,7 +175,8 @@ pub(crate) struct ReadPlanner {
     clock: PlannerClock,
     pending_drift: bool,
     recovery_fair_mask: u8,
-    probe_fair_mask: u8,
+    foreground_probe_fair_mask: u8,
+    recovery_probe_fair_mask: u8,
     probe_pool_next_recovery: bool,
     foreground_source_order: [[u8; FOREGROUND_SOURCES]; MAX_GROUPS as usize],
     ephemeral_traversals: [EphemeralPartialTraversal; MAX_GROUPS as usize],
@@ -197,7 +198,8 @@ impl ReadPlanner {
             clock,
             pending_drift: false,
             recovery_fair_mask: 0,
-            probe_fair_mask: 0,
+            foreground_probe_fair_mask: 0,
+            recovery_probe_fair_mask: 0,
             probe_pool_next_recovery: false,
             foreground_source_order: [[0, 1, 2]; MAX_GROUPS as usize],
             ephemeral_traversals: [EphemeralPartialTraversal::default(); MAX_GROUPS as usize],
@@ -265,8 +267,8 @@ impl ReadPlanner {
         foreground: &[Option<GroupOffer>; MAX_GROUPS as usize],
         recovery: &[Option<GroupOffer>; MAX_GROUPS as usize],
     ) -> Option<ProbeArbitration> {
-        let fg_choice = self.choose_probe_pool(now, foreground);
-        let rec_choice = self.choose_probe_pool(now, recovery);
+        let fg_choice = self.choose_probe_pool(now, self.foreground_probe_fair_mask, foreground);
+        let rec_choice = self.choose_probe_pool(now, self.recovery_probe_fair_mask, recovery);
         match (fg_choice, rec_choice) {
             (Some(fg), Some(rec)) => {
                 if self.probe_pool_next_recovery {
@@ -300,13 +302,14 @@ impl ReadPlanner {
     fn choose_probe_pool(
         &self,
         now: Tick,
+        fair_mask: u8,
         offers: &[Option<GroupOffer>; MAX_GROUPS as usize],
     ) -> Option<fairness::Choice> {
         let mut bids = [None; MAX_GROUPS as usize];
         for (group, offer) in offers.iter().enumerate() {
             if let Some(offer) = offer {
                 bids[group] = Some(tick_to_bid(
-                    self.probe_fair_mask,
+                    fair_mask,
                     group as u8,
                     now,
                     offer.due_ms,
@@ -321,12 +324,21 @@ impl ReadPlanner {
         if !committed {
             return;
         }
-        self.probe_fair_mask = fair_commit_mask(
-            self.probe_fair_mask,
-            Some(arb.choice.winner),
-            arb.choice.reset_mask,
-            true,
-        );
+        if arb.is_recovery {
+            self.recovery_probe_fair_mask = fair_commit_mask(
+                self.recovery_probe_fair_mask,
+                Some(arb.choice.winner),
+                arb.choice.reset_mask,
+                true,
+            );
+        } else {
+            self.foreground_probe_fair_mask = fair_commit_mask(
+                self.foreground_probe_fair_mask,
+                Some(arb.choice.winner),
+                arb.choice.reset_mask,
+                true,
+            );
+        }
         self.probe_pool_next_recovery = !arb.is_recovery;
         if !arb.is_recovery {
             self.record_foreground_source_served(arb.choice.winner, arb.source);
@@ -379,7 +391,8 @@ impl ReadPlanner {
     pub(crate) fn reset_for_generation(&mut self) {
         self.pending_drift = false;
         self.recovery_fair_mask = 0;
-        self.probe_fair_mask = 0;
+        self.foreground_probe_fair_mask = 0;
+        self.recovery_probe_fair_mask = 0;
         self.probe_pool_next_recovery = false;
         self.foreground_source_order = [[0, 1, 2]; MAX_GROUPS as usize];
         self.reset_ephemeral_traversals();
@@ -495,10 +508,67 @@ mod tests {
         );
         for g in 0..3 {
             assert!(
-                fg_wins[g] + rec_wins[g] >= 1,
-                "group {g} must win within 10 committed probes"
+                fg_wins[g] >= 1,
+                "foreground group {g} must win within 10 committed probes (fg_wins={fg_wins:?})"
+            );
+            assert!(
+                rec_wins[g] >= 1,
+                "recovery group {g} must win within 10 committed probes (rec_wins={rec_wins:?})"
             );
         }
+    }
+
+    #[test]
+    fn asymmetric_foreground_and_recovery_probe_cohorts_do_not_starve() {
+        let mut planner = ReadPlanner::new();
+        let mut fg_wins = [0u8; 3];
+        let mut rec_wins = [0u8; 3];
+
+        // Foreground offers {0, 1} while recovery offers {1, 2}. With a shared probe
+        // fairness mask, alternating pools reset the mask before recovery group 2 or
+        // foreground group 1 ever wins. Independent per-pool masks eliminate the cycle.
+        for step in 0..12u64 {
+            let now = step * 1_000;
+            let fg = [
+                Some(GroupOffer {
+                    due_ms: now,
+                    latest_start_ms: now + 500,
+                    source: 0,
+                }),
+                Some(GroupOffer {
+                    due_ms: now,
+                    latest_start_ms: now + 500,
+                    source: 0,
+                }),
+                None,
+            ];
+            let rec = [
+                None,
+                Some(GroupOffer {
+                    due_ms: now,
+                    latest_start_ms: now + 500,
+                    source: 0,
+                }),
+                Some(GroupOffer {
+                    due_ms: now,
+                    latest_start_ms: now + 500,
+                    source: 0,
+                }),
+            ];
+            let arb = planner.choose_probe(now, &fg, &rec).unwrap();
+            if arb.is_recovery {
+                rec_wins[usize::from(arb.choice.winner)] += 1;
+            } else {
+                fg_wins[usize::from(arb.choice.winner)] += 1;
+            }
+            planner.commit_probe_choice(arb, true);
+        }
+
+        assert!(fg_wins[0] >= 1 && fg_wins[1] >= 1, "fg_wins={fg_wins:?}");
+        assert!(
+            rec_wins[1] >= 1 && rec_wins[2] >= 1,
+            "rec_wins={rec_wins:?}"
+        );
     }
 
     #[test]

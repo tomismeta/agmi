@@ -501,3 +501,229 @@ fn w5e_r1_root_spool_claim_preserves_config_and_respond_verifies_claim_before_re
 
     drop(waiter);
 }
+
+#[test]
+fn competing_claim_after_respond_or_fail_exits_lost_and_preserves_owner_response() {
+    let temp = persistent_test_dir();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let spool_dir = temp.path().join("spool-live");
+    let spool_str = spool_dir.to_str().unwrap();
+
+    let init = run_spool(
+        &home,
+        &[
+            "--json",
+            "spool",
+            "init",
+            "--spool-dir",
+            spool_str,
+            "--preset",
+            "polling",
+            "--min-budget-seconds",
+            "30",
+            "--min-claim-seconds",
+            "10",
+        ],
+    );
+    assert_eq!(init.status.code(), Some(0), "{init:?}");
+
+    let spool = SpoolDir::open(&spool_dir).unwrap();
+
+    // Case 1: Competing claim after `spool respond` (before waiter collection) exits 10 (Lost),
+    // never 1 (spool_evidence_corrupt), and the owner's response stays collectible.
+    let slot1 = spool.preflight_reserve().unwrap();
+    let req1 = "55555555-5555-4555-8555-555555555501";
+    let (waiter1, idx1) = spool
+        .publish_request(slot1, &sample_request(req1, now_unix_ms(), 120_000))
+        .unwrap();
+    let claim1 = temp.path().join("w1.claim");
+    let c1 = run_spool(
+        &home,
+        &[
+            "spool",
+            "claim",
+            req1,
+            "--claim-file",
+            claim1.to_str().unwrap(),
+            "--worker",
+            "w1",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(c1.status.code(), Some(0), "{c1:?}");
+
+    let resp_file = temp.path().join("resp1.json");
+    std::fs::write(&resp_file, r#"{"answer":"valid response"}"#).unwrap();
+    let r1 = run_spool(
+        &home,
+        &[
+            "spool",
+            "respond",
+            req1,
+            "--claim-file",
+            claim1.to_str().unwrap(),
+            "--response-file",
+            resp_file.to_str().unwrap(),
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(r1.status.code(), Some(0), "{r1:?}");
+
+    let claim2 = temp.path().join("w2.claim");
+    let c2 = run_spool(
+        &home,
+        &[
+            "--json",
+            "spool",
+            "claim",
+            req1,
+            "--claim-file",
+            claim2.to_str().unwrap(),
+            "--worker",
+            "w2",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(
+        c2.status.code(),
+        Some(10),
+        "competing claim after respond must exit 10 (Lost): {c2:?}"
+    );
+    let c2_err: Value = serde_json::from_slice(&c2.stderr).unwrap();
+    assert_eq!(c2_err["error"]["code"], "spool_claim_lost");
+
+    let collected1 = spool
+        .waiter_try_collect_response(&waiter1, &idx1)
+        .unwrap()
+        .expect("owner response must remain collectible after competing claim");
+    assert_eq!(
+        collected1.artifact.as_deref(),
+        Some(r#"{"answer":"valid response"}"#)
+    );
+    drop(waiter1);
+
+    // Case 2: Competing claim after `spool fail` (before waiter collection) ALSO exits 10 (Lost),
+    // never 1 (spool_evidence_corrupt), and the owner's typed failure stays collectible.
+    let slot2 = spool.preflight_reserve().unwrap();
+    let req2 = "55555555-5555-4555-8555-555555555502";
+    let (waiter2, idx2) = spool
+        .publish_request(slot2, &sample_request(req2, now_unix_ms(), 120_000))
+        .unwrap();
+    let claim3 = temp.path().join("w3.claim");
+    let c3 = run_spool(
+        &home,
+        &[
+            "spool",
+            "claim",
+            req2,
+            "--claim-file",
+            claim3.to_str().unwrap(),
+            "--worker",
+            "w3",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(c3.status.code(), Some(0), "{c3:?}");
+
+    let f3 = run_spool(
+        &home,
+        &[
+            "spool",
+            "fail",
+            req2,
+            "--claim-file",
+            claim3.to_str().unwrap(),
+            "--reason",
+            "model_failed",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(f3.status.code(), Some(0), "{f3:?}");
+
+    let claim4 = temp.path().join("w4.claim");
+    let c4 = run_spool(
+        &home,
+        &[
+            "--json",
+            "spool",
+            "claim",
+            req2,
+            "--claim-file",
+            claim4.to_str().unwrap(),
+            "--worker",
+            "w4",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(
+        c4.status.code(),
+        Some(10),
+        "competing claim after fail must exit 10 (Lost): {c4:?}"
+    );
+    let c4_err: Value = serde_json::from_slice(&c4.stderr).unwrap();
+    assert_eq!(c4_err["error"]["code"], "spool_claim_lost");
+
+    let collected2 = spool
+        .waiter_try_collect_response(&waiter2, &idx2)
+        .unwrap()
+        .expect("owner typed failure must remain collectible after competing claim");
+    assert_eq!(collected2.fail_reason.as_deref(), Some("model_failed"));
+    drop(waiter2);
+
+    // Case 3: Genuine corrupt/malformed response still fails closed with exit 1.
+    let slot3 = spool.preflight_reserve().unwrap();
+    let req3 = "55555555-5555-4555-8555-555555555503";
+    let (waiter3, _idx3) = spool
+        .publish_request(slot3, &sample_request(req3, now_unix_ms(), 120_000))
+        .unwrap();
+    let claim5 = temp.path().join("w5.claim");
+    let c5 = run_spool(
+        &home,
+        &[
+            "spool",
+            "claim",
+            req3,
+            "--claim-file",
+            claim5.to_str().unwrap(),
+            "--worker",
+            "w5",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(c5.status.code(), Some(0), "{c5:?}");
+    std::fs::write(
+        spool_dir.join("responses").join(format!("{req3}.json")),
+        b"{",
+    )
+    .unwrap();
+    let claim6 = temp.path().join("w6.claim");
+    let c6 = run_spool(
+        &home,
+        &[
+            "--json",
+            "spool",
+            "claim",
+            req3,
+            "--claim-file",
+            claim6.to_str().unwrap(),
+            "--worker",
+            "w6",
+            "--spool-dir",
+            spool_str,
+        ],
+    );
+    assert_eq!(
+        c6.status.code(),
+        Some(1),
+        "genuinely malformed response must still fail closed with exit 1: {c6:?}"
+    );
+    drop(waiter3);
+}

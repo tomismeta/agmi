@@ -391,11 +391,18 @@ pub(crate) fn doctor_repairs(config_path: &Path, apply: Option<&Value>) -> Resul
     };
     store.routing_change_allowed(&config)?;
     let Some(apply) = apply else {
+        let routing_matches = store.routing_status(&config)?["matches_config"] == true;
         let snapshot = store.db.unchecked_transaction()?;
-        let (mut eligible, ineligible) = Store::refusal_candidates(&snapshot, &revision)?;
-        let (identity, _) = Store::identity_normalization_preview(&snapshot, &revision)?;
+        let (mut eligible, mut ineligible) = Store::refusal_candidates(&snapshot, &revision)?;
+        let (mut identity, _) = Store::identity_normalization_preview(&snapshot, &revision)?;
         if identity["eligible"] == true {
-            eligible.push(identity);
+            if routing_matches {
+                eligible.push(identity);
+            } else {
+                identity["eligible"] = Value::Bool(false);
+                identity["reason"] = Value::String("routing_mismatch".to_owned());
+                ineligible.push(identity);
+            }
         }
         report["eligible"] = Value::Array(eligible);
         report["ineligible"] = Value::Array(ineligible);

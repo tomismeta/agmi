@@ -1319,7 +1319,10 @@ impl RealSwitchServiceOps {
     #[cfg(target_os = "linux")]
     fn systemd_unit_invocation_id(unit: &str) -> Result<Option<String>> {
         let systemctl = crate::solver::resolve_trusted_executable(Path::new("systemctl"))?;
-        let out = Command::new(systemctl)
+        let mut cmd = Command::new(systemctl);
+        crate::installer::apply_verified_user_dbus_env(&mut cmd);
+        let out = cmd
+            .env_remove("NOTIFY_SOCKET")
             .env_remove("AGMI_MANAGED_SERVICE")
             .env_remove("AGMI_PROFILE")
             .args(["--user", "show", "--property=InvocationID", "--value", unit])
@@ -1335,7 +1338,10 @@ impl RealSwitchServiceOps {
     #[cfg(target_os = "linux")]
     fn start_single_unit(unit: &str) -> Result<()> {
         let systemctl = crate::solver::resolve_trusted_executable(Path::new("systemctl"))?;
-        let out = Command::new(systemctl)
+        let mut cmd = Command::new(systemctl);
+        crate::installer::apply_verified_user_dbus_env(&mut cmd);
+        let out = cmd
+            .env_remove("NOTIFY_SOCKET")
             .env_remove("AGMI_MANAGED_SERVICE")
             .env_remove("AGMI_PROFILE")
             .args(["--user", "start", unit])
@@ -1589,6 +1595,38 @@ fn is_control_conflict_error(err: &anyhow::Error) -> bool {
         || msg.contains("database identity conflict")
 }
 
+fn is_control_generation_conflict(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("update restoration control conflict")
+}
+
+fn validate_target_snapshot(
+    tx: &SwitchTransaction,
+    snap: &JournalSnapshot,
+    code: &'static str,
+) -> Result<()> {
+    match &snap.state {
+        JournalState::Absent | JournalState::Initialized => {}
+        JournalState::Invalid(_) | JournalState::Unavailable(_) => {
+            return Err(LifecycleError {
+                code,
+                message: "Target profile journal is invalid or unavailable during switch.",
+            }
+            .into());
+        }
+    }
+    if let Some(expected_db_id) = tx.target_database_id.as_deref()
+        && snap.database_id.as_deref() != Some(expected_db_id)
+    {
+        return Err(LifecycleError {
+            code,
+            message: "Target profile journal authority identity changed during switch.",
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Execute the formally gated 7-phase single-active profile switch transaction.
 pub async fn switch_in_home(home: &Path, opts: SwitchOptions<'_>) -> Result<Value> {
     switch_in_home_with_ops(home, opts, &RealSwitchServiceOps, None).await
@@ -1774,11 +1812,16 @@ async fn switch_in_home_with_ops(
         let source_authority_matches = tx_opt.is_none_or(|tx| {
             tx.source_database_id == src_snap.database_id && tx.source_revision == source_revision
         });
-        let target_authority_matches = tx_opt.is_none_or(|tx| {
-            let db_ok =
-                tx.target_database_id.is_none() || tx.target_database_id == tgt_snap.database_id;
-            db_ok && tx.target_revision == target_revision
-        });
+        let target_valid = matches!(
+            tgt_snap.state,
+            JournalState::Absent | JournalState::Initialized
+        );
+        let target_authority_matches = target_valid
+            && tx_opt.is_none_or(|tx| {
+                let db_ok = tx.target_database_id.is_none()
+                    || tx.target_database_id == tgt_snap.database_id;
+                db_ok && tx.target_revision == target_revision
+            });
         let source_pause_matches = tx_opt.is_none_or(|tx| {
             match (
                 tx.source_control_generation,
@@ -1809,7 +1852,7 @@ async fn switch_in_home_with_ops(
             lease_held: true,
             source_authority_matches,
             target_authority_matches,
-            target_valid: true,
+            target_valid,
             drain_verified,
             stopped_verified,
             source_pause_matches,
@@ -1987,11 +2030,19 @@ async fn switch_in_home_with_ops(
     // Helper: detect if a newer operator control change on target changed its
     // control generation or paused state (with or without `--resume`), syncing
     // the transaction's expected target snapshot so Phase 5 preserves the newer
-    // operator pause rather than stranding selection.
+    // operator pause rather than stranding selection. Callers MUST validate the
+    // snapshot with `validate_target_snapshot` first so invalid/unavailable
+    // observations or mismatched database IDs are never accepted as supersession.
     let check_target_supersede =
         |tx: &mut SwitchTransaction, live: &JournalSnapshot, already_selected: bool| -> bool {
+            if !matches!(live.state, JournalState::Absent | JournalState::Initialized) {
+                return false;
+            }
             let changed = match tx.target_database_id.as_deref() {
-                Some(_) => {
+                Some(expected_id) => {
+                    if live.database_id.as_deref() != Some(expected_id) {
+                        return false;
+                    }
                     live.control_generation != tx.target_control_generation
                         || live.paused != tx.target_paused_before
                 }
@@ -2012,13 +2063,16 @@ async fn switch_in_home_with_ops(
                 tx.target_resume_superseded = true;
                 tx.explicit_resume = false;
             }
-            tx.target_database_id = live.database_id.clone();
+            if tx.target_database_id.is_none() {
+                tx.target_database_id = live.database_id.clone();
+            }
             tx.target_control_generation = live.control_generation;
             tx.target_paused_before = live.paused;
             true
         };
 
-    // Phases 2-4 run strictly before selection crosses to Target (monotonic forward recovery!).
+    // Phase 2 runs strictly before acquiring the post-drain installer lease so
+    // `pause_with_drain`'s internal `guard_managed_mutation` never self-deadlocks.
     let mut drain_verified = false;
     let mut stopped_verified = false;
     if selected_now == SelectedProfile::Source {
@@ -2100,21 +2154,26 @@ async fn switch_in_home_with_ops(
             }
             drain_verified = true;
         }
+    }
 
-        // Acquire the installer lease AFTER `pause_with_drain` completes (avoiding self-deadlock)
-        // and hold it across quiesce, installed-release capability verification, atomic
-        // active-target commit, and service restoration.
-        #[cfg(unix)]
-        let _post_drain_install_lease = {
-            let releases = home.join(".local/share/agmi/releases");
-            if releases.is_dir() {
-                Some(crate::lifecycle::update_state::Lease::acquire_or_reuse(
-                    &releases,
-                )?)
-            } else {
-                None
-            }
-        };
+    // Acquire the installer lease AFTER `pause_with_drain` completes (avoiding self-deadlock)
+    // and hold it continuously across quiesce, installed-release capability verification,
+    // atomic active-target commit, service restoration, and final verification (including
+    // crash-resumed post-commit phases).
+    #[cfg(unix)]
+    let _post_drain_install_lease = {
+        let releases = home.join(".local/share/agmi/releases");
+        if releases.is_dir() {
+            Some(crate::lifecycle::update_state::Lease::acquire_or_reuse(
+                &releases,
+            )?)
+        } else {
+            None
+        }
+    };
+
+    // Phases 3-4 run strictly before selection crosses to Target (monotonic forward recovery!).
+    if selected_now == SelectedProfile::Source {
         let target_profile_aware_under_lease = ops.probe_installed_profile_aware(home, opts.target);
         ensure!(
             target_profile_aware_under_lease,
@@ -2201,8 +2260,10 @@ async fn switch_in_home_with_ops(
         );
         stopped_verified = true;
 
-        // Re-read target snapshot before commit so concurrent pauses are detected cleanly.
+        // Re-read and validate target snapshot before commit so invalid observations or
+        // authority mismatches fail closed while concurrent pauses are detected cleanly.
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+        validate_target_snapshot(&tx, &target_snap_now, "profile_switch_commit_refused")?;
         if check_target_supersede(&mut tx, &target_snap_now, false) {
             tx.updated_at = now_unix_seconds();
             write_switch_transaction_in_home(home, &tx)?;
@@ -2262,6 +2323,7 @@ async fn switch_in_home_with_ops(
     let mut target_resumed = false;
     if tx.kernel_phase()? == Phase::Selected {
         target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+        validate_target_snapshot(&tx, &target_snap_now, "profile_switch_restore_refused")?;
         if check_target_supersede(&mut tx, &target_snap_now, true) {
             tx.updated_at = now_unix_seconds();
             write_switch_transaction_in_home(home, &tx)?;
@@ -2320,8 +2382,8 @@ async fn switch_in_home_with_ops(
                     Ok(ev_res) => {
                         target_resumed = ev_res["paused"] == false;
                     }
-                    Err(err) if is_control_conflict_error(&err) => {
-                        // Newer concurrent operator control mutation wins.
+                    Err(err) if is_control_generation_conflict(&err) => {
+                        // Newer concurrent operator control mutation wins (never DB identity conflict).
                         tx.target_resume_superseded = true;
                         tx.explicit_resume = false;
                         target_resumed = false;
@@ -2339,6 +2401,11 @@ async fn switch_in_home_with_ops(
             bail!("injected fault: after restoring write");
         }
     }
+
+    // Re-validate target authority before starting managed services (essential on crash-resumed
+    // `restoring` re-entry, which bypasses Phase 5).
+    target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+    validate_target_snapshot(&tx, &target_snap_now, "profile_switch_restore_refused")?;
 
     // Phase 6-7: Restoring -> VerifyAndFinish (replays managed service start & verifies
     // new InvocationID + target journal writer PID on both initial run and retry).
@@ -2360,6 +2427,7 @@ async fn switch_in_home_with_ops(
     let target_running_verified = true;
 
     target_snap_now = load_journal_snapshot_detailed(&target_cfg);
+    validate_target_snapshot(&tx, &target_snap_now, "profile_switch_verify_failed")?;
     let ev_finish = compute_evidence(
         Some(&tx),
         &source_snap_now,
@@ -3453,5 +3521,281 @@ mod tests {
             err2.to_string().contains("guidance path overlaps"),
             "{err2}"
         );
+    }
+
+    #[tokio::test]
+    async fn switch_fails_closed_on_invalid_or_authority_changed_refreshed_target_snapshot() {
+        struct CorruptingOps {
+            inner: FakeServiceOps,
+            target_db: PathBuf,
+            corrupt_on_stop: Mutex<bool>,
+            corrupt_on_verify: Mutex<bool>,
+        }
+        impl SwitchServiceOps for CorruptingOps {
+            fn probe_installed_profile_aware(&self, home: &Path, target: &str) -> bool {
+                self.inner.probe_installed_profile_aware(home, target)
+            }
+            fn observe_status(&self, home: &Path) -> Result<ManagedServiceStatus> {
+                self.inner.observe_status(home)
+            }
+            fn stop_units(&self, home: &Path) -> Result<()> {
+                self.inner.stop_units(home)?;
+                let mut flag = self.corrupt_on_stop.lock().unwrap();
+                if *flag {
+                    *flag = false;
+                    // Corrupt target journal AFTER initial load/drain and right BEFORE
+                    // Phase 4 pre-commit snapshot refresh.
+                    fs::write(&self.target_db, b"not-a-valid-sqlite-database")?;
+                }
+                Ok(())
+            }
+            fn start_units(&self, home: &Path, ctrl: bool, timer: bool) -> Result<()> {
+                self.inner.start_units(home, ctrl, timer)
+            }
+            fn verify_source_writer_free(&self, source_cfg: Option<&Config>) -> Result<bool> {
+                self.inner.verify_source_writer_free(source_cfg)
+            }
+            fn verify_target_running(
+                &self,
+                home: &Path,
+                target_cfg: &Config,
+                expect_ctrl: bool,
+                expect_timer: bool,
+                prior_inv: Option<&str>,
+            ) -> Result<()> {
+                self.inner.verify_target_running(
+                    home,
+                    target_cfg,
+                    expect_ctrl,
+                    expect_timer,
+                    prior_inv,
+                )?;
+                let mut flag = self.corrupt_on_verify.lock().unwrap();
+                if *flag {
+                    *flag = false;
+                    // Corrupt target journal right BEFORE final verification snapshot.
+                    fs::write(&self.target_db, b"corrupt-before-final-verify")?;
+                }
+                Ok(())
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config").join("agmi");
+        let blue_dir = profiles_root_in_home(home.path()).join("blue");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+        let chain = format!(
+            "test-target-invalid-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let addr_a = format!("poa1{}", "1".repeat(32));
+        let addr_b = format!("poa1{}2", "1".repeat(31));
+        let (_, default_cfg) = make_cfg(&default_dir, &chain, &addr_a);
+        let (_, blue_cfg) = make_cfg(&blue_dir, &chain, &addr_b);
+        crate::runtime::init_control_store(&default_cfg).unwrap();
+        let (orig_blue_db_id, _, _) = crate::runtime::init_control_store(&blue_cfg).unwrap();
+        let blue_db = blue_cfg.state_dir.join("state.sqlite3");
+        let backup_db = fs::read(&blue_db).unwrap();
+
+        let ops = CorruptingOps {
+            inner: FakeServiceOps(Mutex::new(FakeServiceState {
+                profile_aware: true,
+                controller_active: true,
+                timer_active: true,
+                pid: Some(5151),
+                invocation_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                writer_free: true,
+                ..Default::default()
+            })),
+            target_db: blue_db.clone(),
+            corrupt_on_stop: Mutex::new(true),
+            corrupt_on_verify: Mutex::new(false),
+        };
+
+        // 1. Target becomes invalid mid-switch right before Phase 4 pre-commit refresh ->
+        //    must fail closed with `profile_switch_commit_refused`, preserving target_database_id.
+        let invalid_err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            invalid_err.downcast_ref::<LifecycleError>().map(|e| e.code),
+            Some("profile_switch_commit_refused")
+        );
+        let tx_after = read_switch_transaction_in_home(home.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tx_after.target_database_id.as_deref(),
+            Some(orig_blue_db_id.as_str())
+        );
+        assert_eq!(
+            active_target_in_home(home.path()).unwrap().profile,
+            "default"
+        );
+
+        // 2. Restore valid DB, inject final-verify corruption right before VerifyAndFinish ->
+        //    must fail closed with `profile_switch_verify_failed` and keep switch tx intact.
+        fs::write(&blue_db, &backup_db).unwrap();
+        *ops.corrupt_on_verify.lock().unwrap() = true;
+        let verify_err = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            verify_err.downcast_ref::<LifecycleError>().map(|e| e.code),
+            Some("profile_switch_verify_failed")
+        );
+        assert!(switch_state_path_in_home(home.path()).exists());
+
+        // 3. Restore valid DB -> switch finishes cleanly on retry.
+        fs::write(&blue_db, &backup_db).unwrap();
+        let done = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done["active_profile"], "blue");
+        assert!(!switch_state_path_in_home(home.path()).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn switch_holds_installer_lease_through_post_commit_restore_and_verify() {
+        struct LeaseCheckingOps {
+            inner: FakeServiceOps,
+            releases_dir: PathBuf,
+            start_checked: Mutex<bool>,
+            verify_checked: Mutex<bool>,
+        }
+        impl SwitchServiceOps for LeaseCheckingOps {
+            fn probe_installed_profile_aware(&self, home: &Path, target: &str) -> bool {
+                self.inner.probe_installed_profile_aware(home, target)
+            }
+            fn observe_status(&self, home: &Path) -> Result<ManagedServiceStatus> {
+                self.inner.observe_status(home)
+            }
+            fn stop_units(&self, home: &Path) -> Result<()> {
+                self.inner.stop_units(home)
+            }
+            fn start_units(&self, home: &Path, ctrl: bool, timer: bool) -> Result<()> {
+                // Non-reusing Lease::acquire MUST fail because switch holds `_post_drain_install_lease`.
+                assert!(
+                    crate::lifecycle::update_state::Lease::acquire(&self.releases_dir).is_err(),
+                    "installer lease must remain held during Phase 6 start_units"
+                );
+                *self.start_checked.lock().unwrap() = true;
+                self.inner.start_units(home, ctrl, timer)
+            }
+            fn verify_source_writer_free(&self, source_cfg: Option<&Config>) -> Result<bool> {
+                self.inner.verify_source_writer_free(source_cfg)
+            }
+            fn verify_target_running(
+                &self,
+                home: &Path,
+                target_cfg: &Config,
+                expect_ctrl: bool,
+                expect_timer: bool,
+                prior_inv: Option<&str>,
+            ) -> Result<()> {
+                assert!(
+                    crate::lifecycle::update_state::Lease::acquire(&self.releases_dir).is_err(),
+                    "installer lease must remain held during Phase 7 verify_target_running"
+                );
+                *self.verify_checked.lock().unwrap() = true;
+                self.inner.verify_target_running(
+                    home,
+                    target_cfg,
+                    expect_ctrl,
+                    expect_timer,
+                    prior_inv,
+                )
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".config").join("agmi");
+        let blue_dir = profiles_root_in_home(home.path()).join("blue");
+        let releases_dir = home.path().join(".local/share/agmi/releases");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&blue_dir).unwrap();
+        fs::create_dir_all(&releases_dir).unwrap();
+        let chain = format!(
+            "test-lease-scope-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let addr_a = format!("poa1{}", "1".repeat(32));
+        let addr_b = format!("poa1{}2", "1".repeat(31));
+        let (_, default_cfg) = make_cfg(&default_dir, &chain, &addr_a);
+        let (_, blue_cfg) = make_cfg(&blue_dir, &chain, &addr_b);
+        crate::runtime::init_control_store(&default_cfg).unwrap();
+        crate::runtime::init_control_store(&blue_cfg).unwrap();
+
+        let ops = LeaseCheckingOps {
+            inner: FakeServiceOps(Mutex::new(FakeServiceState {
+                profile_aware: true,
+                controller_active: true,
+                timer_active: true,
+                pid: Some(6161),
+                invocation_id: Some("cccccccccccccccccccccccccccccccc".into()),
+                writer_free: true,
+                ..Default::default()
+            })),
+            releases_dir: releases_dir.clone(),
+            start_checked: Mutex::new(false),
+            verify_checked: Mutex::new(false),
+        };
+
+        let out = switch_in_home_with_ops(
+            home.path(),
+            SwitchOptions {
+                target: "blue",
+                drain_seconds: 5,
+                explicit_resume: false,
+                dry_run: false,
+            },
+            &ops,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["active_profile"], "blue");
+        assert!(*ops.start_checked.lock().unwrap());
+        assert!(*ops.verify_checked.lock().unwrap());
+        // After switch completes, lease must be cleanly released.
+        assert!(crate::lifecycle::update_state::Lease::acquire(&releases_dir).is_ok());
     }
 }

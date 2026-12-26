@@ -4111,6 +4111,47 @@ fn legacy_identity_normalization_refuses_changed_evidence_and_rolls_back_failed_
 }
 
 #[test]
+fn doctor_repairs_preview_excludes_identity_repair_when_routing_mismatches_config() {
+    let (temp, mut config, mut store) = participation_fixture();
+    store.bind_routing(&config).unwrap();
+    observe(&store, 42, false).unwrap();
+    store
+        .db
+        .execute("UPDATE health_evidence SET hosted_identity_verified=0", [])
+        .unwrap();
+    store.read_started(&ReadKey::Identity).unwrap();
+    store
+        .read_finished(&ReadKey::Identity, None, Some("timeout"))
+        .unwrap();
+    store.fail_read(&ReadKey::Identity, 30, 120, 0).unwrap();
+    // Change an API route relative to the bound routing profile so routing_status["matches_config"] is false.
+    config.capabilities.answer.mode = Mode::ReadOnly;
+    config.capabilities.judge.mode = Mode::Off;
+    config.capabilities.mine.mode = Mode::Off;
+    config.network.api.routes.insert(
+        crate::endpoints::Endpoint::Challenge,
+        "/new-challenge".into(),
+    );
+    let cfg_path = temp.path().join("config.toml");
+    std::fs::write(&cfg_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+    drop(store);
+
+    let report = doctor_repairs(&cfg_path, None).unwrap();
+    let eligible = report["eligible"].as_array().unwrap();
+    let ineligible = report["ineligible"].as_array().unwrap();
+    assert!(
+        !eligible.iter().any(|row| row["kind"] == "identity"),
+        "preview must not advertise identity repair when routing mismatches config: {report}"
+    );
+    assert!(
+        ineligible
+            .iter()
+            .any(|row| row["kind"] == "identity" && row["reason"] == "routing_mismatch"),
+        "preview must report routing_mismatch as ineligible: {report}"
+    );
+}
+
+#[test]
 fn hosted_identity_failure_survives_event_pruning_and_reopen_until_verified() {
     use crate::health::{self, Options};
     let (_temp, mut config) = fixture();
