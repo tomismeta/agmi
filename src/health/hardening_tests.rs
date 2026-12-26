@@ -1192,7 +1192,7 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         WaitClass::ActiveInFlight,
         "cross-lane account-wide judge dispatch within deadline must classify ActiveInFlight: {health_ok}"
     );
-    // Negative control 1 (W1-09): overdue judge dispatch under managed controller must fail closed.
+    // Negative control 1: overdue judge dispatch under managed controller must fail closed.
     let mut overdue = status.clone();
     overdue["pending_work"][0]["http_deadline"] = json!(eval_at - 1);
     let health_overdue = evaluate_managed(&cfg, Options::default(), &overdue, eval_at);
@@ -1215,7 +1215,7 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         WaitClass::None,
         "unobserved truncated dispatching row must fail closed: {health_trunc}"
     );
-    // Negative control 3 (W1-01): cross-lane judge dispatch must NEVER mask independent Mine discovery 503 outage.
+    // Negative control 3: cross-lane judge dispatch must NEVER mask independent Mine discovery 503 outage.
     {
         let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
         db.execute("DELETE FROM lane_observations WHERE lane='mine'", [])
@@ -1240,7 +1240,7 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         WaitClass::None,
         "cross-lane judge dispatch must never mask independent Mine discovery 503 outage: {health_outage}"
     );
-    // Negative control 4 (W1-02): cross-lane judge dispatch must NEVER conceal exhausted finite Mine capacity.
+    // Negative control 4: cross-lane judge dispatch must NEVER conceal exhausted finite Mine capacity.
     {
         let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
         db.execute(
@@ -1288,7 +1288,7 @@ fn cross_lane_effect_in_flight_classifies_active_in_flight_and_fails_closed_when
         WaitClass::None,
         "cross-lane judge dispatch must never conceal exhausted independent Mine capacity: {health_cap}"
     );
-    // W1-02 R2 check: under finite capacity with spare slot + an OLD expired-grace op, the live
+    // Under finite capacity with spare slot + an OLD expired-grace op, the live
     // judge dispatch's own fresh grace_until must NOT fabricate a false independent grace blocker.
     {
         let db = rusqlite::Connection::open(cfg.state_dir.join("state.sqlite3")).unwrap();
@@ -1789,7 +1789,7 @@ fn wave5_compact_diagnostics_preserves_hosted_identity_and_api_identity_within_1
             "total": 9
         }
     });
-    // Also verify uninitialized `enrich_status` copies top-level `evidence == "local_only"` (W5-10).
+    // Also verify uninitialized `enrich_status` copies top-level `evidence == "local_only"`.
     let mut uninit_status = json!({"initialized": false, "checked_at": 1_797_379_000_i64});
     enrich_status(&mut uninit_status, Options::default(), 1_797_379_000);
     assert_eq!(uninit_status["evidence"], "local_only");

@@ -1576,3 +1576,41 @@ fn profile_help_hides_unsupported_target_flags_and_documents_switch_and_lane_tok
         );
     }
 }
+
+#[test]
+fn discovery_catalog_has_complete_metadata_for_all_commands() {
+    let payload = discovery();
+    let commands = payload["commands"].as_array().expect("commands array");
+    assert_eq!(commands.len(), 68);
+    for entry in commands {
+        let name = entry["name"].as_str().expect("command name");
+        assert!(
+            entry["purpose"].as_str().is_some_and(|s| !s.is_empty()),
+            "{name} missing purpose"
+        );
+        assert!(
+            !entry["local_writes"].is_null(),
+            "{name} missing local_writes"
+        );
+        assert!(
+            !entry["network_reads"].is_null(),
+            "{name} missing network_reads"
+        );
+        assert!(
+            !entry["network_writes"].is_null(),
+            "{name} missing network_writes"
+        );
+        assert!(
+            entry["authorization_required"].is_boolean(),
+            "{name} missing authorization_required"
+        );
+    }
+    assert!(
+        payload["lane_control"]["token_source"]
+            .as_str()
+            .expect("token_source")
+            .contains("agmi --json lane show"),
+        "{}",
+        payload["lane_control"]
+    );
+}

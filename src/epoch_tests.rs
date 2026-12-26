@@ -981,7 +981,7 @@ mod summary_tests {
         let empty =
             |ep: u64| serde_json::to_vec(&json!({"epoch": ep, "count": 0, "rows": []})).unwrap();
 
-        // W4-01: 429 Retry-After on cand 43 persists settled retry floor in cache(43),
+        // 429 Retry-After on cand 43 persists settled retry floor in cache(43),
         // and an immediate explicit refresh of 43 does NOT request settled(43) again!
         let (src1, task1) = reports::fixture_server(vec![
             (429, "Retry-After: 120\r\n".into(), Vec::new()),
@@ -1046,10 +1046,10 @@ mod summary_tests {
         assert_eq!(out1b["refresh_ok"], false);
         assert_eq!(out1b["errors"][0]["reason"], "retry_after");
 
-        // Clear cache(43) for W4-02 checks.
+        // Clear cache(43) for stale-floor checks.
         let _ = fs::remove_file(path(&config, 43));
 
-        // W4-02a: HTTP 500 on cand 43 alongside positive match at 44 must NOT claim unambiguous match!
+        // HTTP 500 on cand 43 alongside positive match at 44 must NOT claim unambiguous match!
         let settled_44 = serde_json::to_vec(&json!({
             "epoch": 44,
             "count": 1,
@@ -1084,7 +1084,7 @@ mod summary_tests {
             json!([44])
         );
 
-        // W4-02b: Duplicate canonical tx rows at 43 (validation_complete=false) + empty 44..=46
+        // Duplicate canonical tx rows at 43 (validation_complete=false) + empty 44..=46
         // must NOT produce a successful unmatched result!
         let dup_tx = "e".repeat(64);
         let dup_43 = serde_json::to_vec(&json!({
@@ -1119,7 +1119,7 @@ mod summary_tests {
         assert_eq!(out2b["refresh_ok"], false);
         assert_eq!(out2b["close_discovery"]["status"], "unavailable");
 
-        // W4-03: 4,096 newer transaction-bearing operations MUST NOT evict selected work_epoch=42's tx42!
+        // 4,096 newer transaction-bearing operations MUST NOT evict selected work_epoch=42's tx42!
         {
             let db = rusqlite::Connection::open(config.state_dir.join("state.sqlite3")).unwrap();
             db.execute_batch("BEGIN").unwrap();

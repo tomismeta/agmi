@@ -2759,7 +2759,7 @@ fn w4_first_run_clarity_state_dir_untrusted_origin_and_missing_subcommand() {
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("minepoa.org"));
 
-    // 3b. W4-05: Malformed origin with path gets syntax guidance, not untrusted-origin guidance.
+    // 3b. Malformed origin with path gets syntax guidance, not untrusted-origin guidance.
     let out = binary()
         .args(["--config", cfg.to_str().unwrap(), "--json"])
         .args([
@@ -2782,7 +2782,7 @@ fn w4_first_run_clarity_state_dir_untrusted_origin_and_missing_subcommand() {
     assert!(msg.contains("without a path"), "{msg}");
     assert!(!msg.contains("trusted_origins"), "{msg}");
 
-    // 3c. W4-04: Invalid API path inside `--network-config` emits typed `network.api` field diagnostic.
+    // 3c. Invalid API path inside `--network-config` emits typed `network.api` field diagnostic.
     let bad_net = dir.path().join("bad-net.toml");
     fs::write(&bad_net, "[api]\nstatus = \"relative\"\n").unwrap();
     let out = binary()
@@ -3809,11 +3809,11 @@ fn w5e_r1_selector_exclusivity_symlink_root_ephemeral_utf8_and_parser_diagnostic
     let cache_base = dirs::home_dir().unwrap().join(".cache");
     fs::create_dir_all(&cache_base).unwrap();
     let persistent = tempfile::Builder::new()
-        .prefix("agmi-w5e-r1-link-")
+        .prefix("agmi-root-link-")
         .tempdir_in(&cache_base)
         .unwrap();
     let tmp_dir = tempfile::Builder::new()
-        .prefix("agmi-w5e-r1-tmp-")
+        .prefix("agmi-root-tmp-")
         .tempdir_in("/tmp")
         .unwrap();
     let box_link = persistent.path().join("box");

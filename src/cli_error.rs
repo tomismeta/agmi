@@ -764,6 +764,52 @@ pub(crate) fn execution(error: &Error, config: Option<&Path>) -> Value {
                 true
             )
         ])
+    } else if matches!(
+        code,
+        "profile_invalid_name"
+            | "profile_already_exists"
+            | "profile_duplicate_account"
+            | "profile_overlap_refused"
+    ) {
+        json!([
+            action(None, &["profile", "list"], false),
+            action(None, &["profile", "create", "--help"], false)
+        ])
+    } else if matches!(
+        code,
+        "profile_switch_busy"
+            | "profile_switch_conflict"
+            | "profile_switch_corrupt"
+            | "profile_switch_drain_failed"
+            | "profile_switch_fenced"
+            | "profile_switch_quiesce_failed"
+            | "profile_switch_commit_refused"
+            | "profile_switch_restore_refused"
+            | "profile_switch_verify_failed"
+    ) {
+        json!([
+            action(None, &["profile", "list"], false),
+            action(None, &["profile", "switch", "--help"], false)
+        ])
+    } else if matches!(
+        code,
+        "profile_not_found"
+            | "profile_env_refused"
+            | "profile_home_mismatch"
+            | "profile_namespace_busy"
+            | "profile_selection_changed"
+            | "profile_selection_corrupt"
+            | "profile_journal_unavailable"
+            | "profile_startup_fenced"
+    ) {
+        json!([action(None, &["profile", "list"], false)])
+    } else if code == "service_config_unsupported" && final_message.contains("Profile management") {
+        json!([
+            action(None, &["profile", "list"], false),
+            action(None, &["profile", "--help"], false)
+        ])
+    } else if code == "service_config_unsupported" && final_message.contains("Managed releases") {
+        json!([action(None, &["releases", "list"], false)])
     } else if code == "credential_rotation_requires_pause" {
         json!([
             action(config, &["pause"], true),
@@ -852,7 +898,7 @@ fn routes_to_recover_triage(reason: &str) -> bool {
     )
 }
 
-const REBIND_SAFETY: &str = "Authority continuity broken. Preserve all journal, WAL and lock files. Before rebind, verify externally all writers stopped and this journal + WAL is latest.";
+const REBIND_SAFETY: &str = "Authority continuity broken. Preserve all journal, WAL and lock files. Check .binding locks; verify externally all writers stopped and this journal is latest.";
 const RESTORE_ORIGINS: &str = "Owner only: restore or replace .origins.toml from a trusted source matching config.toml. Recheck before restart or repair.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1484,6 +1530,130 @@ mod update_throttle_tests {
                 .unwrap()
                 .iter()
                 .any(|a| a["argv"] == json!(["agmi", "profile", "switch", "default"]))
+        );
+    }
+
+    #[test]
+    fn all_profile_error_codes_route_to_profile_actions_not_health() {
+        for (code, expected_second) in [
+            (
+                "profile_invalid_name",
+                Some(json!(["agmi", "profile", "create", "--help"])),
+            ),
+            (
+                "profile_already_exists",
+                Some(json!(["agmi", "profile", "create", "--help"])),
+            ),
+            (
+                "profile_duplicate_account",
+                Some(json!(["agmi", "profile", "create", "--help"])),
+            ),
+            (
+                "profile_overlap_refused",
+                Some(json!(["agmi", "profile", "create", "--help"])),
+            ),
+            (
+                "profile_switch_busy",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_conflict",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_corrupt",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_drain_failed",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_fenced",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_quiesce_failed",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_commit_refused",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_restore_refused",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            (
+                "profile_switch_verify_failed",
+                Some(json!(["agmi", "profile", "switch", "--help"])),
+            ),
+            ("profile_not_found", None),
+            ("profile_env_refused", None),
+            ("profile_home_mismatch", None),
+            ("profile_namespace_busy", None),
+            ("profile_selection_changed", None),
+            ("profile_selection_corrupt", None),
+            ("profile_journal_unavailable", None),
+            ("profile_startup_fenced", None),
+        ] {
+            let err: anyhow::Error = agmi::lifecycle::LifecycleError {
+                code,
+                message: "profile error",
+            }
+            .into();
+            let value = execution(&err, None);
+            let actions = value["next_actions"].as_array().expect("next_actions");
+            assert_eq!(
+                actions[0]["argv"],
+                json!(["agmi", "profile", "list"]),
+                "{code}: {value}"
+            );
+            if let Some(second) = expected_second {
+                assert_eq!(actions[1]["argv"], second, "{code}: {value}");
+            }
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| a["argv"] == json!(["agmi", "health"])),
+                "{code} fell through to health: {value}"
+            );
+        }
+
+        let profile_unsup: anyhow::Error = BoundaryError(
+            "service_config_unsupported",
+            "Profile management operates on the account-wide profile namespace; --config, --root, and --profile are unsupported.",
+        )
+        .into();
+        let val = execution(&profile_unsup, None);
+        assert_eq!(
+            val["next_actions"][0]["argv"],
+            json!(["agmi", "profile", "list"])
+        );
+        assert_eq!(
+            val["next_actions"][1]["argv"],
+            json!(["agmi", "profile", "--help"])
+        );
+
+        let releases_unsup: anyhow::Error = BoundaryError(
+            "service_config_unsupported",
+            "Managed releases use only ~/.local/share/agmi/releases; --config, --root, --profile, and AGMI_PROFILE are unsupported.",
+        )
+        .into();
+        let rval = execution(&releases_unsup, None);
+        assert_eq!(
+            rval["next_actions"][0]["argv"],
+            json!(["agmi", "releases", "list"])
+        );
+        assert!(
+            REBIND_SAFETY.len() <= 160,
+            "REBIND_SAFETY exceeds compact 160-byte instruction cap: {}",
+            REBIND_SAFETY.len()
+        );
+        assert!(
+            RESTORE_ORIGINS.len() <= 160,
+            "RESTORE_ORIGINS exceeds compact 160-byte instruction cap: {}",
+            RESTORE_ORIGINS.len()
         );
     }
 }

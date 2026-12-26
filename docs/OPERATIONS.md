@@ -1648,5 +1648,9 @@ Key terms used across `status`, `health`, `doctor`, `reads`, `epoch`, and `recov
   - `failover_count`: count of failover switches onto an authorized fallback mirror (from primary or from another fallback mirror, excluding ordinary failback to primary, and still incrementing on fallback failover even when `sticky_seconds = 0` / stickiness is disabled), not a total request count or success percentage.
   - **Logical fallback success rate:** `usable_fallback_completions / logical_requests_attempting_fallback`, measuring how often logical requests that attempted a fallback origin returned a usable response; reported as unavailable when `0` logical requests attempted fallback, and excluding single-attempt sticky-mirror hits where no fallback occurred on that request.
     A successful HTTP status alone does not establish a usable read or promote a mirror. For example, an empty JSON object is not a usable challenge.
+- **Profiles (three distinct scopes):**
+  - **Account profile (`agmi profile`, global `--profile <name>`, `AGMI_PROFILE`):** an isolated single-active MinePOA account configuration and journal managed under `~/.local/share/agmi-profiles/<name>` (with `'default'` at `~/.config/agmi/config.toml`).
+  - **Network profile (`--network-config`, `defaults/network.toml`):** the chain identifier, base origin, `trusted_origins`, and API route paths used to talk to a MinePOA network.
+  - **Native harness profile (`capabilities.<lane>.model.profile`):** an optional standalone `omp` agent profile name owned by `omp` itself for model auth/cache scoping (mutually exclusive with `agent_dir`).
 
 See [architecture](../ARCHITECTURE.md) and [security boundaries](../SECURITY.md). Protocol reference: [MinePOA agent instructions](https://minepoa.com/go.md). Experimental network; no earnings or monetary-value guarantees.

@@ -392,7 +392,7 @@ fn w5e_r1_root_spool_claim_preserves_config_and_respond_verifies_claim_before_re
     let cache_base = dirs::home_dir().unwrap().join(".cache");
     std::fs::create_dir_all(&cache_base).unwrap();
     let temp = tempfile::Builder::new()
-        .prefix("agmi-spool-w5e-r1-")
+        .prefix("agmi-spool-root-")
         .tempdir_in(&cache_base)
         .unwrap();
     let home = temp.path().join("home");

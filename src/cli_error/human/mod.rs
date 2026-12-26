@@ -97,7 +97,7 @@ pub(crate) fn render_human(kind: &str, data: &Value, ui: &Ui) -> String {
                     let gen_suffix = p["control_generation"]
                         .as_i64()
                         .map_or_else(String::new, |control_gen| {
-                            format!("  control_gen={control_gen}")
+                            format!("  control_generation={control_gen}")
                         });
                     let _ = writeln!(
                         out,
@@ -2323,7 +2323,7 @@ mod tests {
             "{health_omitted_out}"
         );
 
-        // Deep-compacted truncated API coverage with healthy lanes must still report `reads=truncated` (W5-01).
+        // Deep-compacted truncated API coverage with healthy lanes must still report `reads=truncated`.
         let health_trunc = json!({
             "healthy": true,
             "hosted_identity": {"status": "verified"},
@@ -2343,8 +2343,8 @@ mod tests {
             "{health_trunc_out}"
         );
 
-        // 2. Reads distinguishes last_completed HTTP status separately from retained failures/categories (W5-04),
-        //    labels unrestricted next_at=0 idle HTTP 200 identity as eligible on demand (W5-03),
+        // 2. Reads distinguishes last_completed HTTP status separately from retained failures/categories,
+        //    labels unrestricted next_at=0 idle HTTP 200 identity as eligible on demand,
         //    and names exact op IDs on grouped background earliest deadlines.
         let reads = json!({
             "sampled_at": 1_700_000_000,
@@ -2392,7 +2392,7 @@ mod tests {
         );
 
         // 3. Operations list and epoch distinguish receipt-confirmed from checkpoint finality and surface
-        //    real reconciliation reasons even when `cadence_reason == "ordinary_reconciliation"` (W5-02).
+        //    real reconciliation reasons even when `cadence_reason == "ordinary_reconciliation"`.
         let ops = json!({
             "operations": [
                 {
@@ -2486,7 +2486,7 @@ mod tests {
             "{triage_out}"
         );
 
-        // 5. Logs footer directs operators to reads --all / status (--verbose) on both nonempty and empty logs (W5-12).
+        // 5. Logs footer directs operators to reads --all / status (--verbose) on both nonempty and empty logs.
         let logs =
             json!([{"id": 1, "at": 1_700_000_000, "level": "info", "code": "receipt_confirmed"}]);
         let logs_out = render_human("logs", &logs, &ui);

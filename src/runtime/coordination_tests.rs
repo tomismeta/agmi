@@ -2300,7 +2300,7 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
             runtime.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Mine)]
                 .reads
                 .is_empty(),
-            "W2-01: Mine 14d retired missing job MUST NOT be polled after Mine foreground discovery write"
+            "Mine 14d retired missing job MUST NOT be polled after Mine foreground discovery write"
         );
         assert!(
             runtime.ctx.recovery[crate::runtime::registry::lane_index(LaneId::Answer)]
@@ -2375,7 +2375,7 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
                 .iter()
                 .any(|e| e["operation_id"] == op.id
                     && e["event"] == "prepared_awaiting_effect_restriction"),
-            "W2-07: active effect restriction must not be shadowed by admission: {events}"
+            "active effect restriction must not be shadowed by admission: {events}"
         );
     }
 
@@ -2425,7 +2425,7 @@ async fn wave2_r1_w2_01_03_07_09_cross_lane_retirement_pending_supersession_rest
                 .iter()
                 .any(|e| e["operation_id"] == op.id
                     && e["event"] == "prepared_awaiting_preflight_backoff"),
-            "W2-09: paced Judge preflight under discovery backoff must record preflight_backoff: {events}"
+            "paced Judge preflight under discovery backoff must record preflight_backoff: {events}"
         );
     }
 

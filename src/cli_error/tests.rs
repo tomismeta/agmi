@@ -4112,7 +4112,7 @@ fn profile_and_doctor_human_output_surfaces_pending_switch_and_credential_custod
         ),
         "{list_out}"
     );
-    assert!(list_out.contains("control_gen=7"), "{list_out}");
+    assert!(list_out.contains("control_generation=7"), "{list_out}");
 
     let show = json!({
         "name": "default",

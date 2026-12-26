@@ -1547,7 +1547,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert legacy_bin_link.is_symlink()
         assert os.readlink(releases / 'current') == cand_id
         legacy_bin_link.unlink()
-        print('PASS W1-01 downgrade handoff refuses and preserves legacy temp entries', flush=True)
+        print('PASS downgrade handoff refuses and preserves legacy temp entries', flush=True)
 
         interrupt_downgrade('prepared')
         cli(binary, 'service', 'stop')
@@ -1567,7 +1567,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         # journeys without resetting either counter during a cutover.
         systemctl('reset-failed', 'agmi.service', 'agmi-health.timer')
         cli(binary, 'service', 'start')
-        print('PASS W1-07/W1-10 cancelled prepared downgrade cleaned by candidate with CAS enforcement', flush=True)
+        print('PASS cancelled prepared downgrade cleaned by candidate with CAS enforcement', flush=True)
 
         interrupt_downgrade('converting-pre')
         cli(binary, 'service', 'stop')
@@ -1578,7 +1578,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert not record.exists() and os.readlink(releases / 'current') == cand_id
         systemctl('reset-failed', 'agmi.service', 'agmi-health.timer')
         cli(binary, 'service', 'start')
-        print('PASS W1-07 cancelled pre-switch converting downgrade cleaned by candidate', flush=True)
+        print('PASS cancelled pre-switch converting downgrade cleaned by candidate', flush=True)
 
         interrupt_downgrade('converting-post')
         cli(binary, 'service', 'stop')
@@ -1587,7 +1587,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert cleaned_conv_post['restoration']['verified'] is False, cleaned_conv_post
         assert not record.exists() and os.readlink(releases / 'current') == prior_id
         assert all(not active(unit) for unit in UNITS)
-        print('PASS W1-07 cancelled post-switch converting downgrade cleaned by candidate without replay', flush=True)
+        print('PASS cancelled post-switch converting downgrade cleaned by candidate without replay', flush=True)
 
         systemctl('reset-failed', 'agmi.service', 'agmi-health.timer')
         cli(prior, 'service', 'start')

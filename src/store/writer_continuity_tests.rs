@@ -484,7 +484,7 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
     );
     drop(Store::read_only(config).unwrap().unwrap());
 
-    // 7. Interrupted-initialization empty `.writer` marker + device shift (W1-03):
+    // 7. Interrupted-initialization empty `.writer` marker + device shift:
     //    `AccountLock::adopt` must use the adoption-aware guard, repair the marker, and
     //    refresh both `lane_control` and `.binding` to `live_dev`.
     rewrite_stored_devices(config, fake_old_dev, fake_old_dev, [fake_old_dev; 3]);
@@ -512,7 +512,7 @@ fn device_shift_recovers_half_written_crash_state_and_rejects_partial_or_inode_m
     );
     drop(Store::read_only(config).unwrap().unwrap());
 
-    // 8. Format-4 `adopt_authority` after device shift (W1-01): must refresh BOTH
+    // 8. Format-4 `adopt_authority` after device shift: must refresh BOTH
     //    format-4's `lane_control.gate_device` and `.binding` so reopen and repeated adopt pass.
     {
         let db = Connection::open(config.state_dir.join("state.sqlite3")).unwrap();

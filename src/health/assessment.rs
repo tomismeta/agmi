@@ -993,7 +993,7 @@ mod tests {
         );
         assert_ne!(stopped_snapshot["intervention"]["unattended"], true);
 
-        // W1-04: Verified live process with stale heartbeat reports `controller_evidence_stale` (not `controller_not_running`).
+        // Verified live process with stale heartbeat reports `controller_evidence_stale` (not `controller_not_running`).
         let mut stale_live = super::super::tests::fixture().2;
         stale_live["process_observation"] =
             json!({"state":"observed_match","owner":"managed","run_mode":"continuous"});
@@ -1005,7 +1005,7 @@ mod tests {
             "controller_evidence_stale"
         );
 
-        // W1-05: Repair failure forcing unattended=false clears any stale null-unattended reason.
+        // Repair failure forcing unattended=false clears any stale null-unattended reason.
         let mut repair_failed = super::super::tests::fixture().2;
         repair_failed["process_observation"] =
             json!({"state":"unavailable","reason":"snapshot_rollover"});
