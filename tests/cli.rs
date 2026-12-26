@@ -4400,3 +4400,54 @@ fn profile_cli_discovery_selectors_env_guardrails_and_init_file_discovery_bounda
         .unwrap();
     assert_eq!(stdin_requires_account.status.code(), Some(2));
 }
+
+#[test]
+fn profile_help_hides_unsupported_flags_and_exits_zero_end_to_end() {
+    for args in [
+        vec!["profile", "--help"],
+        vec!["profile", "-h"],
+        vec!["profile", "list", "--help"],
+        vec!["profile", "show", "--help"],
+        vec!["profile", "create", "--help"],
+        vec!["profile", "switch", "--help"],
+        vec!["help", "profile", "switch"],
+    ] {
+        let out = binary().args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} rc={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !stdout.contains("--config <CONFIG>")
+                && !stdout.contains("--root <DIR>")
+                && !stdout.contains("--profile <NAME>"),
+            "args={args:?} leaked unsupported flags:\n{stdout}"
+        );
+        if args.contains(&"switch") {
+            assert!(stdout.contains("profile_switch_drain_failed"), "{stdout}");
+            assert!(stdout.contains("pending_switch"), "{stdout}");
+        }
+    }
+
+    let rejected = binary()
+        .args(["--json", "--profile", "default", "profile", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    let err: serde_json::Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "service_config_unsupported");
+
+    let lane_pause = binary().args(["lane", "pause", "--help"]).output().unwrap();
+    assert!(lane_pause.status.success());
+    assert!(
+        String::from_utf8(lane_pause.stdout)
+            .unwrap()
+            .contains("agmi --json lane show")
+    );
+
+    let comp = binary().args(["completions", "bash"]).output().unwrap();
+    assert!(comp.status.success());
+}

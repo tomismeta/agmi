@@ -1540,11 +1540,26 @@ fn profile_help_hides_unsupported_target_flags_and_documents_switch_and_lane_tok
     }
 
     // Passing unsupported flags still parses cleanly so runtime returns service_config_unsupported.
-    let parsed = cli_command()
-        .try_get_matches_from(["agmi", "--profile", "default", "profile", "list"])
-        .and_then(|m| Cli::from_arg_matches(&m))
+    let parsed = Cli::try_parse_from(["agmi", "--profile", "default", "profile", "list"])
         .expect("unsupported profile target flag must parse to reach runtime guard");
     assert_eq!(parsed.profile.as_deref(), Some("default"));
+    for args in [
+        vec!["agmi", "profile", "--help"],
+        vec!["agmi", "profile", "list", "--help"],
+        vec!["agmi", "profile", "switch", "--help"],
+        vec!["agmi", "help", "profile", "switch"],
+    ] {
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let err = Cli::try_parse_from(&os_args).err().expect("help exit");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let rendered = render_custom_profile_help(&os_args).expect("custom profile help");
+        assert!(
+            !rendered.contains("--config <CONFIG>")
+                && !rendered.contains("--root <DIR>")
+                && !rendered.contains("--profile <NAME>"),
+            "{rendered}"
+        );
+    }
 
     let lane_cmd = root.find_subcommand_mut("lane").expect("lane subcommand");
     let lane_help = lane_cmd.render_help().to_string();

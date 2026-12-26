@@ -10,7 +10,7 @@ use agmi::{
     doctor, epoch, health, lifecycle, logs, profile, registration, runtime, update,
 };
 use anyhow::{Context, Result};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
@@ -73,6 +73,48 @@ fn cli_command() -> clap::Command {
     let mut cmd = Cli::command();
     cmd.build();
     cmd.mut_subcommand("profile", hide_profile_target_args)
+}
+
+fn render_custom_profile_help(arguments: &[std::ffi::OsString]) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut short_help = false;
+    let mut iter = arguments.iter().skip(1);
+    while let Some(raw) = iter.next() {
+        let s = raw.to_string_lossy();
+        if s == "-h" {
+            short_help = true;
+            continue;
+        }
+        if s == "--help" || s == "--json" {
+            continue;
+        }
+        if matches!(s.as_ref(), "--config" | "--root" | "--profile") {
+            let _ = iter.next();
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        tokens.push(s.into_owned());
+    }
+    let path: &[String] = match tokens.first().map(String::as_str) {
+        Some("help") => &tokens[1..],
+        _ => &tokens[..],
+    };
+    if path.first().map(String::as_str) != Some("profile") {
+        return None;
+    }
+    let mut root = cli_command();
+    let mut current: &mut clap::Command = &mut root;
+    for segment in path {
+        current = current.find_subcommand_mut(segment)?;
+    }
+    let rendered = if short_help && tokens.first().map(String::as_str) != Some("help") {
+        current.render_help()
+    } else {
+        current.render_long_help()
+    };
+    Some(rendered.to_string())
 }
 
 fn network_options(
@@ -3796,10 +3838,7 @@ async fn async_main() {
         (None, Some(root)) => resolve_root_dir(&root).ok().map(|r| r.join("config.toml")),
         (None, None) => None,
     };
-    let mut cli = match cli_command()
-        .try_get_matches_from(&arguments)
-        .and_then(|matches| Cli::from_arg_matches(&matches))
-    {
+    let mut cli = match Cli::try_parse_from(&arguments) {
         Ok(cli) => cli,
         Err(error)
             if matches!(
@@ -3807,6 +3846,12 @@ async fn async_main() {
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             ) =>
         {
+            if error.kind() == clap::error::ErrorKind::DisplayHelp
+                && let Some(rendered) = render_custom_profile_help(&arguments)
+            {
+                print!("{rendered}");
+                std::process::exit(0);
+            }
             error.exit()
         }
         Err(error) => {

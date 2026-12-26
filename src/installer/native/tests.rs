@@ -3961,6 +3961,7 @@ esac
 fn systemctl_and_probe_strip_inherited_notify_socket() -> Result<()> {
     const INNER: &str = "AGMI_NOTIFY_SOCKET_STRIP_TEST";
     if std::env::var_os(INNER).is_none() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let output = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
