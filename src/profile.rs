@@ -2624,9 +2624,21 @@ mod tests {
         );
     }
 
+    fn persistent_test_home() -> tempfile::TempDir {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".cache"))
+            .expect("HOME must be set for persistent spool tests");
+        fs::create_dir_all(&base).unwrap();
+        tempfile::Builder::new()
+            .prefix("agmi-profile-unit-")
+            .tempdir_in(&base)
+            .expect("create persistent profile test dir")
+    }
+
     #[test]
     fn disjointness_rejects_overlapping_state_spool_symmetrically_and_duplicate_account() {
-        let home = tempfile::tempdir().unwrap();
+        let home = persistent_test_home();
         let default_dir = home.path().join(".config/agmi");
         fs::create_dir_all(&default_dir).unwrap();
         let addr_a = format!("poa1{}", "1".repeat(32));
@@ -3398,7 +3410,7 @@ mod tests {
 
     #[test]
     fn cross_profile_guidance_referencing_other_credential_or_webhook_secret_fails_closed() {
-        let home = tempfile::tempdir().unwrap();
+        let home = persistent_test_home();
         let default_dir = home.path().join(".config").join("agmi");
         let blue_dir = profiles_root_in_home(home.path()).join("blue");
         fs::create_dir_all(&default_dir).unwrap();
