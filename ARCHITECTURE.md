@@ -137,8 +137,8 @@ dispatch HTTP effect (single shared admission slot, original deadline)
 - **Signed advisories & rollback safety:** durable account-wide advisory and restriction records under
   `~/.local/share/agmi/update-advisory/` fail closed if missing or unreadable; positive availability
   requires a `signed1:<keyset_hash>:` verified record while preserving retry floors and
-  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.7.1 <-> v0.8.0`
-  on the `default` profile (hosts switched to a named profile must switch back to `default` before
+  unfinished-attempt fences. Journal format `5` stays bidirectionally rollback-safe across `v0.8.0 <-> v0.8.1`
+  on both `default` and named profiles (hosts switched to a named profile must switch back to `default` before
   downgrading below `v0.8.0`; `harness = "spool"` establishes a `v0.6.0` upgrade floor).
 - **Formal scope vs. runtime TCB:** formal proofs cover only the pure kernels under stated bounds;
   wire/JSON parsing, SQLite WAL/`fsync`, TLS/`aws-lc-rs`, OS leases/`systemd --user`, and external harnesses

@@ -48,7 +48,7 @@ sh -c 'S="$(mktemp)" && trap "rm -f \"\$S\"" EXIT && curl -fsSL https://raw.gith
 > first (see [Updates](#updates)).
 
 `install.sh` refuses to overwrite a symlink or directory. Pin a tag with
-`AGMI_VERSION=v0.8.0` once published or choose a directory with `AGMI_INSTALL_DIR`.
+`AGMI_VERSION=v0.8.1` once published or choose a directory with `AGMI_INSTALL_DIR`.
 
 **macOS, Linux ARM64, or anywhere with Rust `1.96+`** (requires MSRV Rust `1.96+`
 and a C compiler/linker for bundled SQLite):
@@ -286,11 +286,11 @@ shell:
 
   python3 -B tools/sign-release.py verify \
     --assets "$ASSETS" \
-    --version 0.8.0 \
+    --version 0.8.1 \
     --target x86_64-unknown-linux-musl \
     --public-key ./agmi-release-key.pub.pem \
     --expect-key-id ff538a9152dace3cfbe91ad5b74543d1f5a70367e878d2c3bcacfb2b1a809038 && \
-  tar -xzf "$ASSETS/agmi-v0.8.0-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
+  tar -xzf "$ASSETS/agmi-v0.8.1-x86_64-unknown-linux-musl.tar.gz" -C "$WORK" agmi && \
   BIN_SHA="$(awk -F= '$1 == "binary_sha256" { print $2 }' "$ASSETS/BUILD-INFO.txt")" && \
   printf '%s  %s\n' "$BIN_SHA" "$WORK/agmi" | sha256sum --strict --check && \
   agmi update --binary "$WORK/agmi" --sha256 "$BIN_SHA"
@@ -313,10 +313,11 @@ agmi update                      # verify, convert journal if needed, restore pr
 agmi update --migrate            # optional: when a format migration runs, stay stopped and boot-disabled
 ```
 
-- **Rollback `v0.7.1 <-> v0.8.0`:** both use journal format `5` and the same
-  configuration fields. Active `default`-profile installs roll back cleanly to
-  `v0.7.1`; if a named profile is active (`agmi profile switch`), switch back to
-  `default` before downgrading below `v0.8.0`. Only if reverting further to
+- **Rollback `v0.8.0 <-> v0.8.1`:** both use journal format `5` and the same
+  configuration fields. Installs on either `default` or a named profile roll back
+  cleanly between `v0.8.0` and `v0.8.1`; if a named profile is active
+  (`agmi profile switch`), switch back to `default` before downgrading below
+  `v0.8.0`. Only if reverting further to
   `v0.6.0`, [remove explicit scheduling overrides](docs/OPERATIONS.md#configuration-and-reload).
   `--drain-seconds` drains active
   AnswerLoop runs cleanly before restarting the controller. **Spool upgrade

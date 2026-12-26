@@ -1443,7 +1443,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
     assert prior is not None and expected_prior_hash and digest(prior) == expected_prior_hash
     prior_manifest = embedded_manifest(prior)
     cand_manifest = embedded_manifest(binary)
-    assert prior_manifest['package_version'] == '0.7.1', prior_manifest
+    assert prior_manifest['package_version'] == '0.8.0', prior_manifest
     assert prior_manifest['journal_schema'] == cand_manifest['journal_schema'] == '5', (
         prior_manifest, cand_manifest)
     cand_hash = digest(binary)
@@ -1623,7 +1623,7 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
         assert 'Environment="AGMI_MANAGED_SERVICE=1"' in cand_health_text, cand_health_text
         # Exercise live managed multi-profile switch on systemd:
         # default -> blue must rotate InvocationID, attach writer to blue, keep default paused,
-        # and refuse downgrade to profile-unaware v0.7.1 until switched back to default.
+        # and support bidirectional downgrade/upgrade across profile-aware v0.8.0 before switching back.
         blue_dir = home / '.local/share/agmi-profiles/blue'
         blue_dir.mkdir(parents=True, mode=0o700)
         blue_fixture = Fixture(str(binary), blue_dir)
@@ -1638,15 +1638,25 @@ def managed_n_minus_one(binary, prior, expected_prior_hash, home):
             after_inv = property_value('agmi.service', 'InvocationID')
             assert after_inv and after_inv != before_inv, (before_inv, after_inv)
             assert active('agmi.service') and active('agmi-health.timer')
-            refused_down = cli(binary, 'update', '--release', prior_id, success=False)
-            assert refused_down['code'] == 'profile_downgrade_refused', refused_down
+            systemctl('reset-failed', 'agmi.service', 'agmi-health.timer')
+            down_blue = cli(binary, 'update', '--release', prior_id)
+            assert down_blue['update']['status'] == 'updated' and down_blue['restoration']['verified'] is True, down_blue
+            assert os.readlink(releases / 'current') == prior_id and not record.exists()
+            assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == expected_prior_hash
+            prior_profiles = cli(prior, 'profile', 'list')
+            assert prior_profiles['active_profile'] == 'blue', prior_profiles
+            systemctl('reset-failed', 'agmi.service', 'agmi-health.timer')
+            up_blue = cli(prior, 'update', '--release', cand_id)
+            assert up_blue['update']['status'] == 'updated' and up_blue['restoration']['verified'] is True, up_blue
+            assert os.readlink(releases / 'current') == cand_id and not record.exists()
+            assert digest(pathlib.Path(f"/proc/{property_value('agmi.service', 'MainPID')}/exe")) == cand_hash
             switched_back = cli(binary, 'profile', 'switch', 'default')
             assert switched_back['status'] == 'switched' and switched_back['active_profile'] == 'default', switched_back
             back_inv = property_value('agmi.service', 'InvocationID')
             assert back_inv and back_inv != after_inv, (after_inv, back_inv)
         finally:
             blue_fixture.close()
-        print('PASS managed N-1 v0.7.1 bidirectional downgrade, multi-profile switch, recovery, and restoration verified', flush=True)
+        print('PASS managed N-1 v0.8.0 bidirectional downgrade, multi-profile switch, recovery, and restoration verified', flush=True)
     finally:
         primary_failure = sys.exc_info()[0] is not None
         try:

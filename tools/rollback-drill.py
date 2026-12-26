@@ -19,14 +19,14 @@ import time
 from pathlib import Path
 
 PRIOR = {
-    "package_version": "0.7.1",
-    "commit": "9a6492e7d73eff93dd814cc36a0eb69bee10d2c1",
+    "package_version": "0.8.0",
+    "commit": "53724394794c183fd77817245ab99ea00c0a9bc8",
     "target": "x86_64-unknown-linux-musl",
     "journal_schema": "5",
     "update_protocol": "1",
     "source_dirty": "clean",
     "profile": "release",
-    "binary_sha256": "338314fbb33c7b628917899008c0c15fcd869aa2a9c5e4370c1b6a987b19eee2",
+    "binary_sha256": "cd0fcc5cda6e35bed71e64c0c02672bc78fe5d89bfd24d2ecdc4320bfb4fd448",
 }
 PRIOR_TAG = f"v{PRIOR['package_version']}"
 

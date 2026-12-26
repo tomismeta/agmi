@@ -9,6 +9,7 @@ Usage:
   tools/fetch-release-fixture.sh v0.4.4
   tools/fetch-release-fixture.sh v0.7.0
   tools/fetch-release-fixture.sh v0.7.1
+  tools/fetch-release-fixture.sh v0.8.0
   tools/fetch-release-fixture.sh v0.5.1
   tools/fetch-release-fixture.sh v0.5.0
   tools/fetch-release-fixture.sh omp <version> <sha256>
@@ -190,6 +191,35 @@ case "$1" in
       "https://github.com/tomismeta/agmi/releases/download/v0.7.1/agmi-v0.7.1-x86_64-unknown-linux-musl.tar.gz" \
       "$tarball"
     verify_sha256 "17c95ae865cdb87d6fbe8c836b3d712b1b66262d7d9ed2ad2a860a0631fe82b3" "$tarball"
+    tar -xzf "$tarball" -C "$prior_dir" agmi
+    prior_bin="$prior_dir/agmi"
+    test -f "$prior_bin" && test ! -L "$prior_bin"
+    verify_sha256 "$binary_sha" "$prior_bin"
+    chmod 0755 "$prior_bin"
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+      printf 'AGMI_PRIOR_BIN=%s\nAGMI_PRIOR_SHA256=%s\n' "$prior_bin" "$binary_sha" >> "$GITHUB_ENV"
+    fi
+    ;;
+  v0.8.0)
+    (( $# == 1 )) || { usage; exit 2; }
+    : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
+    prior_dir="$RUNNER_TEMP/agmi-v080"
+    rm -rf "$prior_dir"
+    mkdir -p "$prior_dir"
+    build_info="$prior_dir/BUILD-INFO.txt"
+    tarball="$prior_dir/agmi-v0.8.0.tar.gz"
+    binary_sha="cd0fcc5cda6e35bed71e64c0c02672bc78fe5d89bfd24d2ecdc4320bfb4fd448"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.8.0/BUILD-INFO.txt" \
+      "$build_info"
+    verify_sha256 "578c1c46b0bc9698958a35551fa0714f91a19a348e99ab99a64bc1c73c82389c" "$build_info"
+    grep -Fx "package_version=0.8.0" "$build_info"
+    grep -Fx "commit=53724394794c183fd77817245ab99ea00c0a9bc8" "$build_info"
+    grep -Fx "binary_sha256=$binary_sha" "$build_info"
+    fetch_https \
+      "https://github.com/tomismeta/agmi/releases/download/v0.8.0/agmi-v0.8.0-x86_64-unknown-linux-musl.tar.gz" \
+      "$tarball"
+    verify_sha256 "855e5042abbc2469e6775c4e35de3e68fc3ed6178ea412de71b08921aab297d3" "$tarball"
     tar -xzf "$tarball" -C "$prior_dir" agmi
     prior_bin="$prior_dir/agmi"
     test -f "$prior_bin" && test ! -L "$prior_bin"
