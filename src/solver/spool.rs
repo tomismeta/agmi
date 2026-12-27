@@ -1783,162 +1783,218 @@ mod tests {
 
     #[tokio::test]
     async fn waiter_void_meta_lock_contention_retries_and_preserves_semantics() {
-        let tmp = persistent_dir();
-        let spool_dir = tmp.path().join("spool");
-        init_spool(&spool_dir, test_settings()).unwrap();
-        let base_model = spool_model(&spool_dir, None, None);
+        // Long spool dispatches keep process-wide native `Scratch` cleanup active for
+        // several seconds; isolate in a subprocess so concurrent `simulate::tests`
+        // cleanup drains never see our test-only lock holds.
+        const ISOLATED: &str = "AGMI_TEST_ISOLATED_SPOOL_VOID_CONTENTION";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "solver::spool::tests::waiter_void_meta_lock_contention_retries_and_preserves_semantics",
+                        "--nocapture",
+                    ])
+                    .env(ISOLATED, "1")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("isolated spool lock contention test timed out")
+            .expect("failed to launch isolated spool lock contention test");
+            assert!(
+                output.status.success(),
+                "isolated spool lock contention test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
 
-        let lock_meta_exclusively = || {
+        let lock_meta_exclusively = |dir: &Path| {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(spool_dir.join(".lock"))
+                .open(dir.join(".lock"))
                 .unwrap();
             assert!(crate::os::files::try_lock_exclusive(&file).unwrap());
             file
         };
 
-        // 1. Claim-cutoff `spool_busy` retries once `.lock` clears -> proves unclaimed NotStarted.
-        let pending =
-            match run_preflight(answer_request(), &base_model, Duration::from_secs(5)).await {
-                PreflightCompletion::Pending(p) => p,
-                PreflightCompletion::Finished(c) => panic!("unexpected preflight finish: {c:?}"),
+        // Run all 4 independent spools concurrently so wall time stays ~5s total.
+        let case1 = async {
+            // 1. Claim-cutoff `spool_busy` retries once `.lock` clears -> proves unclaimed NotStarted.
+            let tmp = persistent_dir();
+            let spool_dir = tmp.path().join("spool");
+            init_spool(&spool_dir, test_settings()).unwrap();
+            let base_model = spool_model(&spool_dir, None, None);
+            let pending =
+                match run_preflight(answer_request(), &base_model, Duration::from_secs(5)).await {
+                    PreflightCompletion::Pending(p) => p,
+                    PreflightCompletion::Finished(c) => {
+                        panic!("unexpected preflight finish: {c:?}")
+                    }
+                };
+            let deadline = pending.execution_deadline();
+            let flight = match pending.start(deadline) {
+                InferenceStart::Started(f) => f,
+                InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
             };
-        let deadline = pending.execution_deadline();
-        let flight = match pending.start(deadline) {
-            InferenceStart::Started(f) => f,
-            InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
+            let lock_file = lock_meta_exclusively(&spool_dir);
+            let releaser = tokio::spawn(async move {
+                // Hold `.lock` across claim cutoff (~2s into 5s budget), then release before expiry
+                // so retry cleanly proves unclaimed `NotStarted`.
+                tokio::time::sleep(Duration::from_millis(2300)).await;
+                drop(lock_file);
+            });
+            let comp = flight.receive().await.finish();
+            releaser.await.unwrap();
+            assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
+            assert_eq!(
+                comp.evidence.reason_code,
+                NativeReasonCode::ModelDeadlineExceeded
+            );
         };
-        let lock_file = lock_meta_exclusively();
-        let releaser = tokio::spawn(async move {
-            // Hold `.lock` across claim cutoff (~2s into 5s budget), then release before expiry
-            // so retry cleanly proves unclaimed `NotStarted`.
-            tokio::time::sleep(Duration::from_millis(2300)).await;
+
+        let case2 = async {
+            // 2. Claim-cutoff `spool_busy` while a worker claims & responds -> survives and captures!
+            let tmp = persistent_dir();
+            let spool_dir = tmp.path().join("spool");
+            init_spool(&spool_dir, test_settings()).unwrap();
+            let base_model = spool_model(&spool_dir, None, None);
+            let pending =
+                match run_preflight(answer_request(), &base_model, Duration::from_secs(6)).await {
+                    PreflightCompletion::Pending(p) => p,
+                    PreflightCompletion::Finished(c) => {
+                        panic!("unexpected preflight finish: {c:?}")
+                    }
+                };
+            let deadline = pending.execution_deadline();
+            let flight = match pending.start(deadline) {
+                InferenceStart::Started(f) => f,
+                InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
+            };
+            let worker_dir = spool_dir.clone();
+            let claim_file = tmp.path().join("busy_claimed.claim");
+            let worker = tokio::spawn(async move {
+                let sp = SpoolDir::open(&worker_dir).unwrap();
+                let c = sp
+                    .claim(ClaimSelector::Next { task: None }, &claim_file, "w")
+                    .unwrap();
+                // Hold `.lock` across claim cutoff (~3s into 6s budget), then release and respond.
+                let lock_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(worker_dir.join(".lock"))
+                    .unwrap();
+                assert!(crate::os::files::try_lock_exclusive(&lock_file).unwrap());
+                tokio::time::sleep(Duration::from_millis(3250)).await;
+                drop(lock_file);
+                let art = r#"{"answer":"Survived busy cutoff with consensus precision.","score":null,"reasoning":null}"#;
+                sp.respond(&c.request_id, &claim_file, art.to_owned(), false, None)
+                    .unwrap();
+            });
+            let comp = flight.receive().await.finish();
+            worker.await.unwrap();
+            assert_eq!(comp.evidence.execution, NativeExecution::Completed);
+            assert_eq!(comp.evidence.reason_code, NativeReasonCode::Captured);
+        };
+
+        let case3 = async {
+            // 3. Final deadline expiry under held `.lock` -> conservative Unknown (`model_deadline_exceeded`),
+            //    never `NotStarted` and never flattened into `spool_fault`.
+            let tmp = persistent_dir();
+            let spool_dir = tmp.path().join("spool");
+            init_spool(&spool_dir, test_settings()).unwrap();
+            let base_model = spool_model(&spool_dir, None, None);
+            let pending =
+                match run_preflight(answer_request(), &base_model, Duration::from_secs(5)).await {
+                    PreflightCompletion::Pending(p) => p,
+                    PreflightCompletion::Finished(c) => {
+                        panic!("unexpected preflight finish: {c:?}")
+                    }
+                };
+            let deadline = pending.execution_deadline();
+            let flight = match pending.start(deadline) {
+                InferenceStart::Started(f) => f,
+                InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
+            };
+            let lock_file = lock_meta_exclusively(&spool_dir);
+            let comp = flight.receive().await.finish();
             drop(lock_file);
-        });
-        let comp = flight.receive().await.finish();
-        releaser.await.unwrap();
-        assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
-        assert_eq!(
-            comp.evidence.reason_code,
-            NativeReasonCode::ModelDeadlineExceeded
-        );
-
-        // 2. Claim-cutoff `spool_busy` while a worker claims & responds -> survives and captures!
-        let pending =
-            match run_preflight(answer_request(), &base_model, Duration::from_secs(6)).await {
-                PreflightCompletion::Pending(p) => p,
-                PreflightCompletion::Finished(c) => panic!("unexpected preflight finish: {c:?}"),
-            };
-        let deadline = pending.execution_deadline();
-        let flight = match pending.start(deadline) {
-            InferenceStart::Started(f) => f,
-            InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
+            assert_eq!(comp.evidence.execution, NativeExecution::Unknown);
+            assert_eq!(
+                comp.evidence.reason_code,
+                NativeReasonCode::ModelDeadlineExceeded
+            );
         };
-        let worker_dir = spool_dir.clone();
-        let claim_file = tmp.path().join("busy_claimed.claim");
-        let worker = tokio::spawn(async move {
-            let sp = SpoolDir::open(&worker_dir).unwrap();
-            let c = sp
-                .claim(ClaimSelector::Next { task: None }, &claim_file, "w")
-                .unwrap();
-            // Hold `.lock` across claim cutoff (~3s into 6s budget), then release and respond.
-            let lock_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(worker_dir.join(".lock"))
-                .unwrap();
-            assert!(crate::os::files::try_lock_exclusive(&lock_file).unwrap());
-            tokio::time::sleep(Duration::from_millis(3250)).await;
-            drop(lock_file);
-            let art = r#"{"answer":"Survived busy cutoff with consensus precision.","score":null,"reasoning":null}"#;
-            sp.respond(&c.request_id, &claim_file, art.to_owned(), false, None)
-                .unwrap();
-        });
-        let comp = flight.receive().await.finish();
-        worker.await.unwrap();
-        assert_eq!(comp.evidence.execution, NativeExecution::Completed);
-        assert_eq!(comp.evidence.reason_code, NativeReasonCode::Captured);
 
-        // 3. Final deadline expiry under held `.lock` -> conservative Unknown (`model_deadline_exceeded`),
-        //    never `NotStarted` and never flattened into `spool_fault`.
-        let pending =
-            match run_preflight(answer_request(), &base_model, Duration::from_secs(5)).await {
-                PreflightCompletion::Pending(p) => p,
-                PreflightCompletion::Finished(c) => panic!("unexpected preflight finish: {c:?}"),
-            };
-        let deadline = pending.execution_deadline();
-        let flight = match pending.start(deadline) {
-            InferenceStart::Started(f) => f,
-            InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
-        };
-        let lock_file = lock_meta_exclusively();
-        let comp = flight.receive().await.finish();
-        drop(lock_file);
-        assert_eq!(comp.evidence.execution, NativeExecution::Unknown);
-        assert_eq!(
-            comp.evidence.reason_code,
-            NativeReasonCode::ModelDeadlineExceeded
-        );
-        // Clean up the expired unclaimed slot before Case 4.
-        SpoolDir::open(&spool_dir).unwrap().repair().unwrap();
-
-        // 4. Webhook exhaustion while `.lock` is held -> retries once lock clears and withdraws cleanly
-        //    as `NotStarted` (`spool_fault`), never aborting with `Unknown/spool_fault`.
-        let secret_path = tmp.path().join("busy_wh.secret");
-        std::fs::write(&secret_path, b"0123456789abcdef0123456789abcdef").unwrap();
-        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Wire-only HTTP webhook handler: sends 500 and notifies a separate test-side actor
-        // over a channel so the mock HTTP server never opens or locks spool files directly.
-        let (wh_done_tx, wh_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let srv = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                let _ = wh_done_tx.send(());
+        let case4 = async {
+            // 4. Webhook exhaustion while `.lock` is held -> retries once lock clears and withdraws cleanly
+            //    as `NotStarted` (`spool_fault`), never aborting with `Unknown/spool_fault`.
+            let tmp = persistent_dir();
+            let spool_dir = tmp.path().join("spool");
+            init_spool(&spool_dir, test_settings()).unwrap();
+            let secret_path = tmp.path().join("busy_wh.secret");
+            std::fs::write(&secret_path, b"0123456789abcdef0123456789abcdef").unwrap();
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            // Wire-only HTTP webhook handler: sends 500 and notifies a separate test-side actor
+            // over a channel so the mock HTTP server never opens or locks spool files directly.
+            let (wh_done_tx, wh_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = wh_done_tx.send(());
+                }
+            });
+            let spool_dir_wh = spool_dir.clone();
+            let lock_actor = tokio::spawn(async move {
+                let _ = wh_done_rx.await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let lock_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(spool_dir_wh.join(".lock"))
+                    .unwrap();
+                assert!(crate::os::files::try_lock_exclusive(&lock_file).unwrap());
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                drop(lock_file);
+            });
+            let mut wh_model = spool_model(
+                &spool_dir,
+                Some(format!("http://{addr}/hook")),
+                Some(secret_path),
+            );
+            if let Some(sp) = wh_model.spool.as_mut() {
+                sp.webhook_max_attempts = 1;
+                sp.webhook_retry_seconds = 1;
             }
-        });
-        let spool_dir_wh = spool_dir.clone();
-        let lock_actor = tokio::spawn(async move {
-            let _ = wh_done_rx.await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let lock_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(spool_dir_wh.join(".lock"))
-                .unwrap();
-            assert!(crate::os::files::try_lock_exclusive(&lock_file).unwrap());
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            drop(lock_file);
-        });
-        let mut wh_model = spool_model(
-            &spool_dir,
-            Some(format!("http://{addr}/hook")),
-            Some(secret_path),
-        );
-        if let Some(sp) = wh_model.spool.as_mut() {
-            sp.webhook_max_attempts = 1;
-            sp.webhook_retry_seconds = 1;
-        }
-        let pending = match run_preflight(answer_request(), &wh_model, Duration::from_secs(6)).await
-        {
-            PreflightCompletion::Pending(p) => p,
-            PreflightCompletion::Finished(c) => panic!("unexpected preflight finish: {c:?}"),
+            let pending =
+                match run_preflight(answer_request(), &wh_model, Duration::from_secs(6)).await {
+                    PreflightCompletion::Pending(p) => p,
+                    PreflightCompletion::Finished(c) => {
+                        panic!("unexpected preflight finish: {c:?}")
+                    }
+                };
+            let deadline = pending.execution_deadline();
+            let flight = match pending.start(deadline) {
+                InferenceStart::Started(f) => f,
+                InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
+            };
+            let comp = flight.receive().await.finish();
+            srv.await.unwrap();
+            lock_actor.await.unwrap();
+            assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
+            assert_eq!(comp.evidence.reason_code, NativeReasonCode::SpoolFault);
         };
-        let deadline = pending.execution_deadline();
-        let flight = match pending.start(deadline) {
-            InferenceStart::Started(f) => f,
-            InferenceStart::Finished(c) => panic!("unexpected start finish: {c:?}"),
-        };
-        let comp = flight.receive().await.finish();
-        srv.await.unwrap();
-        lock_actor.await.unwrap();
-        assert_eq!(comp.evidence.execution, NativeExecution::NotStarted);
-        assert_eq!(comp.evidence.reason_code, NativeReasonCode::SpoolFault);
+
+        tokio::join!(case1, case2, case3, case4);
     }
 }
